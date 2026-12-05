@@ -559,6 +559,10 @@ class Checker:
                 if it is UNIT:
                     self.err("this expression has no value (Unit)", s.init.loc)
                 t = self.widen(it, s.init)
+                if isinstance(t, RefTy) and not t.mut and self.borrows_temporary(s.init):
+                    # a borrow into a temporary (e.g. list.filter{..}.first()) would dangle: keep a copy
+                    s.auto_copy = True
+                    t = t.inner
         s.decl_ty = t
         if self.scope.lookup(s.name) and self.scope.lookup(s.name).kind == "this":
             pass
@@ -568,6 +572,24 @@ class Checker:
             if s.mutable:
                 self.err("top-level `var` isn't supported; use a top-level `val` or keep state in a class", s.loc)
             self.topvals[s.name] = s
+
+    def borrows_temporary(self, e):
+        while True:
+            if isinstance(e, (A.Name, A.This)):
+                return False
+            if isinstance(e, A.Index):
+                e = e.obj
+            elif isinstance(e, A.Member):
+                e = e.obj
+            elif isinstance(e, A.NotNull):
+                e = e.expr
+            elif isinstance(e, A.Call) and getattr(e, "kind", None) == "builtin_method" and getattr(e, "recv", None) is not None:
+                r = e.recv
+                if not isinstance(r, (A.Name, A.This, A.Member, A.Index, A.NotNull)) and not isinstance(r.ty, RefTy):
+                    return True   # the receiver is a freshly made value, e.g. list.filter { }
+                e = r
+            else:
+                return True
 
     def check_assign(self, s: A.Assign):
         tgt = s.target

@@ -1,0 +1,42 @@
+// Data classes, collections, lambdas, null safety, enums and maps.
+
+enum class Category { Tools, Food, Books }
+
+data class Item(val name: String, val category: Category, val price: Float, val qty: Int, val supplier: String? = null)
+
+fun Item.value(): Float = price * qty.toFloat()
+
+fun main() {
+    val items = [
+        Item("hammer", Category.Tools, 12.5, 4, "Acme"),
+        Item("rice", Category.Food, 2.25, 40),
+        Item("novel", Category.Books, 9.99, 0, "Penguin"),
+        Item("wrench", Category.Tools, 8.0, 7),
+        Item("tea", Category.Food, 4.5, 12, "Leaf Co"),
+    ]
+
+    val inStock = items.filter { it.qty > 0 }
+    println("in stock: ${inStock.map { it.name }}")
+    println("out of stock: ${items.filter { it.qty == 0 }.map { it.name }}")
+    println("total value: ${items.sumOf { it.value() }}")
+
+    val cheapestTool = items.filter { it.category == Category.Tools }.minBy { it.price }
+    println("cheapest tool: ${cheapestTool.name}")
+
+    val byCategory = items.groupBy { it.category }
+    for (cat in byCategory.keys) {
+        val names = byCategory.get(cat)?.map { it.name }
+        println("$cat: $names")
+    }
+
+    for (item in items) {
+        val supplier = item.supplier ?: "unknown supplier"
+        println("${item.name.padEnd(8)} ${supplier}")
+    }
+
+    val counts = Map<String, Int>()
+    for (word in "the cat and the hat and the bat".split(" ")) {
+        counts[word] = (counts[word] ?: 0) + 1
+    }
+    println(counts)
+}

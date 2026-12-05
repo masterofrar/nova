@@ -585,6 +585,9 @@ class Gen:
                 self.emit(f"{pad}let mut {name}: {self.rty(t)};")
                 return
             code = self.gen(s.init)
+            if getattr(s, "auto_copy", False):
+                self.emit(f"{pad}let mut {name}: {self.rty(t)} = ({code}).clone();")
+                return
             if isinstance(t, FnTy) or isinstance(strip_ref(s.init.ty), FnTy):
                 self.emit(f"{pad}let mut {name} = {code};")
             elif isinstance(t, RefTy):

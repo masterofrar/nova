@@ -1,0 +1,9 @@
+Ok(350)
+Err(insufficient funds: balance is 200)
+true
+Lina, balance 350
+  deposit: 500
+  interest: 50
+  withdrawal: -200
+Omar, balance 200
+  transfer from Lina: 200

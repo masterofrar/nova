@@ -1,0 +1,53 @@
+// Ownership, borrowing and errors without exceptions.
+
+data class Transaction(val amount: Int, val note: String)
+
+class Account(val owner: String) {
+    var balance = 0
+    val history: List<Transaction> = []
+
+    mut fun deposit(amount: Int, note: String = "deposit") {
+        balance += amount
+        history.add(Transaction(amount, note))
+    }
+
+    mut fun withdraw(amount: Int): Result<Int, String> {
+        if (amount <= 0) return Err("amount must be positive")
+        if (amount > balance) return Err("insufficient funds: balance is $balance")
+        balance -= amount
+        history.add(Transaction(-amount, "withdrawal"))
+        return Ok(balance)
+    }
+}
+
+// `mut ref` lends the account for changing; the caller keeps ownership.
+fun payInterest(acc: mut ref Account, percent: Int) {
+    acc.deposit(acc.balance * percent / 100, "interest")
+}
+
+// `ref` lends it read-only.
+fun statement(acc: ref Account): String {
+    val lines = acc.history.map { "  ${it.note}: ${it.amount}" }
+    return "${acc.owner}, balance ${acc.balance}\n" + lines.joinToString("\n")
+}
+
+fun transfer(from: mut ref Account, to: mut ref Account, amount: Int): Result<Int, String> {
+    val left = from.withdraw(amount)?     // `?` returns the error to the caller
+    to.deposit(amount, "transfer from ${from.owner}")
+    return Ok(left)
+}
+
+fun main() {
+    var lina = Account("Lina")
+    var omar = Account("Omar")
+    lina.deposit(500)
+    payInterest(mut ref lina, 10)
+
+    println(transfer(mut ref lina, mut ref omar, 200))
+    val failed = transfer(mut ref omar, mut ref lina, 1000)
+    println(failed)
+    println(failed.isErr())
+
+    println(statement(ref lina))
+    println(statement(ref omar))
+}

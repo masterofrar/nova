@@ -1,0 +1,47 @@
+// Inheritance like C# and Java: abstract base, overrides, super calls, smart casts.
+
+abstract class Shape(val name: String) {
+    abstract fun area(): Float
+    abstract fun perimeter(): Float
+
+    // A base-class method that calls the subclass's override.
+    fun summary(): String = "$name: area ${area().roundTo(2)}, perimeter ${perimeter().roundTo(2)}"
+}
+
+open class Rectangle(val width: Float, val height: Float) : Shape("rectangle") {
+    override fun area(): Float = width * height
+    override fun perimeter(): Float = 2.0 * (width + height)
+}
+
+class Square(side: Float) : Rectangle(side, side) {
+    override fun perimeter(): Float = super.perimeter()
+}
+
+class Circle(val radius: Float) : Shape("circle") {
+    override fun area(): Float = 3.14159 * radius * radius
+    override fun perimeter(): Float = 2.0 * 3.14159 * radius
+}
+
+fun Float.roundTo(places: Int): Float {
+    var factor = 1.0
+    repeat(places) { factor *= 10.0 }
+    return (this * factor).round() / factor
+}
+
+fun main() {
+    val shapes: List<Shape> = [Rectangle(3.0, 4.0), Square(2.5), Circle(1.0)]
+
+    for (s in shapes) println(s.summary())
+
+    val largest = shapes.maxBy { it.area() }
+    println("largest: ${largest.name}")
+
+    for (s in shapes) {
+        val detail = when (s) {
+            is Circle -> "radius ${s.radius}"
+            is Rectangle -> "${s.width} x ${s.height}"
+            else -> "unknown"
+        }
+        println("${s.name} -> $detail")
+    }
+}

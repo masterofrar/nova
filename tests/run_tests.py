@@ -23,20 +23,23 @@ def run(cmd, stdin=None):
 def main():
     flt = sys.argv[1] if len(sys.argv) > 1 else ""
     passed, failed = 0, []
-    for name in sorted(os.listdir(os.path.join(HERE, "run"))):
-        if not name.endswith(".nv") or flt not in name:
+    examples = os.path.join(os.path.dirname(HERE), "examples")
+    run_files = [os.path.join(HERE, "run", n) for n in sorted(os.listdir(os.path.join(HERE, "run")))]
+    run_files += [os.path.join(examples, n) for n in sorted(os.listdir(examples))]
+    for path in run_files:
+        name = os.path.relpath(path, os.path.dirname(HERE))
+        if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
             continue
-        path = os.path.join(HERE, "run", name)
         want = open(path[:-3] + ".out").read()
         stdin_path = path[:-3] + ".in"
         stdin = open(stdin_path).read() if os.path.exists(stdin_path) else None
         p = run([NOVA, "run", path], stdin)
         if p.returncode == 0 and p.stdout == want:
             passed += 1
-            print(f"  ok    run/{name}")
+            print(f"  ok    {name}")
         else:
             failed.append(name)
-            print(f"  FAIL  run/{name}")
+            print(f"  FAIL  {name}")
             print("    --- expected ---\n" + "\n".join("    " + l for l in want.splitlines()))
             print("    --- got (stdout) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
             if p.stderr.strip():

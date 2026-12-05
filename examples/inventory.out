@@ -1,0 +1,13 @@
+in stock: [hammer, rice, wrench, tea]
+out of stock: [novel]
+total value: 250.0
+cheapest tool: wrench
+Tools: [hammer, wrench]
+Food: [rice, tea]
+Books: [novel]
+hammer   Acme
+rice     unknown supplier
+novel    Penguin
+wrench   unknown supplier
+tea      Leaf Co
+{the=3, cat=1, and=2, hat=1, bat=1}
