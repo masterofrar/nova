@@ -1,0 +1,7 @@
+// expect: is moved inside a loop
+class Job(val id: Int)
+fun run(j: Job) {}
+fun main() {
+    val j = Job(1)
+    for (i in 1..3) run(j)
+}

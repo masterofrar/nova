@@ -207,21 +207,22 @@ class Gen:
     def fields_in_order(self, info):
         return list(info.fields.values())
 
-    def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None):
+    def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None, decl_only=False):
         style = "dynparam" if (m.owner is not None and (m.owner.polymorphic)) else "param"
         params = []
         if this_param:
             params.append(this_param)
         elif self_kw:
             params.append(self_kw)
+        mut = "" if decl_only else "mut "
         for p in m.params:
             pt = p.ty
             if isinstance(pt, FnTy):
-                params.append(f"mut {rid(p.name)}: {self.rty(pt, style)}")
+                params.append(f"{mut}{rid(p.name)}: {self.rty(pt, style)}")
             elif isinstance(pt, RefTy):
                 params.append(f"{rid(p.name)}: {self.rty(pt)}")
             else:
-                params.append(f"mut {rid(p.name)}: {self.rty(pt)}")
+                params.append(f"{mut}{rid(p.name)}: {self.rty(pt)}")
         ret = self.c.fun_ret(m, None) if m.ret is None else m.ret
         r = "" if ret in (UNIT, None, ERROR) else f" -> {self.rty(ret, 'ret')}"
         g = f"<{generic}>" if generic else ""
@@ -233,7 +234,7 @@ class Gen:
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}>;")
         for m in info.methods.values():
-            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=m.is_abstract)
             if m.is_abstract:
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
             else:
@@ -319,7 +320,7 @@ class Gen:
         for m in info.methods.values():
             if m.is_override or m.name == "toString":
                 continue
-            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=m.is_abstract)
             if m.is_abstract:
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
             else:
@@ -1405,6 +1406,18 @@ class Gen:
         def aref(i):
             return self.ref_of(args[i].value)
 
+        if name in ("let", "also", "takeIf"):
+            cheap = is_cheap(bt)
+            if cheap:
+                arg = f"({recv}).clone()"
+            else:
+                arg = recv if recv_override is not None else self.ref_of(e.recv)
+            lam = self.lam(e, 0, None)
+            if name == "let":
+                return f"{{ let mut __f = {lam}; __f({arg}) }}"
+            if name == "also":
+                return f"{{ let __x = {arg}; let mut __f = {lam}; __f(__x.clone()); __x }}"
+            return f"{{ let __x = {arg}; let mut __f = {lam}; if __f(__x.clone()) {{ Some(__x) }} else {{ None }} }}"
         if name == "toString":
             return f"Str::from(show(&{r}))"
         if name == "copy":

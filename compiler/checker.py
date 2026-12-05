@@ -79,6 +79,9 @@ class Checker:
         # pass 1: names
         for d in decls:
             if isinstance(d, A.ClassDecl):
+                if d.type_params:
+                    self.err(f"generic classes like '{d.name}<...>' are not supported yet; generic functions are",
+                             d.loc, hint="use a concrete type for now, e.g. a class holding List<Int>")
                 if d.name in self.classes or d.name in PRIMS:
                     self.err(f"'{d.name}' is already defined", d.loc)
                 self.classes[d.name] = ClassInfo(d.name, d, d.kind, set(d.modifiers))
@@ -1972,6 +1975,26 @@ class Checker:
             return STRING
         if name == "copy" and n == 0 and not is_cheap(bt) and bt is not ERROR:
             return bt
+        if name in ("let", "also", "takeIf") and n == 1 and bt is not ERROR:
+            lp = bt if is_cheap(bt) else RefTy(bt)
+            if name == "let":
+                ft = self.lam_arg(e, 0, [lp], None)
+                r = ft.ret
+                if isinstance(r, RefTy):
+                    if is_cheap(r.inner):
+                        r = r.inner
+                    else:
+                        self.err("`let` must return a new value, not a borrowed one; use .copy()", e.loc)
+                return r
+            if name == "also":
+                self.lam_arg(e, 0, [lp], UNIT)
+                if not is_cheap(bt):
+                    self.err("`also` on objects isn't supported yet", e.loc)
+                return bt
+            self.lam_arg(e, 0, [lp], BOOL)
+            if not is_cheap(bt):
+                self.err("`takeIf` on objects isn't supported yet", e.loc)
+            return nullable(bt)
         if isinstance(bt, EnumTy) and name in ("ordinal", "name"):
             want(0)
             return INT if name == "ordinal" else STRING

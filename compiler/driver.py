@@ -161,6 +161,9 @@ def cargo_build(path, rust, release=False, quiet=True):
                 continue
             seen.add(key)
             err = NovaError(text, loc, hint)
+            if text == m["message"]:
+                err.notes.append((None, "this error comes from the Rust backend, which means the Nova compiler "
+                                        "missed it; please report it (run with NOVA_DEBUG=1 for details)"))
             if os.environ.get("NOVA_DEBUG"):
                 err.notes.append((None, "rustc: " + m.get("rendered", "")))
             errors.append(err)

@@ -1,0 +1,86 @@
+// object details: property initializers, init blocks, toString, grandparent fields,
+// mutation through `mut ref`, lists of objects, borrowing
+open class Vehicle(val wheels: Int) {
+    var odometer = 0
+    val label: String = "vehicle with $wheels wheels"
+    init {
+        odometer = wheels * 10
+    }
+    mut fun drive(km: Int) { odometer += km }
+    open fun honk(): String = "beep"
+    override fun toString(): String = "Vehicle($wheels, $odometer km)"
+}
+
+open class Car(val brand: String) : Vehicle(4) {
+    override fun honk(): String = "$brand honks"
+}
+
+class SportsCar(brand: String, val topSpeed: Int) : Car(brand) {
+    override fun honk(): String = super.honk() + " loudly"
+    fun info(): String = "$brand: $wheels wheels, top $topSpeed, odo $odometer"
+}
+
+class Account(val owner: String) {
+    var balance = 0
+    val history: List<String> = []
+    mut fun deposit(amount: Int) {
+        balance += amount
+        history.add("+$amount")
+    }
+    mut fun withdraw(amount: Int): Result<Int, String> {
+        if (amount > balance) return Err("insufficient funds: $balance < $amount")
+        balance -= amount
+        history.add("-$amount")
+        return Ok(balance)
+    }
+}
+
+fun payDay(acc: mut ref Account, amount: Int) {
+    acc.deposit(amount)
+}
+
+fun audit(acc: ref Account): String = "${acc.owner}: ${acc.balance} ${acc.history}"
+
+data class Point(val x: Int, val y: Int) {
+    fun dist2(): Int = x * x + y * y
+}
+
+fun main() {
+    var s = SportsCar("Zoom", 300)
+    println(s.info())
+    s.drive(25)
+    println(s.info())
+    println(s.honk())
+    println(s.label)
+    println(s)
+
+    var v: Vehicle = SportsCar("Bolt", 250)
+    v.drive(5)
+    println("${v.wheels} wheels, ${v.odometer} km: ${v.honk()}")
+    println(v)
+
+    var acc = Account("Lina")
+    acc.deposit(100)
+    payDay(mut ref acc, 50)
+    println(acc.withdraw(30))
+    println(acc.withdraw(500))
+    println(audit(ref acc))
+
+    val pts = [Point(3, 4), Point(1, 1), Point(0, 5)]
+    val far = pts.filter { it.dist2() > 10 }
+    println(far)
+    val nearest = pts.minBy { it.dist2() }
+    println(nearest)
+    val moved = pts.map { it.copy(x = it.x + 1) }
+    println(moved)
+    val p = Point(1, 2)
+    val q = p.copy()
+    println(p == q)
+
+    var garage: List<Vehicle> = []
+    garage.add(Car("A"))
+    garage.add(SportsCar("B", 200))
+    garage.add(Vehicle(2))
+    for (g in garage) println(g.honk())
+    println(garage.size)
+}

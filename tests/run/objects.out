@@ -1,0 +1,18 @@
+Zoom: 4 wheels, top 300, odo 40
+Zoom: 4 wheels, top 300, odo 65
+Zoom honks loudly
+vehicle with 4 wheels
+Vehicle(4, 65 km)
+4 wheels, 45 km: Bolt honks loudly
+Vehicle(4, 45 km)
+Ok(120)
+Err(insufficient funds: 120 < 500)
+Lina: 120 [+100, +50, -30]
+[Point(x=3, y=4), Point(x=0, y=5)]
+Point(x=1, y=1)
+[Point(x=4, y=4), Point(x=2, y=1), Point(x=1, y=5)]
+true
+A honks
+B honks loudly
+beep
+3
