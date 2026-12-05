@@ -1,0 +1,4 @@
+// expect: expected Int but found String
+fun main() {
+    val x: Int = "hello"
+}

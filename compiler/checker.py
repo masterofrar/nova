@@ -1,0 +1,2265 @@
+"""Nova type checker: resolves names, infers and checks types, annotates the AST.
+
+Every expression gets `.ty`. Calls, names and members get extra fields that tell
+the code generator what they refer to (see the `kind` attributes set below).
+"""
+from dataclasses import dataclass
+from . import ast as A
+from .types import *
+from .diagnostics import NovaError, NovaErrors
+
+
+@dataclass(eq=False)
+class VarInfo:
+    name: str
+    ty: Ty
+    mutable: bool
+    kind: str = "local"        # local | param | this
+    smart: str = None          # smart-cast kind applied in this scope
+
+
+class Scope:
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.vars = {}
+
+    def lookup(self, name):
+        s = self
+        while s:
+            if name in s.vars:
+                return s.vars[name]
+            s = s.parent
+        return None
+
+    def define(self, v):
+        self.vars[v.name] = v
+        return v
+
+
+class FunCtx:
+    def __init__(self, fun=None, ret=None, cls=None, this_ty=None, mut_this=False, is_lambda=False, ext_recv=None):
+        self.fun = fun
+        self.ret = ret
+        self.cls = cls
+        self.this_ty = this_ty
+        self.mut_this = mut_this
+        self.is_lambda = is_lambda
+        self.labels = []
+        self.loops = 0
+        self.ext_recv = ext_recv
+        self.inferred_ret = []
+
+
+BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
+                "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
+                "floor", "ceil", "pow"}
+
+
+class Checker:
+    def __init__(self, program: A.Program):
+        self.prog = program
+        self.errors = []
+        self.classes = {}
+        self.enums = {}
+        self.unions = {}
+        self.funs = {}
+        self.exts = {}       # (type key name, method name) -> FunInfo
+        self.topvals = {}
+        self.global_scope = Scope()
+        self.ctx = None
+        self.scope = None
+
+    # ------------------------------------------------------------ errors
+    def err(self, msg, loc, hint=None):
+        self.errors.append(NovaError(msg, loc, hint))
+
+    # ------------------------------------------------------------ declarations
+    def run(self):
+        decls = self.prog.decls
+        # pass 1: names
+        for d in decls:
+            if isinstance(d, A.ClassDecl):
+                if d.name in self.classes or d.name in PRIMS:
+                    self.err(f"'{d.name}' is already defined", d.loc)
+                self.classes[d.name] = ClassInfo(d.name, d, d.kind, set(d.modifiers))
+            elif isinstance(d, A.EnumDecl):
+                self.enums[d.name] = EnumInfo(d.name, d.cases, d)
+            elif isinstance(d, A.UnionDecl):
+                self.unions[d.name] = UnionInfo(d.name, [], d)
+        # pass 2: hierarchy
+        for info in self.classes.values():
+            d = info.decl
+            if d.base:
+                b = self.classes.get(d.base.name)
+                if not b:
+                    self.err(f"unknown base class '{d.base.name}'", d.base.loc)
+                elif b.is_interface:
+                    self.err(f"'{b.name}' is an interface; implement it without parentheses: `: {b.name}`", d.base.loc)
+                elif not (b.is_open or b.is_abstract):
+                    self.err(f"class '{b.name}' is final and cannot be inherited from",
+                             d.base.loc, hint=f"mark it `open class {b.name}` to allow subclasses")
+                else:
+                    info.base = b
+                    b.subclasses.append(info)
+            for itr in d.interfaces:
+                i = self.classes.get(itr.name)
+                if not i:
+                    self.err(f"unknown interface '{itr.name}'", itr.loc)
+                elif not i.is_interface:
+                    if info.kind == "class" and info.base is None and (i.is_open or i.is_abstract):
+                        self.err(f"'{i.name}' is a class; call its constructor: `: {i.name}()`", itr.loc)
+                    else:
+                        self.err(f"'{i.name}' is not an interface", itr.loc)
+                else:
+                    info.interfaces.append(i)
+                    i.implementors.append(info)
+        # cycle check
+        for info in self.classes.values():
+            seen = set()
+            c = info
+            while c:
+                if c.name in seen:
+                    self.err(f"class '{info.name}' inherits from itself", info.decl.loc)
+                    info.base = None
+                    break
+                seen.add(c.name)
+                c = c.base
+        for u in self.unions.values():
+            u.members = [self.resolve_type(t) for t in u.decl.members]
+        # pass 3: members and functions
+        for info in self.classes.values():
+            self.declare_members(info)
+        for d in decls:
+            if isinstance(d, A.FunDecl):
+                f = self.declare_fun(d, None)
+                if d.receiver:
+                    key = self.type_key(f.receiver)
+                    self.exts[(key, d.name)] = f
+                else:
+                    if d.name in self.funs:
+                        self.err(f"function '{d.name}' is already defined (overloading is not supported yet)", d.loc)
+                    self.funs[d.name] = f
+        # pass 4: override checks
+        for info in self.classes.values():
+            self.check_overrides(info)
+        # pass 5: top-level vals (in order)
+        self.scope = self.global_scope
+        for d in decls:
+            if isinstance(d, A.TopVal):
+                self.ctx = FunCtx()
+                self.check_var_decl(d.decl, top=True)
+        # pass 6: bodies
+        for d in decls:
+            if isinstance(d, A.FunDecl):
+                f = self.exts.get((self.type_key(self.resolve_type(d.receiver)), d.name)) if d.receiver else self.funs.get(d.name)
+                if f and f.decl is d:
+                    self.check_fun_body(f)
+            elif isinstance(d, A.ClassDecl):
+                self.check_class_body(self.classes[d.name])
+        if "main" not in self.funs:
+            self.err("the program has no `fun main()`", self.prog.loc)
+        if self.errors:
+            raise NovaErrors(self.errors)
+        from .ownership import check_ownership
+        self.errors = check_ownership(self)
+        if self.errors:
+            raise NovaErrors(self.errors)
+        return self
+
+    def type_key(self, t):
+        t = strip_ref(t)
+        if isinstance(t, NullableTy):
+            t = t.inner
+        if isinstance(t, Prim):
+            return t.name
+        if isinstance(t, (ClassTy, EnumTy, UnionTy)):
+            return t.info.name
+        if isinstance(t, ListTy):
+            return "List"
+        if isinstance(t, MapTy):
+            return "Map"
+        return str(t)
+
+    def resolve_type(self, tr, tvars=None):
+        if tr is None:
+            return None
+        tvars = tvars or {}
+        if tr.name == "(fn)":
+            t = FnTy([self.resolve_type(p, tvars) for p in tr.fn_params], self.resolve_type(tr.fn_ret, tvars))
+        elif tr.name in tvars:
+            t = tvars[tr.name]
+        elif tr.name in PRIMS:
+            t = PRIMS[tr.name]
+        elif tr.name in ("List", "MutableList", "ArrayList"):
+            if len(tr.args) != 1:
+                self.err("List needs one type argument, e.g. List<Int>", tr.loc)
+                t = ListTy(ERROR)
+            else:
+                t = ListTy(self.resolve_type(tr.args[0], tvars))
+        elif tr.name in ("Map", "MutableMap", "HashMap"):
+            if len(tr.args) != 2:
+                self.err("Map needs two type arguments, e.g. Map<String, Int>", tr.loc)
+                t = MapTy(ERROR, ERROR)
+            else:
+                t = MapTy(self.resolve_type(tr.args[0], tvars), self.resolve_type(tr.args[1], tvars))
+        elif tr.name == "Result":
+            if len(tr.args) != 2:
+                self.err("Result needs two type arguments, e.g. Result<Int, String>", tr.loc)
+                t = ResultTy(ERROR, ERROR)
+            else:
+                t = ResultTy(self.resolve_type(tr.args[0], tvars), self.resolve_type(tr.args[1], tvars))
+        elif tr.name == "IntRange":
+            t = RANGE
+        elif tr.name in self.classes:
+            t = ClassTy(self.classes[tr.name])
+        elif tr.name in self.enums:
+            t = EnumTy(self.enums[tr.name])
+        elif tr.name in self.unions:
+            t = UnionTy(self.unions[tr.name])
+        else:
+            self.err(f"unknown type '{tr.name}'", tr.loc)
+            t = ERROR
+        if tr.nullable:
+            t = nullable(t)
+        if tr.ref:
+            t = RefTy(t, tr.ref == "mut")
+        return t
+
+    def declare_fun(self, d: A.FunDecl, owner):
+        tvars = {}
+        tlist = []
+        for (name, bound) in d.type_params:
+            tv = TVar(name)
+            tvars[name] = tv
+            tlist.append(tv)
+        for (name, bound) in d.type_params:
+            if bound:
+                tvars[name].bound = self.resolve_type(bound, tvars)
+        params = []
+        for p in d.params:
+            pt = self.resolve_type(p.type, tvars)
+            if p.vararg:
+                pt = ListTy(pt)
+            params.append(ParamInfo(p.name, pt, p.default, p.vararg))
+        ret = self.resolve_type(d.ret, tvars) if d.ret else None
+        if ret is None and not isinstance(d.body, A.Expr):
+            ret = UNIT
+        mods = set(d.modifiers)
+        if owner and owner.is_interface and d.body is None:
+            mods.add("abstract")
+        f = FunInfo(d.name, params, ret, d, owner, tlist, None, mods)
+        if d.receiver:
+            f.receiver = self.resolve_type(d.receiver, tvars)
+        f.tvars = tvars
+        return f
+
+    def declare_members(self, info: ClassInfo):
+        d = info.decl
+        for p in d.params:
+            pt = self.resolve_type(p.type)
+            info.ctor_params.append(ParamInfo(p.name, pt, p.default))
+            if p.prop:
+                info.fields[p.name] = FieldInfo(p.name, pt, p.prop == "var", info, None, True, p.visibility, p.loc)
+        for m in d.members:
+            if isinstance(m, A.PropDecl):
+                if m.name in info.fields:
+                    self.err(f"property '{m.name}' is already defined", m.loc)
+                pt = self.resolve_type(m.type) if m.type else None
+                if info.is_interface:
+                    self.err("interfaces cannot hold properties in this version; use a method", m.loc)
+                if m.init is None and pt is None:
+                    self.err(f"property '{m.name}' needs a type or an initial value", m.loc)
+                if m.init is None and "abstract" not in m.modifiers:
+                    self.err(f"property '{m.name}' must be initialized", m.loc)
+                info.fields[m.name] = FieldInfo(m.name, pt, m.mutable, info, m.init, False, "public", m.loc)
+            elif isinstance(m, A.FunDecl):
+                if m.name in info.methods:
+                    self.err(f"method '{m.name}' is already defined in '{info.name}'", m.loc)
+                f = self.declare_fun(m, info)
+                if m.body is None and not ("abstract" in m.modifiers or info.is_interface):
+                    self.err(f"method '{m.name}' has no body; mark it `abstract` or add a body", m.loc)
+                if "abstract" in m.modifiers and not info.is_abstract:
+                    self.err(f"abstract method '{m.name}' in non-abstract class '{info.name}'", m.loc,
+                             hint=f"mark the class `abstract class {info.name}`")
+                info.methods[m.name] = f
+        if info.is_data and not d.params:
+            self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
+        if info.is_data and (info.is_open or info.is_abstract):
+            self.err("a data class cannot be open or abstract", d.loc)
+
+    def check_overrides(self, info: ClassInfo):
+        for name, m in info.methods.items():
+            parent_m = None
+            for c in info.ancestors():
+                if name in c.methods:
+                    parent_m = c.methods[name]
+                    break
+            if parent_m is None:
+                for i in info.all_interfaces():
+                    if name in i.methods:
+                        parent_m = i.methods[name]
+                        break
+            if name == "toString" and parent_m is None:
+                if "override" not in m.modifiers:
+                    self.err("toString() must be declared with `override`", m.decl.loc)
+                continue
+            if m.is_override:
+                if parent_m is None:
+                    self.err(f"'{name}' overrides nothing: no base class or interface declares it", m.decl.loc)
+                elif not parent_m.is_open and not (parent_m.owner and parent_m.owner.is_interface):
+                    self.err(f"'{name}' in '{parent_m.owner.name}' is final and cannot be overridden",
+                             m.decl.loc, hint=f"mark it `open fun {name}` in '{parent_m.owner.name}'")
+                elif len(parent_m.params) != len(m.params) or any(
+                        str(a.ty) != str(b.ty) for a, b in zip(parent_m.params, m.params)):
+                    self.err(f"'{name}' must take the same parameters as the method it overrides", m.decl.loc)
+            elif parent_m is not None:
+                self.err(f"'{name}' hides '{parent_m.owner.name}.{name}'; add `override`", m.decl.loc)
+        if not info.is_abstract and info.kind == "class":
+            missing = []
+            for c in info.ancestors() + info.all_interfaces():
+                for name, m in c.methods.items():
+                    if m.is_abstract:
+                        impl = self.find_impl(info, name)
+                        if impl is None or impl.is_abstract:
+                            missing.append(f"{c.name}.{name}")
+            if missing:
+                self.err(f"class '{info.name}' must implement: {', '.join(sorted(set(missing)))}", info.decl.loc,
+                         hint="implement them with `override fun`, or mark the class abstract")
+
+    def find_impl(self, info, name):
+        for c in info.chain():
+            if name in c.methods and not c.methods[name].is_abstract:
+                return c.methods[name]
+        for i in info.all_interfaces():
+            if name in i.methods and not i.methods[name].is_abstract:
+                return i.methods[name]
+        return None
+
+    # ------------------------------------------------------------ bodies
+    def check_class_body(self, info: ClassInfo):
+        d = info.decl
+        this_ty = ClassTy(info)
+        # base constructor args, field initializers, init blocks: ctor params are in scope
+        self.ctx = FunCtx(cls=info, this_ty=this_ty, mut_this=True)
+        self.scope = Scope(self.global_scope)
+        for p in info.ctor_params:
+            self.scope.define(VarInfo(p.name, p.ty, False, "param"))
+            if p.default is not None:
+                self.check_expr(p.default, p.ty)
+                self.expect_assignable(p.default, p.ty)
+        if info.base:
+            self.check_args(d.base_args, info.base.ctor_params, d.loc, f"constructor of {info.base.name}")
+            d.base_resolved = self.resolve_args(d.base_args, info.base.ctor_params, {})
+        elif d.base_args:
+            pass
+        for m in d.members:
+            if isinstance(m, A.PropDecl):
+                f = info.fields[m.name]
+                if m.init is not None:
+                    t = self.check_expr(m.init, f.ty)
+                    if f.ty is None:
+                        f.ty = self.widen(t, m.init)
+                    else:
+                        self.expect_assignable(m.init, f.ty)
+            elif isinstance(m, A.InitBlock):
+                self.check_block(m.body)
+        for m in info.methods.values():
+            self.check_fun_body(m)
+
+    def check_fun_body(self, f: FunInfo):
+        d = f.decl
+        if d.body is None or getattr(d, "checked", False):
+            return
+        d.checked = True
+        saved_ctx, saved_scope = self.ctx, self.scope
+        cls = f.owner
+        this_ty = ClassTy(cls) if cls else None
+        if f.receiver is not None:
+            this_ty = strip_ref(f.receiver)
+        self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
+        self.scope = Scope(self.global_scope)
+        for p in f.params:
+            self.scope.define(VarInfo(p.name, p.ty, False, "param"))
+            if p.default is not None:
+                self.check_expr(p.default, p.ty)
+                self.expect_assignable(p.default, p.ty)
+        if isinstance(d.body, A.Block):
+            self.check_block(d.body)
+            if f.ret not in (UNIT, NOTHING) and not self.block_returns(d.body):
+                self.err(f"function '{f.name}' must return a {f.ret} on every path", d.loc)
+        else:
+            f.checking = True
+            t = self.check_expr(d.body, f.ret)
+            f.checking = False
+            if f.ret is None:
+                f.ret = self.widen(t, d.body)
+            else:
+                self.expect_assignable(d.body, f.ret)
+        self.ctx, self.scope = saved_ctx, saved_scope
+
+    def widen(self, t, e):
+        if t is NULL:
+            self.err("can't infer a type from `null` alone; declare it, e.g. `val x: String? = null`", e.loc)
+            return NullableTy(ERROR)
+        return t
+
+    def fun_ret(self, f: FunInfo, loc):
+        if f.ret is None:
+            if f.checking:
+                self.err(f"recursive function '{f.name}' needs an explicit return type", loc)
+                return ERROR
+            self.check_fun_body(f)
+        return f.ret or ERROR
+
+    def block_returns(self, b):
+        if not b.stmts:
+            return False
+        last = b.stmts[-1]
+        return self.stmt_returns(last)
+
+    def stmt_returns(self, s):
+        if isinstance(s, A.Return):
+            return True
+        if isinstance(s, A.ExprStmt):
+            e = s.expr
+            if isinstance(e, A.Call) and isinstance(e.callee, A.Name) and e.callee.name in ("panic", "TODO"):
+                return True
+            if isinstance(e, A.IfExpr):
+                return e.els is not None and self.block_returns(e.then) and (
+                    self.block_returns(e.els) if isinstance(e.els, A.Block) else self.stmt_returns(A.ExprStmt(e.els.loc, e.els)))
+            if isinstance(e, A.WhenExpr):
+                return getattr(e, "exhaustive", False) and all(self.block_returns(br.body) for br in e.branches)
+        if isinstance(s, A.While) and isinstance(s.cond, A.BoolLit) and s.cond.value and not self.has_break(s.body):
+            return True
+        return False
+
+    def has_break(self, node):
+        found = False
+
+        def walk(n):
+            nonlocal found
+            if isinstance(n, A.Break):
+                found = True
+            elif isinstance(n, (A.While, A.For)):
+                return  # inner loops own their breaks (labels aside)
+            elif isinstance(n, A.Block):
+                for s in n.stmts:
+                    walk(s)
+            elif isinstance(n, A.ExprStmt):
+                walk(n.expr)
+            elif isinstance(n, A.IfExpr):
+                walk(n.then)
+                if n.els:
+                    walk(n.els)
+            elif isinstance(n, A.WhenExpr):
+                for b in n.branches:
+                    walk(b.body)
+        walk(node)
+        return found
+
+    def push_scope(self):
+        self.scope = Scope(self.scope)
+
+    def pop_scope(self):
+        self.scope = self.scope.parent
+
+    def check_block(self, b: A.Block, value_needed=False, expected=None):
+        """Returns the block's value type (type of the last expression statement) or UNIT."""
+        self.push_scope()
+        t = UNIT
+        for i, s in enumerate(b.stmts):
+            last = i == len(b.stmts) - 1
+            if last and value_needed and isinstance(s, A.ExprStmt):
+                t = self.check_expr(s.expr, expected)
+                s.is_value = True
+            else:
+                self.check_stmt(s)
+                self.early_exit_smart(s)
+                if last and isinstance(s, (A.Return, A.Break, A.Continue)):
+                    t = NOTHING
+                elif last and isinstance(s, A.ExprStmt) and s.expr.ty is NOTHING:
+                    t = NOTHING
+        self.pop_scope()
+        return t
+
+    def early_exit_smart(self, s):
+        """`if (x == null) return ...` narrows x to non-null for the rest of the block."""
+        if isinstance(s, A.ExprStmt) and isinstance(s.expr, A.IfExpr) and s.expr.els is None:
+            e = s.expr
+            if self.block_returns(e.then) or (e.then.stmts and isinstance(e.then.stmts[-1], (A.Break, A.Continue))):
+                sc = self.negative_smart_cast_of(e.cond)
+                if sc and sc[1] == "nonnull":
+                    self.apply_smart(sc)
+                    s.after_smart = sc
+
+    # ------------------------------------------------------------ statements
+    def check_stmt(self, s):
+        if isinstance(s, A.VarDecl):
+            self.check_var_decl(s)
+        elif isinstance(s, A.ExprStmt):
+            t = self.check_expr(s.expr, None, stmt=True)
+            if isinstance(strip_ref(t), ResultTy) and not isinstance(s.expr, (A.IfExpr, A.WhenExpr)):
+                self.err("this Result is ignored; handle the error or propagate it with `?`", s.expr.loc,
+                         hint="write `val _ = ...` only if you really mean to drop it")
+        elif isinstance(s, A.Assign):
+            self.check_assign(s)
+        elif isinstance(s, A.Return):
+            ctx = self.ctx
+            if ctx.is_lambda:
+                self.err("`return` is not allowed inside a lambda; the last expression is its result", s.loc)
+                return
+            ret = ctx.ret
+            s.fun_ret = ret
+            if s.value is None:
+                if ret not in (None, UNIT):
+                    self.err(f"this function must return a {ret}", s.loc)
+            else:
+                t = self.check_expr(s.value, ret)
+                if ret is None:
+                    ctx.inferred_ret.append(t)
+                elif ret is UNIT and t is not UNIT:
+                    self.err("this function returns nothing (Unit); remove the value or declare a return type", s.value.loc)
+                else:
+                    self.expect_assignable(s.value, ret)
+        elif isinstance(s, (A.Break, A.Continue)):
+            if self.ctx.loops == 0:
+                self.err(f"`{'break' if isinstance(s, A.Break) else 'continue'}` outside a loop", s.loc)
+            if s.label and s.label not in self.ctx.labels:
+                self.err(f"no enclosing loop is labelled '{s.label}'", s.loc)
+        elif isinstance(s, A.While):
+            t = self.check_expr(s.cond, BOOL)
+            self.expect_type(s.cond, BOOL)
+            self.ctx.loops += 1
+            self.ctx.labels.append(s.label)
+            self.check_block(s.body)
+            self.ctx.labels.pop()
+            self.ctx.loops -= 1
+        elif isinstance(s, A.For):
+            self.check_for(s)
+        else:
+            self.err("unsupported statement", s.loc)
+
+    def check_var_decl(self, s: A.VarDecl, top=False):
+        dt = self.resolve_type(s.type) if s.type else None
+        if s.init is None:
+            if dt is None:
+                self.err(f"'{s.name}' needs a type or an initial value", s.loc)
+                dt = ERROR
+            t = dt
+            s.uninit = True
+        else:
+            it = self.check_expr(s.init, dt)
+            if dt is not None:
+                self.expect_assignable(s.init, dt)
+                t = dt
+            else:
+                if it is UNIT:
+                    self.err("this expression has no value (Unit)", s.init.loc)
+                t = self.widen(it, s.init)
+        s.decl_ty = t
+        if self.scope.lookup(s.name) and self.scope.lookup(s.name).kind == "this":
+            pass
+        s.var = self.scope.define(VarInfo(s.name, t, s.mutable))
+        if top:
+            s.var.kind = "global"
+            if s.mutable:
+                self.err("top-level `var` isn't supported; use a top-level `val` or keep state in a class", s.loc)
+            self.topvals[s.name] = s
+
+    def check_assign(self, s: A.Assign):
+        tgt = s.target
+        if isinstance(tgt, A.Index):
+            ot = strip_ref(self.check_expr(tgt.obj))
+            if isinstance(ot, ListTy):
+                self.check_expr(tgt.index, INT)
+                self.expect_type(tgt.index, INT)
+                tgt.ty = ot.elem
+                tgt.kind = "list"
+            elif isinstance(ot, MapTy):
+                self.check_expr(tgt.index, ot.k)
+                self.expect_assignable(tgt.index, ot.k)
+                tgt.ty = ot.v
+                tgt.kind = "map"
+            else:
+                if ot is not ERROR:
+                    self.err(f"can't assign by index into a {ot}", tgt.loc)
+                tgt.ty = ERROR
+            tt = tgt.ty
+            self.check_mutable_root(tgt.obj, s.loc)
+        else:
+            tt = self.check_expr(tgt)
+            if isinstance(tgt, A.Name):
+                v = getattr(tgt, "var", None)
+                f = getattr(tgt, "field", None)
+                if v is not None:
+                    if not v.mutable:
+                        self.err(f"'{v.name}' is a `val` and can't be reassigned", s.loc,
+                                 hint=f"declare it with `var {v.name}`")
+                    if v.smart:
+                        self.err(f"'{v.name}' is smart-cast here and can't be reassigned inside this branch", s.loc)
+                elif f is not None:
+                    self.check_field_assign(f, s.loc)
+                    self.check_mutable_root(tgt, s.loc)
+                elif tt is not ERROR:
+                    self.err("can't assign to this", s.loc)
+            elif isinstance(tgt, A.Member):
+                f = getattr(tgt, "field", None)
+                if f is None:
+                    if tt is not ERROR:
+                        self.err(f"can't assign to '{tgt.name}'", s.loc)
+                else:
+                    self.check_field_assign(f, s.loc)
+                    self.check_mutable_root(tgt.obj, s.loc)
+            else:
+                self.err("can't assign to this expression", s.loc)
+        base = strip_ref(tt)
+        if s.op == "=":
+            self.check_expr(s.value, base)
+            self.expect_assignable(s.value, base)
+        else:
+            vt = self.check_expr(s.value, base)
+            op = s.op[0]
+            if base is STRING and op == "+":
+                pass
+            elif base in (INT, FLOAT):
+                self.expect_assignable(s.value, base)
+            elif base is not ERROR:
+                self.err(f"'{s.op}' needs a number, not {base}", s.loc)
+        s.target_ty = base
+
+    def check_field_assign(self, f, loc):
+        if not f.mutable:
+            self.err(f"property '{f.name}' is a `val` and can't be changed", loc,
+                     hint=f"declare it with `var {f.name}`")
+
+    def check_mutable_root(self, e, loc):
+        """Writing through `x.f` or `x[i]` needs x to be writable."""
+        while isinstance(e, (A.Member, A.Index)):
+            e = e.obj
+        if isinstance(e, A.This) or (isinstance(e, A.Name) and getattr(e, "field", None) is not None):
+            if not self.ctx.mut_this and self.ctx.cls is not None and not getattr(self.ctx, "in_ctor", False):
+                if self.ctx.fun is not None:
+                    self.err(f"method '{self.ctx.fun.name}' changes the object; declare it `mut fun {self.ctx.fun.name}`", loc)
+        elif isinstance(e, A.Name):
+            v = getattr(e, "var", None)
+            if v is not None and isinstance(v.ty, RefTy) and not v.ty.mut:
+                self.err(f"'{v.name}' is borrowed read-only; take it as `mut ref` to change it", loc)
+
+    def check_for(self, s: A.For):
+        it = strip_ref(self.check_expr(s.iterable))
+        if it is RANGE:
+            elem = INT
+            s.iter_kind = "range"
+        elif isinstance(it, ListTy):
+            elem = it.elem if is_cheap(it.elem) else RefTy(it.elem)
+            s.iter_kind = "list"
+        elif isinstance(it, MapTy):
+            self.err("iterate a map with `for (k in m.keys)` or `for (v in m.values)`", s.iterable.loc)
+            elem = ERROR
+            s.iter_kind = "list"
+        elif it is STRING:
+            elem = CHAR
+            s.iter_kind = "string"
+        elif it is ERROR:
+            elem = ERROR
+            s.iter_kind = "list"
+        else:
+            self.err(f"can't loop over a {it}", s.iterable.loc)
+            elem = ERROR
+            s.iter_kind = "list"
+        self.push_scope()
+        if s.index_var:
+            self.scope.define(VarInfo(s.index_var, INT, False))
+        s.var_info = self.scope.define(VarInfo(s.var, elem, False))
+        s.elem_ty = elem
+        self.ctx.loops += 1
+        self.ctx.labels.append(s.label)
+        self.check_block(s.body)
+        self.ctx.labels.pop()
+        self.ctx.loops -= 1
+        self.pop_scope()
+
+    # ------------------------------------------------------------ type relations
+    def assignable(self, src, dst):
+        if src is ERROR or dst is ERROR or src is None or dst is None:
+            return True
+        if src == dst:
+            return True
+        if src is NOTHING:
+            return True
+        if isinstance(dst, RefTy):
+            if isinstance(src, RefTy):
+                return (src.mut or not dst.mut) and self.assignable(src.inner, dst.inner)
+            return False
+        if isinstance(src, RefTy):
+            # a borrowed cheap value can be copied out
+            if is_cheap(src.inner):
+                return self.assignable(src.inner, dst)
+            return False
+        if src is NULL:
+            return isinstance(dst, NullableTy)
+        if isinstance(dst, NullableTy):
+            if isinstance(src, NullableTy):
+                return self.assignable(src.inner, dst.inner)
+            return self.assignable(src, dst.inner)
+        if isinstance(src, ClassTy) and isinstance(dst, ClassTy):
+            return src.info.is_subclass_of(dst.info)
+        if isinstance(dst, UnionTy):
+            if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
+                return True
+        if isinstance(src, ListTy) and isinstance(dst, ListTy):
+            return src.elem == dst.elem or src.elem is NOTHING
+        if isinstance(src, FnTy) and isinstance(dst, FnTy):
+            return len(src.params) == len(dst.params) and self.assignable(src.ret, dst.ret)
+        if isinstance(src, ResultTy) and isinstance(dst, ResultTy):
+            return (src.ok is NOTHING or self.assignable(src.ok, dst.ok)) and (src.err is NOTHING or self.assignable(src.err, dst.err))
+        return False
+
+    def expect_assignable(self, e, dst):
+        if not self.assignable(e.ty, dst):
+            src = e.ty
+            hint = None
+            if isinstance(src, RefTy) and not isinstance(dst, RefTy):
+                hint = "this value is borrowed; make an owned copy with `.copy()`"
+            elif src is INT and dst is FLOAT:
+                hint = "convert it with `.toFloat()`"
+            elif src is FLOAT and dst is INT:
+                hint = "convert it with `.toInt()`"
+            elif isinstance(src, NullableTy) and self.assignable(src.inner, dst):
+                hint = "it may be null; use `?: default`, check `!= null` first, or `!!`"
+            elif isinstance(dst, RefTy) and self.assignable(src, dst.inner):
+                hint = f"lend it with `{'mut ref' if dst.mut else 'ref'} <value>`"
+            self.err(f"expected {dst} but found {src}", e.loc, hint)
+            return False
+        return True
+
+    def expect_type(self, e, t):
+        if e.ty is ERROR or t is ERROR:
+            return
+        if strip_ref(e.ty) != t:
+            self.err(f"expected {t} but found {e.ty}", e.loc)
+
+    def join(self, a, b, loc):
+        a2, b2 = a, b
+        if a is NOTHING:
+            return b
+        if b is NOTHING:
+            return a
+        if a is ERROR or b is ERROR:
+            return ERROR
+        if isinstance(a, RefTy) and is_cheap(a.inner):
+            a = a.inner
+        if isinstance(b, RefTy) and is_cheap(b.inner):
+            b = b.inner
+        if a == b:
+            return a
+        if a is NULL:
+            return nullable(b)
+        if b is NULL:
+            return nullable(a)
+        if isinstance(a, NullableTy) or isinstance(b, NullableTy):
+            ia = a.inner if isinstance(a, NullableTy) else a
+            ib = b.inner if isinstance(b, NullableTy) else b
+            j = self.join(ia, ib, loc)
+            return nullable(j) if j is not ERROR else ERROR
+        if isinstance(a, ClassTy) and isinstance(b, ClassTy):
+            c = common_ancestor(a.info, b.info)
+            if c:
+                return ClassTy(c)
+        if self.assignable(a, b):
+            return b
+        if self.assignable(b, a):
+            return a
+        self.err(f"branches have different types: {a2} and {b2}", loc)
+        return ERROR
+
+    # ------------------------------------------------------------ expressions
+    def check_expr(self, e, expected=None, stmt=False):
+        t = self._check_expr(e, expected, stmt)
+        e.ty = t if t is not None else ERROR
+        return e.ty
+
+    def _check_expr(self, e, expected, stmt):
+        m = getattr(self, "x_" + type(e).__name__)
+        return m(e, expected, stmt)
+
+    def x_IntLit(self, e, expected, stmt):
+        if strip_ref(expected) is FLOAT or (isinstance(expected, NullableTy) and expected.inner is FLOAT):
+            e.as_float = True
+            return FLOAT
+        return INT
+
+    def x_FloatLit(self, e, expected, stmt):
+        return FLOAT
+
+    def x_BoolLit(self, e, expected, stmt):
+        return BOOL
+
+    def x_CharLit(self, e, expected, stmt):
+        return CHAR
+
+    def x_StrLit(self, e, expected, stmt):
+        return STRING
+
+    def x_NullLit(self, e, expected, stmt):
+        return NULL
+
+    def x_Template(self, e, expected, stmt):
+        for p in e.parts:
+            if not isinstance(p, str):
+                t = self.check_expr(p)
+                if isinstance(strip_ref(t), FnTy):
+                    self.err("a function can't be printed", p.loc)
+                if t is UNIT:
+                    self.err("this expression has no value (Unit)", p.loc)
+        return STRING
+
+    def x_This(self, e, expected, stmt):
+        if self.ctx.this_ty is None:
+            self.err("`this` is only available inside a class or extension function", e.loc)
+            return ERROR
+        return RefTy(self.ctx.this_ty, self.ctx.mut_this)
+
+    def x_Super(self, e, expected, stmt):
+        self.err("`super` must be followed by a method call, e.g. super.describe()", e.loc)
+        return ERROR
+
+    def x_Name(self, e, expected, stmt):
+        v = self.scope.lookup(e.name)
+        if v:
+            e.var = v
+            e.kind = "var"
+            return v.ty
+        # implicit this field
+        if self.ctx.cls is not None:
+            f = self.ctx.cls.find_field(e.name)
+            if f is not None:
+                e.field = f
+                e.kind = "field"
+                e.this_ty = ClassTy(self.ctx.cls)
+                return f.ty or self.field_type(f, e.loc)
+        if self.ctx.ext_recv is not None:
+            rt = strip_ref(self.ctx.ext_recv)
+            if isinstance(rt, ClassTy):
+                f = rt.info.find_field(e.name)
+                if f is not None:
+                    e.field = f
+                    e.kind = "field"
+                    e.this_ty = rt
+                    return f.ty
+            if e.name in ("length", "size"):
+                mem = A.Member(e.loc, A.This(e.loc), e.name)
+                e.kind = "this_prop"
+                e.member = mem
+                return self.check_expr(mem)
+        if e.name in self.enums:
+            e.kind = "enum_type"
+            return EnumTy(self.enums[e.name])
+        if e.name in self.classes:
+            e.kind = "class_type"
+            return ClassTy(self.classes[e.name])
+        if e.name in self.funs:
+            self.err(f"'{e.name}' is a function; call it with ()", e.loc)
+            return ERROR
+        self.err(f"unknown name '{e.name}'", e.loc)
+        return ERROR
+
+    def field_type(self, f, loc):
+        if f.ty is None:
+            # field declared later with an inferred type: check its initializer now
+            saved = self.ctx, self.scope
+            self.ctx = FunCtx(cls=f.owner, this_ty=ClassTy(f.owner))
+            self.scope = Scope(self.global_scope)
+            for p in f.owner.ctor_params:
+                self.scope.define(VarInfo(p.name, p.ty, False, "param"))
+            f.ty = self.check_expr(f.init)
+            self.ctx, self.scope = saved
+        return f.ty
+
+    def x_ListLit(self, e, expected, stmt):
+        exp_elem = None
+        et = strip_ref(expected)
+        if isinstance(et, ListTy):
+            exp_elem = et.elem
+        if not e.items:
+            if exp_elem is None:
+                self.err("can't infer the type of an empty list; declare it, e.g. `val xs: List<Int> = []`", e.loc)
+                return ListTy(ERROR)
+            return ListTy(exp_elem)
+        t = None
+        for it in e.items:
+            it_t = self.check_expr(it, exp_elem)
+            if isinstance(it_t, RefTy) and not is_cheap(it_t.inner):
+                self.err("a borrowed value can't be stored in a list; use `.copy()`", it.loc)
+            if exp_elem is not None:
+                self.expect_assignable(it, exp_elem)
+            else:
+                t = it_t if t is None else self.join(t, it_t, it.loc)
+        elem = exp_elem if exp_elem is not None else strip_ref(t)
+        e.elem_ty = elem
+        return ListTy(elem)
+
+    def x_Unary(self, e, expected, stmt):
+        t = strip_ref(self.check_expr(e.operand, expected))
+        if e.op == "!":
+            self.expect_type(e.operand, BOOL)
+            return BOOL
+        if e.op == "-":
+            if t not in (INT, FLOAT, ERROR):
+                self.err(f"can't negate a {t}", e.loc)
+                return ERROR
+            return t
+        return t
+
+    def x_Binary(self, e, expected, stmt):
+        op = e.op
+        if op in ("&&", "||"):
+            self.check_expr(e.left, BOOL)
+            self.expect_type(e.left, BOOL)
+            # smart cast: `x != null && x.foo`, `x is T && x.foo`
+            sc = self.smart_cast_of(e.left) if op == "&&" else None
+            if sc:
+                self.push_scope()
+                self.apply_smart(sc)
+                e.smart = sc
+            self.check_expr(e.right, BOOL)
+            if sc:
+                self.pop_scope()
+            self.expect_type(e.right, BOOL)
+            return BOOL
+        if op == "in":
+            rt = strip_ref(self.check_expr(e.right))
+            lt = self.check_expr(e.left) if e.left is not None else None
+            if rt is RANGE:
+                if lt is not None:
+                    self.expect_type(e.left, INT)
+            elif isinstance(rt, ListTy):
+                if lt is not None:
+                    self.expect_assignable(e.left, rt.elem) if not isinstance(lt, RefTy) else None
+            elif isinstance(rt, MapTy):
+                pass
+            elif rt is STRING:
+                pass
+            elif rt is not ERROR:
+                self.err(f"`in` needs a range, list, map or string, not {rt}", e.right.loc)
+            return BOOL
+        lt = strip_ref(self.check_expr(e.left))
+        rt = strip_ref(self.check_expr(e.right, lt if lt in (INT, FLOAT) else (lt if lt is not NULL else None)))
+        if lt is INT and rt is FLOAT and isinstance(e.left, A.IntLit):
+            e.left.as_float = True
+            e.left.ty = FLOAT
+            lt = FLOAT
+        if ERROR in (lt, rt):
+            return BOOL if op in ("==", "!=", "<", ">", "<=", ">=") else ERROR
+        if op in ("==", "!="):
+            if lt is NULL or rt is NULL:
+                other = rt if lt is NULL else lt
+                if not isinstance(other, NullableTy) and other is not NULL:
+                    self.err(f"a {other} is never null; this comparison is always {'false' if op == '==' else 'true'}", e.loc)
+                e.null_cmp = True
+                return BOOL
+            if not (self.assignable(lt, rt) or self.assignable(rt, lt)):
+                self.err(f"comparing {lt} with {rt} is always {'false' if op == '==' else 'true'}", e.loc)
+            for t in (lt, rt):
+                tt = t.inner if isinstance(t, NullableTy) else t
+                if isinstance(tt, ClassTy) and not tt.info.is_data:
+                    self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
+                    break
+            return BOOL
+        if op in ("<", ">", "<=", ">="):
+            if lt != rt or lt not in (INT, FLOAT, STRING, CHAR):
+                self.err(f"can't compare {lt} and {rt} with '{op}'", e.loc)
+            return BOOL
+        if op == "+" and (lt is STRING):
+            if rt is UNIT:
+                self.err("this expression has no value (Unit)", e.right.loc)
+            e.string_concat = True
+            return STRING
+        if op in ("+", "-", "*", "/", "%"):
+            if lt in (INT, FLOAT) and lt == rt:
+                return lt
+            if lt in (INT, FLOAT) and rt in (INT, FLOAT):
+                self.err(f"can't mix Int and Float in '{op}'", e.loc, hint="convert one side with .toFloat() or .toInt()")
+                return ERROR
+            self.err(f"'{op}' isn't defined for {lt} and {rt}", e.loc)
+            return ERROR
+        self.err(f"unknown operator {op}", e.loc)
+        return ERROR
+
+    def x_RangeExpr(self, e, expected, stmt):
+        self.check_expr(e.start, INT)
+        self.expect_type(e.start, INT)
+        self.check_expr(e.end, INT)
+        self.expect_type(e.end, INT)
+        if e.step:
+            self.check_expr(e.step, INT)
+            self.expect_type(e.step, INT)
+        return RANGE
+
+    def x_NotNull(self, e, expected, stmt):
+        t = self.check_expr(e.expr)
+        bt = strip_ref(t)
+        if isinstance(bt, NullableTy):
+            e.kind = "option"
+            inner = bt.inner
+            return RefTy(inner) if isinstance(t, RefTy) and not is_cheap(inner) else inner
+        if isinstance(bt, ResultTy):
+            e.kind = "result"
+            return bt.ok
+        if bt is not ERROR:
+            self.err(f"`!!` is only for nullable values or Results; this is a {bt}", e.loc)
+        return bt
+
+    def x_Elvis(self, e, expected, stmt):
+        lt = self.check_expr(e.left)
+        bt = strip_ref(lt)
+        if not isinstance(bt, NullableTy):
+            if bt is not ERROR:
+                self.err(f"the left side of `?:` is a {bt}, which is never null", e.loc)
+            self.check_expr(e.right, bt)
+            return bt
+        inner = bt.inner
+        rt = self.check_expr(e.right, inner)
+        if rt is NOTHING:
+            return inner
+        if isinstance(lt, RefTy) and not is_cheap(inner):
+            self.err("`?:` on a borrowed object isn't supported yet; check `!= null` instead", e.loc)
+        if not self.assignable(rt, inner):
+            return self.join(inner, rt, e.loc)
+        return inner
+
+    def x_Try(self, e, expected, stmt):
+        t = strip_ref(self.check_expr(e.expr))
+        if not isinstance(t, ResultTy):
+            if t is not ERROR:
+                self.err(f"`?` propagates errors from a Result; this is a {t}", e.loc)
+            return ERROR
+        fr = self.ctx.ret
+        if self.ctx.is_lambda or not isinstance(fr, ResultTy):
+            self.err("`?` can only be used in a function that returns a Result", e.loc,
+                     hint="declare the return type as Result<T, E>")
+        elif not self.assignable(t.err, fr.err):
+            self.err(f"error type {t.err} doesn't match this function's error type {fr.err}", e.loc)
+        return t.ok
+
+    def x_IsExpr(self, e, expected, stmt):
+        t = strip_ref(self.check_expr(e.expr))
+        target = self.resolve_type(e.type)
+        self.check_is_target(t, target, e.loc)
+        e.target = target
+        return BOOL
+
+    def check_is_target(self, t, target, loc):
+        if t is ERROR or target is ERROR:
+            return
+        if isinstance(t, ClassTy) and isinstance(target, ClassTy):
+            if not target.info.is_subclass_of(t.info) and not t.info.is_subclass_of(target.info):
+                self.err(f"a {t} can never be a {target}", loc)
+            elif target.info.is_interface or t.info.is_interface:
+                self.err("`is` checks against interfaces are not supported yet", loc)
+            return
+        if isinstance(t, UnionTy):
+            if not any(m == target for m in t.info.members):
+                self.err(f"{target} is not a member of union {t}", loc)
+            return
+        if isinstance(t, NullableTy):
+            self.check_is_target(t.inner, target, loc)
+            return
+        self.err(f"`is` checks need a class hierarchy or a union; this is a {t}", loc)
+
+    def x_AsExpr(self, e, expected, stmt):
+        t = strip_ref(self.check_expr(e.expr))
+        target = self.resolve_type(e.type)
+        e.target = target
+        if t in (INT, FLOAT) and target in (INT, FLOAT):
+            self.err("use .toInt() / .toFloat() to convert numbers", e.loc)
+            return target
+        if isinstance(t, ClassTy) and isinstance(target, ClassTy):
+            if t.info.is_subclass_of(target.info):
+                e.kind = "upcast"
+                return target
+            self.check_is_target(t, target, e.loc)
+            if not e.safe:
+                self.err("only `as?` downcasts are supported; it returns null when the cast fails", e.loc)
+            e.kind = "downcast"
+            return NullableTy(RefTy(target))
+        self.err(f"can't cast {t} to {target}", e.loc)
+        return ERROR
+
+    def x_IfExpr(self, e, expected, stmt):
+        self.check_expr(e.cond, BOOL)
+        self.expect_type(e.cond, BOOL)
+        e.is_expr = not stmt
+        if not stmt and e.els is None:
+            self.err("`if` used as a value needs an `else` branch", e.loc)
+        sc = self.smart_cast_of(e.cond)
+        e.smart = sc
+        self.push_scope()
+        if sc:
+            self.apply_smart(sc)
+        t1 = self.check_block(e.then, value_needed=not stmt, expected=expected)
+        self.pop_scope()
+        t2 = UNIT
+        if e.els is not None:
+            nsc = self.negative_smart_cast_of(e.cond)
+            self.push_scope()
+            if nsc:
+                self.apply_smart(nsc)
+            if isinstance(e.els, A.Block):
+                t2 = self.check_block(e.els, value_needed=not stmt, expected=expected)
+            else:
+                t2 = self.check_expr(e.els, expected, stmt)
+            self.pop_scope()
+        if stmt:
+            return UNIT
+        return self.join(t1, t2, e.loc)
+
+    def smart_cast_of(self, cond):
+        """(name, kind, new_type) if the condition narrows a local variable."""
+        if isinstance(cond, A.IsExpr) and not cond.negated and isinstance(cond.expr, A.Name) \
+                and getattr(cond.expr, "var", None) is not None:
+            v = cond.expr.var
+            vt = strip_ref(v.ty)
+            target = getattr(cond, "target", ERROR)
+            if isinstance(vt, NullableTy):
+                vt = vt.inner
+            if isinstance(vt, UnionTy):
+                return (v, "union", target)
+            if isinstance(target, ClassTy):
+                return (v, "downcast", target)
+        if isinstance(cond, A.Binary) and cond.op == "!=" and getattr(cond, "null_cmp", False):
+            side = cond.left if isinstance(cond.right, A.NullLit) else cond.right
+            if isinstance(side, A.Name) and getattr(side, "var", None) is not None:
+                v = side.var
+                vt = strip_ref(v.ty)
+                if isinstance(vt, NullableTy):
+                    return (v, "nonnull", vt.inner)
+        return None
+
+    def negative_smart_cast_of(self, cond):
+        if isinstance(cond, A.Binary) and cond.op == "==" and getattr(cond, "null_cmp", False):
+            return self.smart_cast_of(self._as_neq(cond))
+        return None
+
+    def _as_neq(self, cond):
+        b = A.Binary(cond.loc, "!=", cond.left, cond.right)
+        b.null_cmp = True
+        return b
+
+    def apply_smart(self, sc):
+        v, kind, target = sc
+        if kind == "nonnull":
+            nt = target if is_cheap(target) else RefTy(target, isinstance(v.ty, RefTy) and v.ty.mut)
+        else:
+            nt = RefTy(target) if not is_cheap(target) else target
+        self.scope.define(VarInfo(v.name, nt, False, v.kind, smart=kind))
+
+    def x_WhenExpr(self, e, expected, stmt):
+        e.is_expr = not stmt
+        st = None
+        subj_var = None
+        if e.subject is not None:
+            st = self.check_expr(e.subject)
+            if isinstance(e.subject, A.Name) and getattr(e.subject, "var", None) is not None:
+                subj_var = e.subject.var
+        bst = strip_ref(st) if st is not None else None
+        e.subject_ty = bst
+        result = NOTHING if not stmt else UNIT
+        has_else = False
+        covered = set()
+        for br in e.branches:
+            if not br.conds:
+                has_else = True
+            sc = None
+            for c in br.conds:
+                if isinstance(c, A.IsPattern):
+                    target = self.resolve_type(c.type)
+                    c.target = target
+                    if bst is None:
+                        self.err("`is` branches need a `when (subject)`", c.loc)
+                        continue
+                    self.check_is_target(bst, target, c.loc)
+                    if not c.negated:
+                        covered.add(target.key())
+                        if subj_var is not None and len(br.conds) == 1:
+                            kind = "union" if isinstance(bst, UnionTy) else "downcast"
+                            sc = (subj_var, kind, target)
+                elif isinstance(c, A.Binary) and c.op == "in" and c.left is None:
+                    if bst is None:
+                        self.err("`in` branches need a `when (subject)`", c.loc)
+                    self.check_expr(c.right)
+                    c.ty = BOOL
+                else:
+                    if bst is None:
+                        self.check_expr(c, BOOL)
+                        self.expect_type(c, BOOL)
+                    else:
+                        ct = self.check_expr(c, bst)
+                        if not (self.assignable(ct, bst) or self.assignable(bst, ct)):
+                            self.err(f"can't compare {bst} with {ct}", c.loc)
+                        if isinstance(c, A.Member) and getattr(c, "kind", "") == "enum_case":
+                            covered.add(("enum", c.name))
+                        if isinstance(c, A.BoolLit):
+                            covered.add(("bool", c.value))
+            br.smart = sc
+            self.push_scope()
+            if sc:
+                self.apply_smart(sc)
+            bt = self.check_block(br.body, value_needed=not stmt, expected=expected)
+            self.pop_scope()
+            if not stmt:
+                result = self.join(result, bt, br.loc or e.loc)
+        # exhaustiveness
+        exhaustive = has_else
+        if not has_else and bst is not None:
+            if isinstance(bst, EnumTy):
+                exhaustive = all(("enum", c) in covered for c in bst.info.cases)
+                missing = [c for c in bst.info.cases if ("enum", c) not in covered]
+            elif isinstance(bst, UnionTy):
+                exhaustive = all(m.key() in covered for m in bst.info.members)
+                missing = [str(m) for m in bst.info.members if m.key() not in covered]
+            elif isinstance(bst, ClassTy) and bst.info.is_sealed:
+                missing = []
+                for c in bst.info.concrete_descendants():
+                    if not any(ClassTy(a).key() in covered for a in c.chain()):
+                        missing.append(c.name)
+                exhaustive = not missing
+            elif bst is BOOL:
+                exhaustive = ("bool", True) in covered and ("bool", False) in covered
+                missing = ["true/false"]
+            else:
+                missing = None
+            if not exhaustive and (not stmt or missing):
+                if missing:
+                    self.err(f"`when` must cover every case; missing: {', '.join(missing)}", e.loc,
+                             hint="add the missing branches or an `else ->` branch")
+                elif not stmt:
+                    self.err("`when` used as a value needs an `else` branch", e.loc)
+        elif not has_else and not stmt:
+            self.err("`when` used as a value needs an `else` branch", e.loc)
+        e.exhaustive = exhaustive
+        return UNIT if stmt else result
+
+    def x_BlockExpr(self, e, expected, stmt):
+        return self.check_block(e.block, value_needed=True, expected=expected)
+
+    def x_Lambda(self, e, expected, stmt):
+        et = strip_ref(expected)
+        if isinstance(et, FnTy):
+            return self.check_lambda(e, et.params, et.ret)
+        if any(p.type is None for p in e.params) or e.implicit_it:
+            if e.implicit_it and not e.params:
+                return self.check_lambda(e, [], None)
+            self.err("can't infer the lambda's parameter types; write them, e.g. { x: Int -> x * 2 }", e.loc)
+            return ERROR
+        return self.check_lambda(e, [self.resolve_type(p.type) for p in e.params], None)
+
+    def check_lambda(self, lam: A.Lambda, param_tys, ret):
+        if lam.implicit_it and not lam.params:
+            if len(param_tys) == 1:
+                lam.params = [A.Param("it", None, None, lam.loc)]
+            elif len(param_tys) > 1:
+                self.err(f"this lambda takes {len(param_tys)} parameters; name them: {{ a, b -> ... }}", lam.loc)
+        if len(lam.params) != len(param_tys):
+            self.err(f"this lambda should take {len(param_tys)} parameter(s)", lam.loc)
+        saved_ctx = self.ctx
+        ctx = FunCtx(ret=ret, cls=saved_ctx.cls if saved_ctx else None,
+                     this_ty=saved_ctx.this_ty if saved_ctx else None,
+                     mut_this=saved_ctx.mut_this if saved_ctx else False, is_lambda=True,
+                     ext_recv=saved_ctx.ext_recv if saved_ctx else None)
+        ctx.fun = saved_ctx.fun if saved_ctx else None
+        self.ctx = ctx
+        self.push_scope()
+        tys = []
+        for p, pt in zip(lam.params, param_tys):
+            if p.type is not None:
+                pt = self.resolve_type(p.type)
+            tys.append(pt)
+            self.scope.define(VarInfo(p.name, pt, False, "param"))
+        body_t = self.check_block(lam.body, value_needed=(ret is not UNIT), expected=ret)
+        self.pop_scope()
+        self.ctx = saved_ctx
+        if ret is None:
+            ret = strip_ref(body_t) if (isinstance(body_t, RefTy) and is_cheap(body_t.inner)) else body_t
+        elif ret is not UNIT and lam.body.stmts and isinstance(lam.body.stmts[-1], A.ExprStmt):
+            last = lam.body.stmts[-1].expr
+            self.expect_assignable(last, ret)
+        lam.param_tys = tys
+        lam.ret_ty = ret
+        return FnTy(tys, ret)
+
+    # ------------------------------------------------------------ members
+    def x_Member(self, e, expected, stmt):
+        obj = e.obj
+        if isinstance(obj, A.Name) and obj.name in self.enums and not self.scope.lookup(obj.name):
+            info = self.enums[obj.name]
+            if e.name not in info.cases:
+                self.err(f"'{obj.name}' has no case '{e.name}'", e.loc)
+                return ERROR
+            e.kind = "enum_case"
+            e.enum = info
+            obj.ty = EnumTy(info)
+            return EnumTy(info)
+        ot = self.check_expr(obj)
+        bt = strip_ref(ot)
+        if e.safe:
+            if not isinstance(bt, NullableTy):
+                if bt is not ERROR:
+                    self.err(f"`?.` is for nullable values; this is a {bt}", e.loc)
+                return ERROR
+            inner = strip_ref(bt.inner)
+            r = self.member_type(e, inner, RefTy(inner) if not is_cheap(inner) else inner)
+            e.safe_inner = inner
+            if r is ERROR:
+                return ERROR
+            r = strip_ref(r) if is_cheap(strip_ref(r)) else r
+            return nullable(r)
+        if isinstance(bt, NullableTy):
+            self.err(f"'{e.name}' can't be used on a nullable {bt}; use `?.` or check for null first", e.loc)
+            return ERROR
+        return self.member_type(e, bt, ot)
+
+    def member_type(self, e, bt, ot):
+        name = e.name
+        e.obj_ty = bt
+        if isinstance(bt, ClassTy):
+            f = bt.info.find_field(name)
+            if f is not None:
+                e.kind = "field"
+                e.field = f
+                if f.visibility == "private" and self.ctx.cls is not f.owner:
+                    self.err(f"'{name}' is private in '{f.owner.name}'", e.loc)
+                return f.ty or self.field_type(f, e.loc)
+            if bt.info.find_method(name):
+                self.err(f"'{name}' is a method; call it with ()", e.loc)
+                return ERROR
+        props = {
+            (STRING, "length"): INT,
+            ("list", "size"): INT,
+            ("map", "size"): INT,
+        }
+        if bt is STRING and name == "length":
+            e.kind = "builtin_prop"
+            return INT
+        if isinstance(bt, ListTy) and name in ("size", "lastIndex", "indices"):
+            e.kind = "builtin_prop"
+            return RANGE if name == "indices" else INT
+        if isinstance(bt, MapTy) and name in ("size", "keys", "values"):
+            e.kind = "builtin_prop"
+            if name == "keys":
+                return ListTy(bt.k)
+            if name == "values":
+                return ListTy(bt.v)
+            return INT
+        if bt is ERROR:
+            return ERROR
+        self.err(f"{bt} has no property '{name}'", e.loc)
+        return ERROR
+
+    def x_Index(self, e, expected, stmt):
+        ot = strip_ref(self.check_expr(e.obj))
+        if isinstance(ot, ListTy):
+            self.check_expr(e.index, INT)
+            self.expect_type(e.index, INT)
+            e.kind = "list"
+            return ot.elem if is_cheap(ot.elem) else RefTy(ot.elem)
+        if isinstance(ot, MapTy):
+            self.check_expr(e.index, ot.k)
+            self.expect_assignable(e.index, ot.k)
+            e.kind = "map"
+            if not is_cheap(ot.v):
+                self.err("reading a map of objects by key isn't supported yet; use a map of simple values", e.loc)
+            return nullable(ot.v)
+        if ot is STRING:
+            self.check_expr(e.index, INT)
+            e.kind = "string"
+            return CHAR
+        if ot is not ERROR:
+            self.err(f"a {ot} can't be indexed with []", e.loc)
+        return ERROR
+
+    # ------------------------------------------------------------ calls
+    def x_Call(self, e, expected, stmt):
+        c = e.callee
+        if isinstance(c, A.Name):
+            v = self.scope.lookup(c.name)
+            if v is not None:
+                ft = strip_ref(v.ty)
+                c.var = v
+                c.kind = "var"
+                c.ty = v.ty
+                if not isinstance(ft, FnTy):
+                    self.err(f"'{c.name}' is a {ft}, not a function", e.loc)
+                    return ERROR
+                e.kind = "lambda"
+                self.check_positional(e, ft.params)
+                return ft.ret
+            if c.name in BUILTIN_FUNS and c.name not in self.funs:
+                return self.builtin_call(e, c.name, expected)
+            # implicit this method
+            if self.ctx.cls is not None:
+                m = self.ctx.cls.find_method(c.name)
+                if m is not None:
+                    e.kind = "method"
+                    e.recv = A.This(c.loc)
+                    self.check_expr(e.recv)
+                    return self.call_method(e, m, ClassTy(self.ctx.cls), implicit=True)
+            if self.ctx.ext_recv is not None:
+                recv = A.This(c.loc)
+                self.check_expr(recv)
+                mem = A.Member(c.loc, recv, c.name)
+                e.callee = mem
+                return self.check_method_call(e, mem, expected)
+            if c.name in self.funs:
+                f = self.funs[c.name]
+                e.kind = "fun"
+                e.fun = f
+                return self.call_fun(e, f, expected)
+            if c.name in self.classes:
+                info = self.classes[c.name]
+                if info.is_interface:
+                    self.err(f"'{c.name}' is an interface and can't be created", e.loc)
+                    return ERROR
+                if info.is_abstract:
+                    self.err(f"'{c.name}' is abstract and can't be created; create a subclass", e.loc)
+                    return ERROR
+                e.kind = "ctor"
+                e.cls = info
+                self.check_args(e.args, info.ctor_params, e.loc, f"constructor of {info.name}")
+                e.resolved = self.resolve_args(e.args, info.ctor_params, {})
+                return ClassTy(info)
+            if c.name in ("List", "Map") and e.type_args:
+                return self.builtin_call(e, c.name, expected)
+            self.err(f"unknown function '{c.name}'", c.loc)
+            for a in e.args:
+                self.check_expr(a.value)
+            return ERROR
+        if isinstance(c, A.Member):
+            return self.check_method_call(e, c, expected)
+        ft = strip_ref(self.check_expr(c))
+        if isinstance(ft, FnTy):
+            e.kind = "lambda"
+            self.check_positional(e, ft.params)
+            return ft.ret
+        if ft is not ERROR:
+            self.err(f"a {ft} can't be called", e.loc)
+        return ERROR
+
+    def check_method_call(self, e, c: A.Member, expected):
+        if isinstance(c.obj, A.Super):
+            cls = self.ctx.cls
+            if cls is None or cls.base is None:
+                self.err("`super` needs a base class", c.loc)
+                return ERROR
+            impl = None
+            for k in cls.base.chain():
+                if c.name in k.methods:
+                    impl = k.methods[c.name]
+                    break
+            if impl is None:
+                impl = self.find_impl(cls.base, c.name)
+            if impl is None or impl.is_abstract:
+                self.err(f"'{cls.base.name}' has no implementation of '{c.name}' to call", c.loc)
+                return ERROR
+            e.kind = "super"
+            e.fun = impl
+            c.obj.ty = ClassTy(cls.base)
+            return self.call_method(e, impl, ClassTy(cls), implicit=True)
+        if isinstance(c.obj, A.Name) and c.obj.name in self.enums and not self.scope.lookup(c.obj.name):
+            self.err(f"enum cases are values, not functions: {c.obj.name}.{c.name}", c.loc)
+            return ERROR
+        ot = self.check_expr(c.obj)
+        bt = strip_ref(ot)
+        e.recv = c.obj
+        if c.safe:
+            if not isinstance(bt, NullableTy):
+                if bt is not ERROR:
+                    self.err(f"`?.` is for nullable values; this is a {bt}", c.loc)
+                return ERROR
+            inner = strip_ref(bt.inner)
+            e.safe_inner = inner
+            r = self.method_on(e, c, inner, expected)
+            if r is ERROR:
+                return ERROR
+            if r is UNIT:
+                return UNIT
+            r = strip_ref(r) if is_cheap(strip_ref(r)) else r
+            return nullable(r)
+        if isinstance(bt, NullableTy):
+            # a few methods work on nullable values directly
+            if c.name in ("isNullOrEmpty", "orEmpty") or c.name == "toString":
+                return self.method_on(e, c, bt, expected)
+            self.err(f"'{c.name}' can't be called on a nullable {bt}; use `?.` or check for null first", c.loc)
+            for a in e.args:
+                self.check_expr(a.value)
+            return ERROR
+        return self.method_on(e, c, bt, expected)
+
+    def method_on(self, e, c, bt, expected):
+        name = c.name
+        if name == "toString" and not e.args:
+            e.kind = "builtin_method"
+            e.builtin = "toString"
+            return STRING
+        if isinstance(bt, ClassTy):
+            m = bt.info.find_method(name)
+            if m is not None:
+                e.kind = "method"
+                if m.decl and "private" in m.modifiers and self.ctx.cls is not m.owner:
+                    self.err(f"'{name}' is private in '{m.owner.name}'", c.loc)
+                return self.call_method(e, m, bt)
+            if bt.info.find_field(name) is not None:
+                f = bt.info.find_field(name)
+                if isinstance(f.ty, FnTy):
+                    self.err("calling a function stored in a property isn't supported yet", c.loc)
+                else:
+                    self.err(f"'{name}' is a property, not a method; remove the ()", c.loc)
+                return ERROR
+            if name == "copy" and bt.info.is_data:
+                return self.data_copy(e, bt)
+            if name == "toString":
+                e.kind = "builtin_method"
+                e.builtin = "toString"
+                return STRING
+        key = self.type_key(bt)
+        ext = self.exts.get((key, name))
+        if ext is not None:
+            e.kind = "ext"
+            e.fun = ext
+            return self.call_method(e, ext, bt)
+        r = self.builtin_method(e, bt, name, expected)
+        if r is not None:
+            return r
+        if bt is not ERROR:
+            self.err(f"{bt} has no method '{name}'", c.loc)
+        for a in e.args:
+            if getattr(a.value, "ty", None) is None:
+                self.check_expr(a.value)
+        return ERROR
+
+    def data_copy(self, e, bt):
+        e.kind = "data_copy"
+        info = bt.info
+        params = {p.name: p for p in info.ctor_params}
+        for a in e.args:
+            if a.name is None:
+                self.err("copy() takes named arguments, e.g. user.copy(name = \"Lina\")", a.value.loc)
+                self.check_expr(a.value)
+                continue
+            if a.name not in params:
+                self.err(f"'{info.name}' has no property '{a.name}'", a.value.loc)
+                self.check_expr(a.value)
+                continue
+            self.check_expr(a.value, params[a.name].ty)
+            self.expect_assignable(a.value, params[a.name].ty)
+        return bt
+
+    def call_method(self, e, m: FunInfo, recv_ty, implicit=False):
+        if m.is_mut and not implicit:
+            recv = e.recv
+            root = recv
+            while isinstance(root, (A.Member, A.Index)):
+                root = root.obj
+            if isinstance(root, A.Name) and getattr(root, "var", None) is not None:
+                v = root.var
+                if isinstance(v.ty, RefTy) and not v.ty.mut:
+                    self.err(f"'{m.name}' changes the object, but '{v.name}' is borrowed read-only", e.loc,
+                             hint="take it as `mut ref`")
+            elif isinstance(root, (A.This,)) or (isinstance(root, A.Name) and getattr(root, "field", None)):
+                if not self.ctx.mut_this and self.ctx.fun is not None and self.ctx.cls is not None:
+                    self.err(f"'{m.name}' changes the object; declare the calling method `mut fun`", e.loc)
+        if m.is_mut and implicit and not self.ctx.mut_this and self.ctx.fun is not None:
+            self.err(f"'{m.name}' changes the object; declare '{self.ctx.fun.name}' as `mut fun`", e.loc)
+        e.fun = m
+        subst = {}
+        if m.receiver is not None and m.type_params:
+            self.unify(m.receiver, recv_ty, subst)
+        self.check_args(e.args, m.params, e.loc, f"'{m.name}'", subst)
+        e.resolved = self.resolve_args(e.args, m.params, subst)
+        e.subst = subst
+        return self.subst(self.fun_ret(m, e.loc), subst)
+
+    def call_fun(self, e, f: FunInfo, expected):
+        subst = {}
+        for ta, tv in zip(e.type_args, f.type_params):
+            subst[tv.name] = self.resolve_type(ta)
+        self.check_args(e.args, f.params, e.loc, f"'{f.name}'", subst)
+        e.resolved = self.resolve_args(e.args, f.params, subst)
+        e.subst = subst
+        for tv in f.type_params:
+            if tv.name not in subst:
+                self.err(f"can't infer type parameter {tv.name} of '{f.name}'; pass it: {f.name}<Int>(...)", e.loc)
+                subst[tv.name] = ERROR
+            elif tv.bound is not None:
+                if not self.assignable(subst[tv.name], tv.bound):
+                    self.err(f"{subst[tv.name]} doesn't satisfy the bound {tv.name}: {tv.bound}", e.loc)
+        return self.subst(self.fun_ret(f, e.loc), subst)
+
+    def subst(self, t, s):
+        if not s or t is None:
+            return t
+        if isinstance(t, TVar):
+            return s.get(t.name, t)
+        if isinstance(t, ListTy):
+            return ListTy(self.subst(t.elem, s))
+        if isinstance(t, MapTy):
+            return MapTy(self.subst(t.k, s), self.subst(t.v, s))
+        if isinstance(t, NullableTy):
+            return NullableTy(self.subst(t.inner, s))
+        if isinstance(t, RefTy):
+            return RefTy(self.subst(t.inner, s), t.mut)
+        if isinstance(t, ResultTy):
+            return ResultTy(self.subst(t.ok, s), self.subst(t.err, s))
+        if isinstance(t, FnTy):
+            return FnTy([self.subst(p, s) for p in t.params], self.subst(t.ret, s))
+        return t
+
+    def unify(self, pt, at, s):
+        """Bind type variables in pt so that `at` fits."""
+        if pt is None or at is None:
+            return
+        if isinstance(pt, TVar):
+            a = strip_ref(at)
+            if pt.name not in s and a not in (ERROR, NULL):
+                s[pt.name] = a
+            return
+        if isinstance(pt, RefTy):
+            self.unify(pt.inner, strip_ref(at), s)
+            return
+        at = strip_ref(at)
+        if isinstance(pt, ListTy) and isinstance(at, ListTy):
+            self.unify(pt.elem, at.elem, s)
+        elif isinstance(pt, MapTy) and isinstance(at, MapTy):
+            self.unify(pt.k, at.k, s)
+            self.unify(pt.v, at.v, s)
+        elif isinstance(pt, NullableTy):
+            self.unify(pt.inner, at.inner if isinstance(at, NullableTy) else at, s)
+        elif isinstance(pt, ResultTy) and isinstance(at, ResultTy):
+            self.unify(pt.ok, at.ok, s)
+            self.unify(pt.err, at.err, s)
+        elif isinstance(pt, FnTy) and isinstance(at, FnTy):
+            for a, b in zip(pt.params, at.params):
+                self.unify(a, b, s)
+            self.unify(pt.ret, at.ret, s)
+
+    def has_tvar(self, t):
+        if isinstance(t, TVar):
+            return True
+        if isinstance(t, (ListTy,)):
+            return self.has_tvar(t.elem)
+        if isinstance(t, MapTy):
+            return self.has_tvar(t.k) or self.has_tvar(t.v)
+        if isinstance(t, (NullableTy, RefTy)):
+            return self.has_tvar(t.inner)
+        if isinstance(t, ResultTy):
+            return self.has_tvar(t.ok) or self.has_tvar(t.err)
+        if isinstance(t, FnTy):
+            return any(self.has_tvar(p) for p in t.params) or self.has_tvar(t.ret)
+        return False
+
+    def match_args(self, args, params, loc, what):
+        """Map call arguments to parameters. Returns list[Arg|None] aligned to params."""
+        slots = [None] * len(params)
+        pos = 0
+        named_seen = False
+        extra_varargs = []
+        for a in args:
+            if a.name is not None:
+                named_seen = True
+                idx = next((i for i, p in enumerate(params) if p.name == a.name), None)
+                if idx is None:
+                    self.err(f"{what} has no parameter named '{a.name}'", a.value.loc)
+                    continue
+                if slots[idx] is not None:
+                    self.err(f"parameter '{a.name}' is given twice", a.value.loc)
+                slots[idx] = a
+            else:
+                if named_seen:
+                    self.err("positional arguments must come before named ones", a.value.loc)
+                if pos < len(params) and params[pos].vararg:
+                    extra_varargs.append(a)
+                    continue
+                if pos >= len(params):
+                    self.err(f"too many arguments for {what} (expected {len(params)})", a.value.loc)
+                    continue
+                slots[pos] = a
+                pos += 1
+        for i, p in enumerate(params):
+            if p.vararg:
+                slots[i] = ("vararg", extra_varargs)
+            elif slots[i] is None and p.default is None:
+                self.err(f"missing argument '{p.name}' for {what}", loc)
+        return slots
+
+    def check_args(self, args, params, loc, what, subst=None):
+        subst = {} if subst is None else subst
+        slots = self.match_args(args, params, loc, what)
+        # first pass: non-lambda args to bind type variables
+        order = sorted(range(len(params)), key=lambda i: isinstance(slots[i], A.Arg) and isinstance(slots[i].value, A.Lambda))
+        for i in order:
+            p = params[i]
+            a = slots[i]
+            if a is None:
+                continue
+            if isinstance(a, tuple):
+                for va in a[1]:
+                    et = self.subst(p.ty.elem, subst)
+                    self.check_expr(va.value, et if not self.has_tvar(et) else None)
+                    self.unify(p.ty.elem, va.value.ty, subst)
+                    self.expect_assignable(va.value, self.subst(p.ty.elem, subst))
+                continue
+            pt = self.subst(p.ty, subst)
+            exp = pt if not self.has_tvar(pt) else (pt if isinstance(pt, FnTy) else None)
+            if isinstance(exp, FnTy) and self.has_tvar(exp):
+                exp = FnTy([self.subst(x, subst) for x in exp.params], None if self.has_tvar(exp.ret) else exp.ret)
+            if isinstance(pt, RefTy):
+                at = self.check_expr(a.value, pt.inner)
+                if a.ref is None:
+                    if isinstance(at, RefTy):
+                        pass   # passing along a borrow
+                    elif is_cheap(pt.inner):
+                        a.auto_ref = True
+                    else:
+                        self.err(f"parameter '{p.name}' borrows its argument; write `{'mut ref' if pt.mut else 'ref'} {self.short(a.value)}`",
+                                 a.value.loc)
+                        continue
+                elif a.ref == "ref" and pt.mut:
+                    self.err(f"parameter '{p.name}' needs `mut ref`", a.value.loc)
+                    continue
+                if a.ref == "mut":
+                    self.check_mutable_arg(a.value)
+                self.unify(pt, at, subst)
+                inner = self.subst(pt.inner, subst)
+                if not self.assignable(strip_ref(at), inner) and not (isinstance(at, RefTy) and self.assignable(at.inner, inner)):
+                    self.err(f"expected {inner} but found {strip_ref(at)}", a.value.loc)
+                continue
+            if a.ref is not None:
+                self.err(f"parameter '{p.name}' takes ownership; remove `{a.ref}`", a.value.loc)
+            at = self.check_expr(a.value, exp)
+            self.unify(p.ty, at, subst)
+            self.expect_assignable(a.value, self.subst(p.ty, subst))
+
+    def short(self, e):
+        if isinstance(e, A.Name):
+            return e.name
+        return "<value>"
+
+    def check_mutable_arg(self, e):
+        root = e
+        while isinstance(root, (A.Member, A.Index)):
+            root = root.obj
+        if isinstance(root, A.Name) and getattr(root, "var", None) is not None:
+            v = root.var
+            if isinstance(v.ty, RefTy) and not v.ty.mut:
+                self.err(f"'{v.name}' is borrowed read-only and can't be lent as `mut ref`", e.loc)
+
+    def resolve_args(self, args, params, subst):
+        slots = self.match_args_quiet(args, params)
+        out = []
+        for p, a in zip(params, slots):
+            pt = self.subst(p.ty, subst)
+            if isinstance(a, tuple):
+                out.append(("vararg", [x.value for x in a[1]], pt))
+            elif a is None:
+                out.append(("default", p.default, pt))
+            else:
+                out.append(("arg", a, pt))
+        return out
+
+    def match_args_quiet(self, args, params):
+        saved = self.errors
+        self.errors = []
+        try:
+            return self.match_args(args, params, None, "")
+        finally:
+            self.errors = saved
+
+    def check_positional(self, e, ptys):
+        if len(e.args) != len(ptys):
+            self.err(f"expected {len(ptys)} argument(s) but got {len(e.args)}", e.loc)
+        for a, pt in zip(e.args, ptys):
+            self.check_expr(a.value, pt)
+            self.expect_assignable(a.value, pt)
+        for a in e.args[len(ptys):]:
+            self.check_expr(a.value)
+
+    # ------------------------------------------------------------ builtins
+    def builtin_call(self, e, name, expected):
+        e.kind = "builtin"
+        e.builtin = name
+        args = e.args
+        for a in args:
+            if a.name is not None:
+                self.err(f"{name}() doesn't take named arguments", a.value.loc)
+
+        def arg(i, exp=None):
+            t = self.check_expr(args[i].value, exp)
+            return t
+
+        def nargs(*ns):
+            if len(args) not in ns:
+                self.err(f"{name}() takes {' or '.join(map(str, ns))} argument(s)", e.loc)
+                for a in args:
+                    if getattr(a.value, "ty", None) is None:
+                        self.check_expr(a.value)
+                return False
+            return True
+
+        if name in ("println", "print"):
+            if not nargs(0, 1) if name == "println" else not nargs(1):
+                return UNIT
+            if args:
+                t = arg(0)
+                if t is UNIT:
+                    self.err("this expression has no value (Unit)", args[0].value.loc)
+                if isinstance(strip_ref(t), FnTy):
+                    self.err("a function can't be printed", args[0].value.loc)
+            return UNIT
+        if name == "readLine":
+            nargs(0)
+            return NullableTy(STRING)
+        if name in ("Ok", "Err"):
+            if not nargs(1):
+                return ERROR
+            et = strip_ref(expected)
+            if isinstance(et, ResultTy):
+                inner = et.ok if name == "Ok" else et.err
+                arg(0, inner)
+                self.expect_assignable(args[0].value, inner)
+                return et
+            t = strip_ref(arg(0))
+            return ResultTy(t, NOTHING) if name == "Ok" else ResultTy(NOTHING, t)
+        if name in ("maxOf", "minOf"):
+            if not nargs(2):
+                return ERROR
+            a = strip_ref(arg(0))
+            b = strip_ref(arg(1, a))
+            if a != b or a not in (INT, FLOAT):
+                if ERROR not in (a, b):
+                    self.err(f"{name}() needs two Ints or two Floats", e.loc)
+                return ERROR
+            return a
+        if name == "abs":
+            if not nargs(1):
+                return ERROR
+            t = strip_ref(arg(0))
+            if t not in (INT, FLOAT, ERROR):
+                self.err("abs() needs a number", e.loc)
+            return t
+        if name in ("sqrt", "floor", "ceil"):
+            if not nargs(1):
+                return ERROR
+            arg(0, FLOAT)
+            self.expect_type(args[0].value, FLOAT)
+            return FLOAT
+        if name == "pow":
+            if not nargs(2):
+                return ERROR
+            arg(0, FLOAT)
+            arg(1, FLOAT)
+            self.expect_type(args[0].value, FLOAT)
+            self.expect_type(args[1].value, FLOAT)
+            return FLOAT
+        if name in ("listOf", "mutableListOf"):
+            exp_elem = strip_ref(expected).elem if isinstance(strip_ref(expected), ListTy) else None
+            if e.type_args:
+                exp_elem = self.resolve_type(e.type_args[0])
+            if not args:
+                if exp_elem is None:
+                    self.err(f"can't infer the element type; write {name}<Int>()", e.loc)
+                    return ListTy(ERROR)
+                e.elem_ty = exp_elem
+                return ListTy(exp_elem)
+            t = None
+            for a in args:
+                at = self.check_expr(a.value, exp_elem)
+                if exp_elem is not None:
+                    self.expect_assignable(a.value, exp_elem)
+                else:
+                    t = at if t is None else self.join(t, at, a.value.loc)
+            elem = exp_elem if exp_elem is not None else strip_ref(t)
+            e.elem_ty = elem
+            return ListTy(elem)
+        if name == "emptyList" or name == "List":
+            et = strip_ref(expected)
+            if e.type_args:
+                elem = self.resolve_type(e.type_args[0])
+            elif isinstance(et, ListTy):
+                elem = et.elem
+            else:
+                self.err("can't infer the element type; write emptyList<Int>()", e.loc)
+                elem = ERROR
+            e.elem_ty = elem
+            return ListTy(elem)
+        if name == "Map":
+            if len(e.type_args) != 2:
+                self.err("write Map<K, V>() with two type arguments", e.loc)
+                return ERROR
+            k = self.resolve_type(e.type_args[0])
+            v = self.resolve_type(e.type_args[1])
+            if not is_cheap(k):
+                self.err("map keys must be simple values (Int, String, Char, Bool or an enum)", e.loc)
+            return MapTy(k, v)
+        if name in ("panic", "TODO"):
+            if name == "panic":
+                if nargs(1):
+                    arg(0)
+            else:
+                nargs(0, 1) and args and arg(0)
+            return NOTHING
+        if name == "assert":
+            if nargs(1, 2):
+                arg(0, BOOL)
+                self.expect_type(args[0].value, BOOL)
+                if len(args) == 2:
+                    arg(1)
+            return UNIT
+        if name == "repeat":
+            if nargs(2):
+                arg(0, INT)
+                self.expect_type(args[0].value, INT)
+                lam = args[1].value
+                if isinstance(lam, A.Lambda):
+                    self.check_lambda(lam, [INT], UNIT)
+                    lam.ty = FnTy([INT], UNIT)
+                else:
+                    self.err("repeat() needs a lambda", lam.loc)
+            return UNIT
+        self.err(f"unknown function '{name}'", e.loc)
+        return ERROR
+
+    def lam_arg(self, e, i, param_tys, ret):
+        """Check argument i as a lambda with given parameter types."""
+        if i >= len(e.args):
+            self.err("missing lambda argument", e.loc)
+            return FnTy(param_tys, ret or ERROR)
+        v = e.args[i].value
+        if isinstance(v, A.Lambda):
+            t = self.check_lambda(v, param_tys, ret)
+            v.ty = t
+            return t
+        t = self.check_expr(v, FnTy(param_tys, ret) if ret is not None else None)
+        bt = strip_ref(t)
+        if not isinstance(bt, FnTy):
+            if bt is not ERROR:
+                self.err("expected a lambda", v.loc)
+            return FnTy(param_tys, ret or ERROR)
+        return bt
+
+    def builtin_method(self, e, bt, name, expected):
+        """Type a call to a built-in method. Returns None if unknown."""
+        args = e.args
+        n = len(args)
+        e.kind = "builtin_method"
+        e.builtin = name
+
+        def want(k):
+            if n != k:
+                self.err(f"'{name}' takes {k} argument(s)", e.loc)
+                for a in args:
+                    if getattr(a.value, "ty", None) is None:
+                        self.check_expr(a.value)
+                return False
+            return True
+
+        def arg(i, t):
+            self.check_expr(args[i].value, t)
+            if t is not None:
+                self.expect_assignable(args[i].value, t)
+
+        if name == "toString":
+            want(0)
+            return STRING
+        if name == "copy" and n == 0 and not is_cheap(bt) and bt is not ERROR:
+            return bt
+        if isinstance(bt, EnumTy) and name in ("ordinal", "name"):
+            want(0)
+            return INT if name == "ordinal" else STRING
+        if bt in (INT, FLOAT, CHAR):
+            if name in ("toFloat", "toDouble"):
+                want(0)
+                return FLOAT
+            if name in ("toInt", "roundToInt"):
+                want(0)
+                return INT
+            if name == "toChar" and bt is INT:
+                want(0)
+                return CHAR
+            if name == "code" and bt is CHAR:
+                want(0)
+                return INT
+            if name in ("isDigit", "isLetter", "isWhitespace", "isUpperCase", "isLowerCase") and bt is CHAR:
+                want(0)
+                return BOOL
+            if name in ("uppercaseChar", "lowercaseChar") and bt is CHAR:
+                want(0)
+                return CHAR
+            if name in ("coerceIn",) and bt in (INT, FLOAT):
+                if want(2):
+                    arg(0, bt)
+                    arg(1, bt)
+                return bt
+            if name in ("coerceAtLeast", "coerceAtMost", "pow") and bt in (INT, FLOAT):
+                if want(1):
+                    arg(0, bt if name != "pow" else (FLOAT if bt is FLOAT else INT))
+                return bt
+            if name in ("abs",) and bt in (INT, FLOAT):
+                want(0)
+                return bt
+            if name in ("sqrt", "floor", "ceil", "round") and bt is FLOAT:
+                want(0)
+                return FLOAT
+        if bt is STRING:
+            table = {
+                "uppercase": ([], STRING), "lowercase": ([], STRING), "trim": ([], STRING),
+                "isEmpty": ([], BOOL), "isNotEmpty": ([], BOOL), "isBlank": ([], BOOL),
+                "contains": ([STRING], BOOL), "startsWith": ([STRING], BOOL), "endsWith": ([STRING], BOOL),
+                "split": ([STRING], ListTy(STRING)), "substring": ([INT, INT], STRING),
+                "toInt": ([], NullableTy(INT)), "toIntOrNull": ([], NullableTy(INT)),
+                "toFloat": ([], NullableTy(FLOAT)), "toFloatOrNull": ([], NullableTy(FLOAT)),
+                "repeat": ([INT], STRING), "replace": ([STRING, STRING], STRING),
+                "reversed": ([], STRING), "lines": ([], ListTy(STRING)), "toList": ([], ListTy(CHAR)),
+                "indexOf": ([STRING], INT), "padStart": ([INT], STRING), "padEnd": ([INT], STRING),
+            }
+            if name in table:
+                ps, r = table[name]
+                if name == "substring" and n == 1:
+                    ps = [INT]
+                if want(len(ps)):
+                    for i, p in enumerate(ps):
+                        arg(i, p)
+                return r
+            if name in ("any", "all", "count") and n == 1:
+                self.lam_arg(e, 0, [CHAR], BOOL)
+                return BOOL if name != "count" else INT
+        if isinstance(bt, NullableTy):
+            if name == "isNullOrEmpty" and bt.inner is STRING:
+                want(0)
+                return BOOL
+            if name == "orEmpty" and bt.inner is STRING:
+                want(0)
+                return STRING
+        if isinstance(bt, ListTy):
+            el = bt.elem
+            lp = el if is_cheap(el) else RefTy(el)
+            if name in ("isEmpty", "isNotEmpty"):
+                want(0)
+                return BOOL
+            if name == "add":
+                if want(1):
+                    arg(0, el)
+                    self.check_mutable_arg(e.recv)
+                return UNIT
+            if name == "addAll":
+                if want(1):
+                    arg(0, ListTy(el))
+                return UNIT
+            if name == "insert":
+                if want(2):
+                    arg(0, INT)
+                    arg(1, el)
+                return UNIT
+            if name == "removeAt":
+                if want(1):
+                    arg(0, INT)
+                return el
+            if name == "removeLast":
+                want(0)
+                return el
+            if name == "clear":
+                want(0)
+                return UNIT
+            if name in ("contains", "indexOf"):
+                if want(1):
+                    arg(0, el)
+                    if isinstance(el, ClassTy) and not el.info.is_data:
+                        self.err(f"'{name}' compares with ==, which needs a data class", e.loc)
+                return BOOL if name == "contains" else INT
+            if name in ("first", "last"):
+                if n == 0:
+                    return lp
+                self.lam_arg(e, 0, [lp], BOOL)
+                e.builtin = name + "_pred"
+                return lp
+            if name in ("firstOrNull", "lastOrNull"):
+                want(0)
+                return nullable(lp)
+            if name in ("get",):
+                if want(1):
+                    arg(0, INT)
+                return lp
+            if name == "getOrNull":
+                if want(1):
+                    arg(0, INT)
+                return nullable(lp)
+            if name == "map":
+                ft = self.lam_arg(e, 0, [lp], None)
+                r = ft.ret
+                if isinstance(r, RefTy):
+                    if is_cheap(r.inner):
+                        r = r.inner
+                    else:
+                        self.err("map {} must return a new value, not a borrowed one; use .copy()", e.loc)
+                if r is UNIT:
+                    self.err("the map lambda returns nothing; did you mean forEach?", e.loc)
+                return ListTy(r)
+            if name in ("mapIndexed",):
+                ft = self.lam_arg(e, 0, [INT, lp], None)
+                return ListTy(strip_ref(ft.ret))
+            if name in ("filter", "filterNot"):
+                self.lam_arg(e, 0, [lp], BOOL)
+                return ListTy(el)
+            if name in ("forEach",):
+                self.lam_arg(e, 0, [lp], UNIT)
+                return UNIT
+            if name in ("forEachIndexed",):
+                self.lam_arg(e, 0, [INT, lp], UNIT)
+                return UNIT
+            if name in ("any", "all", "none"):
+                if n == 0 and name in ("any", "none"):
+                    return BOOL
+                self.lam_arg(e, 0, [lp], BOOL)
+                return BOOL
+            if name == "count":
+                if n == 0:
+                    return INT
+                self.lam_arg(e, 0, [lp], BOOL)
+                return INT
+            if name in ("find", "firstOrNull"):
+                self.lam_arg(e, 0, [lp], BOOL)
+                e.builtin = "find"
+                return nullable(lp)
+            if name in ("sum",):
+                want(0)
+                if el not in (INT, FLOAT):
+                    self.err("sum() needs a list of numbers", e.loc)
+                    return ERROR
+                return el
+            if name in ("sumOf",):
+                ft = self.lam_arg(e, 0, [lp], None)
+                r = strip_ref(ft.ret)
+                if r not in (INT, FLOAT, ERROR):
+                    self.err("sumOf { } must return a number", e.loc)
+                return r
+            if name in ("max", "min", "maxOrNull", "minOrNull"):
+                want(0)
+                if el not in (INT, FLOAT, STRING, CHAR):
+                    self.err(f"{name}() needs a list of numbers or strings", e.loc)
+                    return ERROR
+                return nullable(el) if name.endswith("OrNull") else el
+            if name in ("maxBy", "minBy", "maxByOrNull", "minByOrNull"):
+                ft = self.lam_arg(e, 0, [lp], None)
+                e.key_ty = strip_ref(ft.ret)
+                if e.key_ty not in (INT, FLOAT, STRING, CHAR, ERROR):
+                    self.err(f"{name} {{ }} must return a number or string", e.loc)
+                return nullable(lp) if name.endswith("OrNull") else lp
+            if name in ("sorted", "sortedDescending"):
+                want(0)
+                if el not in (INT, FLOAT, STRING, CHAR):
+                    self.err(f"{name}() needs numbers or strings; use sortedBy {{ }}", e.loc)
+                return ListTy(el)
+            if name in ("sortedBy", "sortedByDescending"):
+                ft = self.lam_arg(e, 0, [lp], None)
+                e.key_ty = strip_ref(ft.ret)
+                if e.key_ty not in (INT, FLOAT, STRING, CHAR, ERROR):
+                    self.err(f"{name} {{ }} must return a number or string", e.loc)
+                return ListTy(el)
+            if name in ("reversed", "distinct", "toList", "copy"):
+                want(0)
+                return ListTy(el)
+            if name in ("take", "drop", "takeLast", "dropLast"):
+                if want(1):
+                    arg(0, INT)
+                return ListTy(el)
+            if name == "joinToString":
+                if n == 0:
+                    return STRING
+                if n == 1 and isinstance(args[0].value, A.Lambda):
+                    self.lam_arg(e, 0, [lp], STRING)
+                    e.builtin = "joinToString_map"
+                    return STRING
+                if n == 2:
+                    arg(0, STRING)
+                    self.lam_arg(e, 1, [lp], STRING)
+                    e.builtin = "joinToString_map"
+                    return STRING
+                arg(0, STRING)
+                return STRING
+            if name == "withIndex":
+                self.err("use `for ((i, x) in list.withIndex())` only directly in a for loop; or forEachIndexed { i, x -> }", e.loc)
+                return ERROR
+            if name == "groupBy" or name == "associateBy":
+                ft = self.lam_arg(e, 0, [lp], None)
+                k = strip_ref(ft.ret)
+                if not is_cheap(k):
+                    self.err("grouping keys must be simple values", e.loc)
+                return MapTy(k, ListTy(el)) if name == "groupBy" else MapTy(k, el)
+        if isinstance(bt, MapTy):
+            if name in ("containsKey",):
+                if want(1):
+                    arg(0, bt.k)
+                return BOOL
+            if name == "get":
+                if want(1):
+                    arg(0, bt.k)
+                return nullable(bt.v)
+            if name == "getOrDefault":
+                if want(2):
+                    arg(0, bt.k)
+                    arg(1, bt.v)
+                return bt.v
+            if name in ("put", "set"):
+                if want(2):
+                    arg(0, bt.k)
+                    arg(1, bt.v)
+                return UNIT
+            if name == "remove":
+                if want(1):
+                    arg(0, bt.k)
+                return UNIT
+            if name in ("isEmpty", "isNotEmpty"):
+                want(0)
+                return BOOL
+            if name == "clear":
+                want(0)
+                return UNIT
+        if isinstance(bt, ResultTy):
+            if name in ("isOk", "isErr"):
+                want(0)
+                return BOOL
+            if name == "getOrNull":
+                want(0)
+                return nullable(bt.ok)
+            if name == "getOrElse":
+                if want(1):
+                    arg(0, bt.ok)
+                return bt.ok
+            if name == "errorOrNull":
+                want(0)
+                return nullable(bt.err)
+        if bt is RANGE:
+            if name in ("forEach",):
+                self.lam_arg(e, 0, [INT], UNIT)
+                return UNIT
+            if name == "map":
+                ft = self.lam_arg(e, 0, [INT], None)
+                return ListTy(strip_ref(ft.ret))
+            if name == "toList":
+                want(0)
+                return ListTy(INT)
+            if name == "sum":
+                want(0)
+                return INT
+            if name == "filter":
+                self.lam_arg(e, 0, [INT], BOOL)
+                return ListTy(INT)
+            if name == "reversed":
+                want(0)
+                return RANGE
+        e.kind = None
+        e.builtin = None
+        return None
+
+
+def check(program):
+    return Checker(program).run()

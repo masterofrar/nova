@@ -1,0 +1,4 @@
+// expect: unknown name 'cout'
+fun main() {
+    println(cout)
+}

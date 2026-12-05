@@ -1,0 +1,5 @@
+// expect: needs a data class
+class P(val x: Int)
+fun main() {
+    println(P(1) == P(1))
+}

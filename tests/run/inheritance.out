@@ -1,0 +1,17 @@
+rect with area 6.0
+  kind: rectangle
+rect with area 4.0
+  kind: square, a kind of rectangle
+circle with area 3.0
+  kind: shape
+total: 13.0
+Rex says Woof
+Tom says Meow
+Fido energy 15
+Fido (lab) fetches the ball
+Max energy 11
+rect 2.0x3.0
+a square with width 2.0
+rect 2.0x2.0
+circle r=1.0
+1.0

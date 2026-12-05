@@ -1,0 +1,5 @@
+// expect: can only be used in a function that returns a Result
+fun parse(s: String): Result<Int, String> = Ok(1)
+fun main() {
+    val x = parse("1")?
+}

@@ -1,0 +1,18 @@
+User(id=1, name=Lina, email=null)
+User(id=1, name=Lina K, email=lina@example.com)
+true
+false
+lina@example.com
+no email
+Red = #f00
+Blue = #00f
+1
+cat Tom
+good dog Rex
+dog Butch
+4
+5
+-7
+Hello from robot #7, count 2
+Hello from robot #1
+Hi, I'm Sam

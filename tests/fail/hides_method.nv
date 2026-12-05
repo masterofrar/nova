@@ -1,0 +1,4 @@
+// expect: add `override`
+open class A { open fun f(): Int = 1 }
+class B : A() { fun f(): Int = 2 }
+fun main() {}

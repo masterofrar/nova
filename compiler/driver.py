@@ -1,0 +1,222 @@
+"""The `nova` command: check, build and run Nova programs."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+from .diagnostics import NovaError, NovaErrors, format_error, register_source, Loc
+from .parser import parse
+from .checker import Checker
+from .codegen import generate
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RUNTIME = os.path.join(ROOT, "runtime")
+BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
+VERSION = "0.1.0"
+
+USAGE = """Nova {v} - a simple, safe systems language
+
+usage:
+  nova run <file.nv> [args...]     compile and run
+  nova build <file.nv> [-o out] [--release]
+                                   compile to a native executable
+  nova check <file.nv>             check for errors without building
+  nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
+  nova version
+""".format(v=VERSION)
+
+
+def fail(errors):
+    for e in errors:
+        print(format_error(e), file=sys.stderr)
+        print(file=sys.stderr)
+    n = len(errors)
+    print(f"nova: {n} error{'s' if n != 1 else ''}", file=sys.stderr)
+    sys.exit(1)
+
+
+def front_end(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+    except OSError as ex:
+        print(f"nova: can't read {path}: {ex.strerror}", file=sys.stderr)
+        sys.exit(1)
+    name = os.path.basename(path)
+    register_source(name, src)
+    try:
+        prog = parse(src, name)
+        checker = Checker(prog).run()
+    except NovaErrors as es:
+        fail(sorted(es.errors, key=lambda e: (e.loc.line, e.loc.col) if e.loc else (0, 0)))
+    except NovaError as e:
+        fail([e])
+    return checker, src
+
+
+def crate_dir(path):
+    absp = os.path.abspath(path)
+    stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower() or "main"
+    h = hashlib.sha1(absp.encode()).hexdigest()[:10]
+    return os.path.join(BUILD_ROOT, "crates", f"{stem}_{h}"), f"nv_{stem}"
+
+
+def write_crate(path, rust, release):
+    d, pkg = crate_dir(path)
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    toml = f"""[package]
+name = "{pkg}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nova_rt = {{ path = {json.dumps(RUNTIME)} }}
+
+[profile.dev]
+debug = false
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+"""
+    tp = os.path.join(d, "Cargo.toml")
+    if not os.path.exists(tp) or open(tp).read() != toml:
+        with open(tp, "w") as f:
+            f.write(toml)
+    mp = os.path.join(d, "src", "main.rs")
+    if not os.path.exists(mp) or open(mp).read() != rust:
+        with open(mp, "w") as f:
+            f.write(rust)
+    return d, pkg
+
+
+def map_line(rust_lines, line):
+    """Find the Nova location for a line of generated Rust by scanning back to a marker."""
+    for i in range(min(line, len(rust_lines)) - 1, -1, -1):
+        m = re.search(r"// @nova:(\d+):(\d+)", rust_lines[i])
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+FRIENDLY = [
+    (r"use of moved value: `(\w+)`", "'{0}' was moved and can't be used again",
+     "pass it with `ref {0}` to lend it instead, or make a copy with `.copy()`"),
+    (r"borrow of moved value: `(\w+)`", "'{0}' was moved and can't be used again",
+     "pass it with `ref {0}` to lend it instead, or make a copy with `.copy()`"),
+    (r"cannot move out of", "this value is borrowed and can't be moved out",
+     "make an owned copy with `.copy()`"),
+    (r"cannot borrow `(\*?\w+)` as mutable more than once", "'{0}' is already lent as `mut ref`", None),
+    (r"cannot borrow .* as mutable because it is also borrowed as immutable",
+     "a value can't be changed while it is lent out", None),
+    (r"cannot assign to .* because it is borrowed", "a value can't be changed while it is lent out", None),
+    (r"does not live long enough", "a borrowed value doesn't live long enough", None),
+]
+
+
+def friendly(msg):
+    for pat, text, hint in FRIENDLY:
+        m = re.search(pat, msg)
+        if m:
+            g = m.groups()
+            return text.format(*g), (hint.format(*g) if hint else None)
+    return msg, None
+
+
+def cargo_build(path, rust, release=False, quiet=True):
+    d, pkg = write_crate(path, rust, release)
+    target = os.path.join(BUILD_ROOT, "target")
+    cmd = ["cargo", "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
+    if release:
+        cmd.append("--release")
+    env = dict(os.environ, CARGO_TARGET_DIR=target)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        rust_lines = rust.split("\n")
+        name = os.path.basename(path)
+        errors = []
+        seen = set()
+        for line in p.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("reason") != "compiler-message":
+                continue
+            m = msg["message"]
+            if m.get("level") != "error":
+                continue
+            spans = [s for s in m.get("spans", []) if s.get("is_primary")]
+            loc = None
+            if spans and spans[0]["file_name"].endswith("main.rs"):
+                mapped = map_line(rust_lines, spans[0]["line_start"])
+                if mapped:
+                    loc = Loc(name, *mapped)
+            text, hint = friendly(m["message"])
+            key = (text, loc)
+            if key in seen:
+                continue
+            seen.add(key)
+            err = NovaError(text, loc, hint)
+            if os.environ.get("NOVA_DEBUG"):
+                err.notes.append((None, "rustc: " + m.get("rendered", "")))
+            errors.append(err)
+        if not errors:
+            sys.stderr.write(p.stderr)
+            print("nova: the Rust build failed (see above)", file=sys.stderr)
+            sys.exit(1)
+        fail(errors)
+    exe = os.path.join(target, "release" if release else "debug", pkg + (".exe" if os.name == "nt" else ""))
+    return exe
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd = argv.pop(0)
+    if cmd in ("version", "--version"):
+        print(f"nova {VERSION}")
+        return 0
+    if not argv:
+        print(USAGE, file=sys.stderr)
+        return 2
+    path = argv.pop(0)
+    if cmd == "check":
+        front_end(path)
+        print("ok: no errors")
+        return 0
+    if cmd == "emit-rust":
+        checker, _ = front_end(path)
+        print(generate(checker))
+        return 0
+    if cmd == "run":
+        checker, _ = front_end(path)
+        rust = generate(checker)
+        exe = cargo_build(path, rust, release="--release" in argv)
+        args = [a for a in argv if a != "--release"]
+        p = subprocess.run([exe] + args)
+        return p.returncode
+    if cmd == "build":
+        release = "--release" in argv
+        out = None
+        if "-o" in argv:
+            i = argv.index("-o")
+            out = argv[i + 1]
+        checker, _ = front_end(path)
+        rust = generate(checker)
+        exe = cargo_build(path, rust, release)
+        out = out or os.path.splitext(os.path.basename(path))[0] + (".exe" if os.name == "nt" else "")
+        shutil.copy2(exe, out)
+        print(f"built {out}")
+        return 0
+    print(f"nova: unknown command '{cmd}'\n\n{USAGE}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

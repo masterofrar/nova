@@ -1,0 +1,79 @@
+// data classes, enums, unions, sealed classes, interfaces
+data class User(val id: Int, val name: String, val email: String? = null)
+
+enum class Color { Red, Green, Blue }
+
+fun hex(c: Color): String = when (c) {
+    Color.Red -> "#f00"
+    Color.Green -> "#0f0"
+    Color.Blue -> "#00f"
+}
+
+data class Cat(val name: String)
+data class Dog(val name: String, val good: Bool)
+union Pet = Cat | Dog
+
+fun describe(p: ref Pet): String = when (p) {
+    is Cat -> "cat ${p.name}"
+    is Dog -> if (p.good) "good dog ${p.name}" else "dog ${p.name}"
+}
+
+sealed class Expr
+class Num(val value: Int) : Expr()
+class Add(val left: Int, val right: Int) : Expr()
+class Neg(val value: Int) : Expr()
+
+fun eval(e: ref Expr): Int = when (e) {
+    is Num -> e.value
+    is Add -> e.left + e.right
+    is Neg -> -e.value
+}
+
+interface Greeter {
+    fun name(): String
+    fun greet(): String = "Hello from ${name()}"
+}
+
+interface Counter {
+    mut fun increment()
+    fun count(): Int
+}
+
+class Robot(val id: Int) : Greeter, Counter {
+    var n = 0
+    override fun name(): String = "robot #$id"
+    override mut fun increment() { n += 1 }
+    override fun count(): Int = n
+}
+
+class Person(val first: String) : Greeter {
+    override fun name(): String = first
+    override fun greet(): String = "Hi, I'm $first"
+}
+
+fun main() {
+    val u = User(1, "Lina")
+    println(u)
+    val u2 = u.copy(name = "Lina K", email = "lina@example.com")
+    println(u2)
+    println(u == User(1, "Lina"))
+    println(u == u2)
+    println(u2.email ?: "no email")
+    println(u.email ?: "no email")
+
+    for (c in [Color.Red, Color.Blue]) println("$c = ${hex(c)}")
+    println(Color.Green.ordinal())
+
+    val pets: List<Pet> = [Cat("Tom"), Dog("Rex", true), Dog("Butch", false)]
+    for (p in pets) println(describe(ref p))
+
+    val exprs: List<Expr> = [Num(4), Add(2, 3), Neg(7)]
+    for (e in exprs) println(eval(ref e))
+
+    var r = Robot(7)
+    r.increment()
+    r.increment()
+    println("${r.greet()}, count ${r.count()}")
+    val greeters: List<Greeter> = [Robot(1), Person("Sam")]
+    for (g in greeters) println(g.greet())
+}

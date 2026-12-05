@@ -1,0 +1,4 @@
+// expect: expected ')'
+fun main() {
+    println("hi"
+}

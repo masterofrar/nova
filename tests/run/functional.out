@@ -1,0 +1,44 @@
+[50, 30, 80, 10, 90, 20]
+[5, 8, 9]
+28
+[1, 2, 3, 5, 8, 9]
+[9, 8, 5]
+true
+true
+2
+8
+null
+9
+5 | 3 | 8 | 1 | 9 | 2
+81
+28
+[pen, bag]
+[pen, book, bag]
+bag
+250.0
+pen=1.5, book=12.0, bag=25.0
+a: [apple, avocado]
+b: [banana, blueberry]
+c: [cherry]
+apple
+none
+HELLO!
+true
+Ok(42)
+Err('abc' is not a number)
+Ok(42)
+Err(age can't be negative)
+ok 7
+found 3 letters
+null
+unknown
+ADA
+{ann=95, bob=72}
+95
+0
+true
+ann -> 95
+bob -> 72
+144
+[2, 4, 6, 8, 10]
+0;1;2;

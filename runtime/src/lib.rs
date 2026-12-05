@@ -1,0 +1,366 @@
+//! nova_rt: the runtime library every Nova program links to.
+//! Stage 1: strings, printing (`Show`), list and string helpers.
+
+use std::fmt;
+use std::sync::Arc;
+
+// ---------------------------------------------------------------- Str
+
+/// Nova `String`: immutable, cheap to clone, safe to share across threads.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Str(pub Arc<str>);
+
+impl Str {
+    pub fn new(s: &str) -> Str { Str(Arc::from(s)) }
+    pub fn from_string(s: String) -> Str { Str(Arc::from(s.as_str())) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl From<&str> for Str { fn from(s: &str) -> Str { Str::new(s) } }
+impl From<String> for Str { fn from(s: String) -> Str { Str::from_string(s) } }
+impl fmt::Display for Str { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(&self.0) } }
+impl fmt::Debug for Str { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:?}", &*self.0) } }
+
+impl std::ops::Add<&Str> for &Str {
+    type Output = Str;
+    fn add(self, o: &Str) -> Str { let mut s = String::from(self.as_str()); s.push_str(o.as_str()); Str::from(s) }
+}
+
+/// String methods available in Nova.
+impl Str {
+    pub fn length(&self) -> i64 { self.0.chars().count() as i64 }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn uppercase(&self) -> Str { Str::from(self.0.to_uppercase()) }
+    pub fn lowercase(&self) -> Str { Str::from(self.0.to_lowercase()) }
+    pub fn trim(&self) -> Str { Str::new(self.0.trim()) }
+    pub fn contains(&self, o: &Str) -> bool { self.0.contains(o.as_str()) }
+    pub fn starts_with(&self, o: &Str) -> bool { self.0.starts_with(o.as_str()) }
+    pub fn ends_with(&self, o: &Str) -> bool { self.0.ends_with(o.as_str()) }
+    pub fn split(&self, sep: &Str) -> Vec<Str> { self.0.split(sep.as_str()).map(Str::new).collect() }
+    pub fn substring(&self, start: i64, end: i64) -> Str {
+        let chars: Vec<char> = self.0.chars().collect();
+        let n = chars.len() as i64;
+        if start < 0 || end > n || start > end {
+            panic!("substring({}, {}) out of range for length {}", start, end, n);
+        }
+        Str::from(chars[start as usize..end as usize].iter().collect::<String>())
+    }
+    pub fn char_at(&self, i: i64) -> char {
+        self.0.chars().nth(i as usize).unwrap_or_else(|| panic!("index {} out of range", i))
+    }
+    pub fn to_int(&self) -> Option<i64> { self.0.trim().parse().ok() }
+    pub fn to_float(&self) -> Option<f64> { self.0.trim().parse().ok() }
+    pub fn repeat(&self, n: i64) -> Str { Str::from(self.0.repeat(n.max(0) as usize)) }
+    pub fn replace(&self, a: &Str, b: &Str) -> Str { Str::from(self.0.replace(a.as_str(), b.as_str())) }
+    pub fn chars(&self) -> Vec<char> { self.0.chars().collect() }
+}
+
+// ---------------------------------------------------------------- Show
+
+/// Nova's `toString()`: how every value prints.
+pub trait Show {
+    fn show(&self) -> String;
+}
+
+pub fn show<T: Show + ?Sized>(v: &T) -> String { v.show() }
+
+impl Show for i64 { fn show(&self) -> String { self.to_string() } }
+impl Show for i32 { fn show(&self) -> String { self.to_string() } }
+impl Show for u8 { fn show(&self) -> String { self.to_string() } }
+impl Show for bool { fn show(&self) -> String { self.to_string() } }
+impl Show for char { fn show(&self) -> String { self.to_string() } }
+impl Show for () { fn show(&self) -> String { "Unit".to_string() } }
+impl Show for str { fn show(&self) -> String { self.to_string() } }
+impl Show for String { fn show(&self) -> String { self.clone() } }
+impl Show for Str { fn show(&self) -> String { self.0.to_string() } }
+impl Show for f64 {
+    fn show(&self) -> String {
+        if self.is_finite() && self.fract() == 0.0 && self.abs() < 1e16 { format!("{:.1}", self) }
+        else if self.is_nan() { "NaN".to_string() }
+        else if self.is_infinite() { if *self > 0.0 { "Infinity".into() } else { "-Infinity".into() } }
+        else { self.to_string() }
+    }
+}
+impl<T: Show + ?Sized> Show for &T { fn show(&self) -> String { (**self).show() } }
+impl<T: Show + ?Sized> Show for &mut T { fn show(&self) -> String { (**self).show() } }
+impl<T: Show + ?Sized> Show for Box<T> { fn show(&self) -> String { (**self).show() } }
+impl<T: Show> Show for Option<T> {
+    fn show(&self) -> String { match self { Some(v) => v.show(), None => "null".to_string() } }
+}
+impl<T: Show> Show for Vec<T> {
+    fn show(&self) -> String {
+        let parts: Vec<String> = self.iter().map(|x| x.show()).collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+impl<T: Show, E: Show> Show for Result<T, E> {
+    fn show(&self) -> String {
+        match self { Ok(v) => format!("Ok({})", v.show()), Err(e) => format!("Err({})", e.show()) }
+    }
+}
+impl<T: Show> Show for std::ops::Range<T> {
+    fn show(&self) -> String { format!("{}..{}", self.start.show(), self.end.show()) }
+}
+
+// ---------------------------------------------------------------- printing
+
+pub fn println_show<T: Show + ?Sized>(v: &T) { println!("{}", v.show()); }
+pub fn print_show<T: Show + ?Sized>(v: &T) { use std::io::Write; print!("{}", v.show()); let _ = std::io::stdout().flush(); }
+
+/// Read one line from standard input, without the newline. `null` at end of input.
+pub fn read_line() -> Option<Str> {
+    let mut s = String::new();
+    match std::io::stdin().read_line(&mut s) {
+        Ok(0) => None,
+        Ok(_) => Some(Str::from(s.trim_end_matches(['\n', '\r']).to_string())),
+        Err(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------- lists
+
+/// Nova list methods that Rust's Vec doesn't already have under the same name.
+pub trait ListExt<T> {
+    fn size(&self) -> i64;
+    fn get_at(&self, i: i64) -> &T;
+    fn set_at(&mut self, i: i64, v: T);
+    fn add(&mut self, v: T);
+    fn remove_at(&mut self, i: i64) -> T;
+    fn first_or_null(&self) -> Option<&T>;
+    fn last_or_null(&self) -> Option<&T>;
+}
+
+impl<T> ListExt<T> for Vec<T> {
+    fn size(&self) -> i64 { self.len() as i64 }
+    fn get_at(&self, i: i64) -> &T {
+        let n = self.len();
+        self.get(i as usize).unwrap_or_else(|| panic!("index {} out of bounds for list of size {}", i, n))
+    }
+    fn set_at(&mut self, i: i64, v: T) {
+        let n = self.len();
+        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => panic!("index {} out of bounds for list of size {}", i, n) }
+    }
+    fn add(&mut self, v: T) { self.push(v) }
+    fn remove_at(&mut self, i: i64) -> T {
+        let n = self.len();
+        if (i as usize) >= n { panic!("index {} out of bounds for list of size {}", i, n) }
+        self.remove(i as usize)
+    }
+    fn first_or_null(&self) -> Option<&T> { self.first() }
+    fn last_or_null(&self) -> Option<&T> { self.last() }
+}
+
+pub fn join_to_string<T: Show>(v: &[T], sep: &str) -> Str {
+    Str::from(v.iter().map(|x| x.show()).collect::<Vec<_>>().join(sep))
+}
+
+/// Integer division and remainder with Kotlin semantics (panics on zero).
+pub fn idiv(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.wrapping_div(b) }
+pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.wrapping_rem(b) }
+
+/// Clean panic output: Nova programs print `error: <message>` and exit with code 1.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() { s.to_string() }
+            else if let Some(s) = info.payload().downcast_ref::<String>() { s.clone() }
+            else { "unknown error".to_string() };
+        eprintln!("error: {}", msg);
+    }));
+}
+
+// ---------------------------------------------------------------- ranges
+
+/// Nova `IntRange`: `1..10`, `0 until n`, `10 downTo 1 step 2`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IntRange { pub first: i64, pub last: i64, pub step: i64 }
+
+impl IntRange {
+    pub fn inclusive(a: i64, b: i64) -> IntRange { IntRange { first: a, last: b, step: 1 } }
+    pub fn until(a: i64, b: i64) -> IntRange { IntRange { first: a, last: b - 1, step: 1 } }
+    pub fn down_to(a: i64, b: i64) -> IntRange { IntRange { first: a, last: b, step: -1 } }
+    pub fn step(self, s: i64) -> IntRange {
+        if s <= 0 { panic!("step must be positive, was {}", s) }
+        IntRange { step: if self.step < 0 { -s } else { s }, ..self }
+    }
+    pub fn contains(&self, x: &i64) -> bool {
+        let x = *x;
+        if self.step > 0 { x >= self.first && x <= self.last && (x - self.first) % self.step == 0 }
+        else { x <= self.first && x >= self.last && (self.first - x) % (-self.step) == 0 }
+    }
+    pub fn to_list(&self) -> Vec<i64> { self.into_iter().collect() }
+    pub fn reversed(&self) -> IntRange {
+        let v = self.to_list();
+        match (v.first(), v.last()) {
+            (Some(&a), Some(&b)) => IntRange { first: b, last: a, step: -self.step },
+            _ => IntRange { first: 0, last: -1, step: 1 },
+        }
+    }
+}
+
+pub struct IntRangeIter { next: i64, last: i64, step: i64, done: bool }
+impl Iterator for IntRangeIter {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        if self.done { return None }
+        let v = self.next;
+        if (self.step > 0 && v > self.last) || (self.step < 0 && v < self.last) { self.done = true; return None }
+        match v.checked_add(self.step) { Some(n) => self.next = n, None => self.done = true }
+        Some(v)
+    }
+}
+impl IntoIterator for IntRange {
+    type Item = i64;
+    type IntoIter = IntRangeIter;
+    fn into_iter(self) -> IntRangeIter { IntRangeIter { next: self.first, last: self.last, step: self.step, done: false } }
+}
+impl IntoIterator for &IntRange {
+    type Item = i64;
+    type IntoIter = IntRangeIter;
+    fn into_iter(self) -> IntRangeIter { (*self).into_iter() }
+}
+impl Show for IntRange {
+    fn show(&self) -> String {
+        if self.step == 1 { format!("{}..{}", self.first, self.last) }
+        else if self.step == -1 { format!("{} downTo {}", self.first, self.last) }
+        else if self.step > 0 { format!("{}..{} step {}", self.first, self.last, self.step) }
+        else { format!("{} downTo {} step {}", self.first, self.last, -self.step) }
+    }
+}
+
+// ---------------------------------------------------------------- maps
+
+/// Nova `Map<K, V>`: a hash map that keeps insertion order (like Kotlin's).
+#[derive(Clone)]
+pub struct NMap<K, V> { keys: Vec<K>, vals: Vec<V>, idx: std::collections::HashMap<K, usize> }
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
+    pub fn new() -> Self { NMap { keys: Vec::new(), vals: Vec::new(), idx: std::collections::HashMap::new() } }
+    pub fn size(&self) -> i64 { self.keys.len() as i64 }
+    pub fn is_empty(&self) -> bool { self.keys.is_empty() }
+    pub fn get(&self, k: &K) -> Option<&V> { self.idx.get(k).map(|&i| &self.vals[i]) }
+    pub fn contains_key(&self, k: &K) -> bool { self.idx.contains_key(k) }
+    pub fn put(&mut self, k: K, v: V) {
+        if let Some(&i) = self.idx.get(&k) { self.vals[i] = v; }
+        else { self.idx.insert(k.clone(), self.keys.len()); self.keys.push(k); self.vals.push(v); }
+    }
+    pub fn remove(&mut self, k: &K) {
+        if let Some(i) = self.idx.remove(k) {
+            self.keys.remove(i);
+            self.vals.remove(i);
+            for j in self.idx.values_mut() { if *j > i { *j -= 1 } }
+        }
+    }
+    pub fn clear(&mut self) { self.keys.clear(); self.vals.clear(); self.idx.clear(); }
+    pub fn keys(&self) -> Vec<K> { self.keys.clone() }
+    pub fn values(&self) -> Vec<V> { self.vals.clone() }
+    pub fn get_or_default(&self, k: &K, d: V) -> V { self.get(k).cloned().unwrap_or(d) }
+}
+impl<K: Show, V: Show> Show for NMap<K, V> {
+    fn show(&self) -> String {
+        let parts: Vec<String> = self.keys.iter().zip(self.vals.iter()).map(|(k, v)| format!("{}={}", k.show(), v.show())).collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+}
+impl<K: PartialEq, V: PartialEq> PartialEq for NMap<K, V> {
+    fn eq(&self, o: &Self) -> bool { self.keys == o.keys && self.vals == o.vals }
+}
+
+// ---------------------------------------------------------------- list helpers (closures take &T)
+
+pub fn lmap<T, U>(v: &[T], mut f: impl FnMut(&T) -> U) -> Vec<U> { v.iter().map(|x| f(x)).collect() }
+pub fn lmap_indexed<T, U>(v: &[T], mut f: impl FnMut(i64, &T) -> U) -> Vec<U> { v.iter().enumerate().map(|(i, x)| f(i as i64, x)).collect() }
+pub fn lfilter<T: Clone>(v: &[T], mut f: impl FnMut(&T) -> bool) -> Vec<T> { v.iter().filter(|x| f(x)).cloned().collect() }
+pub fn lforeach<T>(v: &[T], mut f: impl FnMut(&T)) { for x in v { f(x) } }
+pub fn lforeach_indexed<T>(v: &[T], mut f: impl FnMut(i64, &T)) { for (i, x) in v.iter().enumerate() { f(i as i64, x) } }
+pub fn lany<T>(v: &[T], mut f: impl FnMut(&T) -> bool) -> bool { v.iter().any(|x| f(x)) }
+pub fn lall<T>(v: &[T], mut f: impl FnMut(&T) -> bool) -> bool { v.iter().all(|x| f(x)) }
+pub fn lcount<T>(v: &[T], mut f: impl FnMut(&T) -> bool) -> i64 { v.iter().filter(|x| f(x)).count() as i64 }
+pub fn lfind<'a, T>(v: &'a [T], mut f: impl FnMut(&T) -> bool) -> Option<&'a T> { v.iter().find(|x| f(x)) }
+pub fn lfind_last<'a, T>(v: &'a [T], mut f: impl FnMut(&T) -> bool) -> Option<&'a T> { v.iter().rev().find(|x| f(x)) }
+pub fn lsum_i(v: &[i64]) -> i64 { v.iter().sum() }
+pub fn lsum_f(v: &[f64]) -> f64 { v.iter().sum() }
+pub fn lsum_by_i<T>(v: &[T], mut f: impl FnMut(&T) -> i64) -> i64 { v.iter().map(|x| f(x)).sum() }
+pub fn lsum_by_f<T>(v: &[T], mut f: impl FnMut(&T) -> f64) -> f64 { v.iter().map(|x| f(x)).sum() }
+pub fn lmax<T: Clone + PartialOrd>(v: &[T]) -> Option<T> {
+    let mut it = v.iter();
+    let mut best = it.next()?.clone();
+    for x in it { if *x > best { best = x.clone() } }
+    Some(best)
+}
+pub fn lmin<T: Clone + PartialOrd>(v: &[T]) -> Option<T> {
+    let mut it = v.iter();
+    let mut best = it.next()?.clone();
+    for x in it { if *x < best { best = x.clone() } }
+    Some(best)
+}
+pub fn lmax_by<'a, T, K: PartialOrd>(v: &'a [T], mut f: impl FnMut(&T) -> K) -> Option<&'a T> {
+    let mut best: Option<(&T, K)> = None;
+    for x in v { let k = f(x); if best.as_ref().map_or(true, |(_, bk)| k > *bk) { best = Some((x, k)) } }
+    best.map(|(x, _)| x)
+}
+pub fn lmin_by<'a, T, K: PartialOrd>(v: &'a [T], mut f: impl FnMut(&T) -> K) -> Option<&'a T> {
+    let mut best: Option<(&T, K)> = None;
+    for x in v { let k = f(x); if best.as_ref().map_or(true, |(_, bk)| k < *bk) { best = Some((x, k)) } }
+    best.map(|(x, _)| x)
+}
+pub fn lsorted<T: Clone + PartialOrd>(v: &[T], desc: bool) -> Vec<T> {
+    let mut out = v.to_vec();
+    out.sort_by(|a, b| { let o = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal); if desc { o.reverse() } else { o } });
+    out
+}
+pub fn lsorted_by<T: Clone, K: PartialOrd>(v: &[T], mut f: impl FnMut(&T) -> K, desc: bool) -> Vec<T> {
+    let mut keyed: Vec<(K, T)> = v.iter().map(|x| (f(x), x.clone())).collect();
+    keyed.sort_by(|a, b| { let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal); if desc { o.reverse() } else { o } });
+    keyed.into_iter().map(|(_, x)| x).collect()
+}
+pub fn lreversed<T: Clone>(v: &[T]) -> Vec<T> { v.iter().rev().cloned().collect() }
+pub fn ldistinct<T: Clone + PartialEq>(v: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for x in v { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+pub fn ltake<T: Clone>(v: &[T], n: i64) -> Vec<T> { v.iter().take(n.max(0) as usize).cloned().collect() }
+pub fn ldrop<T: Clone>(v: &[T], n: i64) -> Vec<T> { v.iter().skip(n.max(0) as usize).cloned().collect() }
+pub fn ltake_last<T: Clone>(v: &[T], n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v[k..].to_vec() }
+pub fn ldrop_last<T: Clone>(v: &[T], n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v[..k].to_vec() }
+pub fn lindex_of<T: PartialEq>(v: &[T], x: &T) -> i64 { v.iter().position(|y| y == x).map(|i| i as i64).unwrap_or(-1) }
+pub fn ljoin_map<T>(v: &[T], sep: &str, mut f: impl FnMut(&T) -> Str) -> Str {
+    Str::from(v.iter().map(|x| f(x).as_str().to_string()).collect::<Vec<_>>().join(sep))
+}
+pub fn lgroup_by<T: Clone, K: Clone + Eq + std::hash::Hash>(v: &[T], mut f: impl FnMut(&T) -> K) -> NMap<K, Vec<T>> {
+    let mut m: NMap<K, Vec<T>> = NMap::new();
+    for x in v {
+        let k = f(x);
+        let mut cur = m.get(&k).cloned().unwrap_or_default();
+        cur.push(x.clone());
+        m.put(k, cur);
+    }
+    m
+}
+pub fn lassociate_by<T: Clone, K: Clone + Eq + std::hash::Hash>(v: &[T], mut f: impl FnMut(&T) -> K) -> NMap<K, T> {
+    let mut m = NMap::new();
+    for x in v { m.put(f(x), x.clone()) }
+    m
+}
+pub fn lget<T>(v: &[T], i: i64) -> &T {
+    let n = v.len();
+    if i < 0 || i as usize >= n { panic!("index {} out of bounds for list of size {}", i, n) }
+    &v[i as usize]
+}
+pub fn lget_or_null<T>(v: &[T], i: i64) -> Option<&T> { if i < 0 { None } else { v.get(i as usize) } }
+
+/// String helpers that need closures.
+pub fn sany(s: &Str, mut f: impl FnMut(char) -> bool) -> bool { s.as_str().chars().any(|c| f(c)) }
+pub fn sall(s: &Str, mut f: impl FnMut(char) -> bool) -> bool { s.as_str().chars().all(|c| f(c)) }
+pub fn scount(s: &Str, mut f: impl FnMut(char) -> bool) -> i64 { s.as_str().chars().filter(|c| f(*c)).count() as i64 }
+
+impl Str {
+    pub fn reversed(&self) -> Str { Str::from(self.0.chars().rev().collect::<String>()) }
+    pub fn lines(&self) -> Vec<Str> { self.0.lines().map(Str::new).collect() }
+    pub fn index_of(&self, o: &Str) -> i64 {
+        match self.0.find(o.as_str()) { Some(b) => self.0[..b].chars().count() as i64, None => -1 }
+    }
+    pub fn pad_start(&self, n: i64) -> Str { let k = (n.max(0) as usize).saturating_sub(self.0.chars().count()); Str::from(format!("{}{}", " ".repeat(k), self.0)) }
+    pub fn pad_end(&self, n: i64) -> Str { let k = (n.max(0) as usize).saturating_sub(self.0.chars().count()); Str::from(format!("{}{}", self.0, " ".repeat(k))) }
+    pub fn is_blank(&self) -> bool { self.0.trim().is_empty() }
+}

@@ -1,0 +1,8 @@
+// expect: missing: Neg
+sealed class Expr
+class Num(val v: Int) : Expr()
+class Neg(val v: Int) : Expr()
+fun eval(e: ref Expr): Int = when (e) {
+    is Num -> e.v
+}
+fun main() {}

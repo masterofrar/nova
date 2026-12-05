@@ -1,0 +1,7 @@
+// expect: borrowed read-only
+class Counter {
+    var n = 0
+    mut fun inc() { n += 1 }
+}
+fun bump(c: ref Counter) { c.inc() }
+fun main() {}

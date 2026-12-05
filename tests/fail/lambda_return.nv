@@ -1,0 +1,4 @@
+// expect: is not allowed inside a lambda
+fun main() {
+    val xs = [1, 2].map { return 3 }
+}

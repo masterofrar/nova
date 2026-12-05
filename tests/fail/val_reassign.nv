@@ -1,0 +1,5 @@
+// expect: is a `val` and can't be reassigned
+fun main() {
+    val x = 1
+    x = 2
+}

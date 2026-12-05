@@ -1,0 +1,4 @@
+// expect: is final and cannot be inherited from
+class Base
+class Derived : Base()
+fun main() {}

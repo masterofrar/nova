@@ -1,0 +1,4 @@
+// expect: must implement: Shape.area
+abstract class Shape { abstract fun area(): Float }
+class Sq : Shape() {}
+fun main() {}

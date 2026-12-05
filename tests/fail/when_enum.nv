@@ -1,0 +1,7 @@
+// expect: missing: Blue
+enum class Color { Red, Green, Blue }
+fun f(c: Color): Int = when (c) {
+    Color.Red -> 1
+    Color.Green -> 2
+}
+fun main() {}

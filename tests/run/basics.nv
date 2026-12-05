@@ -1,0 +1,76 @@
+// variables, arithmetic, strings, control flow
+fun square(x: Int): Int = x * x
+
+fun greet(name: String, greeting: String = "Hello", punct: String = "!"): String {
+    return "$greeting, $name$punct"
+}
+
+fun classify(n: Int): String = when {
+    n < 0 -> "negative"
+    n == 0 -> "zero"
+    n < 10 -> "small"
+    else -> "large"
+}
+
+fun main() {
+    val a = 7
+    var b = 3
+    b += 2
+    println("a + b = ${a + b}")
+    println("a / b = ${a / b}, a % b = ${a % b}")
+    val pi = 3.14159
+    println("pi * 2 = ${pi * 2}")
+    println(2.0)
+    println(square(9))
+    println(greet("Nova"))
+    println(greet("Lina", punct = "?"))
+    println(greet(greeting = "Hi", name = "Sam"))
+    for (n in [-5, 0, 3, 42]) println("$n is ${classify(n)}")
+
+    var total = 0
+    for (i in 1..10) total += i
+    println("sum 1..10 = $total")
+    for (i in 10 downTo 1 step 3) print("$i ")
+    println()
+    for (i in 0 until 3) print(i)
+    println()
+
+    outer@ for (i in 1..5) {
+        for (j in 1..5) {
+            if (i * j == 6) {
+                println("found $i x $j")
+                break@outer
+            }
+            if (j > i) continue@outer
+        }
+    }
+
+    var k = 0
+    while (k < 3) {
+        k++
+    }
+    println("k = $k")
+    do {
+        k--
+    } while (k > 0)
+    println("k = $k")
+
+    val big = if (a > 5) "big" else "small"
+    println(big)
+    val s = "Nova Lang"
+    println(s.length)
+    println(s.uppercase())
+    println(s.substring(0, 4))
+    println(s.contains("Lang"))
+    println(s.split(" "))
+    println("ab".repeat(3))
+    val c = 'x'
+    println(c)
+    println(3 in 1..5)
+    println(maxOf(3, 9))
+    println("10".toInt())
+    println("abc".toInt())
+    println(1_000_000)
+    println(7.toFloat() / 2)
+    println(10.0.toInt())
+}

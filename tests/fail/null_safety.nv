@@ -1,0 +1,5 @@
+// expect: it may be null
+fun main() {
+    val s: String? = null
+    val n: String = s
+}

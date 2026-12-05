@@ -1,0 +1,1638 @@
+"""Nova -> Rust code generator.
+
+Inheritance lowering (see design doc):
+  * every class is a struct; a subclass embeds its parent as `__base`
+  * every open/abstract class X gets a trait `I_X` with accessors `__X()`/`__X_mut()`
+    and all methods introduced in X as default methods calling free functions
+    `X__m<S: I_X + ?Sized>(this: &S, ...)`, so base code dispatches to overrides
+  * a value whose static type is open/abstract/interface is `Box<dyn Trait>`
+  * the root of each hierarchy carries `__as_Q()` downcast methods
+"""
+from . import ast as A
+from .types import *
+from .checker import VarInfo
+
+RUST_KEYWORDS = {"as", "async", "await", "box", "const", "crate", "dyn", "enum", "extern", "fn", "impl",
+                 "let", "loop", "match", "mod", "move", "pub", "ref", "self", "Self", "static", "struct",
+                 "super", "trait", "type", "unsafe", "use", "where", "yield", "macro", "priv", "virtual",
+                 "final", "override", "abstract", "become", "do", "gen", "try", "union", "typeof", "unsized",
+                 "main", "std", "core", "alloc", "nova_rt", "Str", "Show", "Vec", "Option", "Some", "None",
+                 "Ok", "Err", "Result", "Box", "String", "this"}
+
+
+def rid(name):
+    if name in ("self", "Self", "crate", "super", "main", "std", "core", "alloc", "nova_rt", "Str",
+                "Show", "Vec", "Option", "Some", "None", "Ok", "Err", "Result", "Box", "String", "this"):
+        return name + "_"
+    if name in RUST_KEYWORDS:
+        return "r#" + name
+    return name
+
+
+def rust_str(s):
+    out = []
+    for ch in s:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\0":
+            out.append("\\0")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append("\\u{%x}" % ord(ch))
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def rust_char(c):
+    if c == "'":
+        return "'\\''"
+    s = rust_str(c)[1:-1]
+    if s == '\\"':
+        s = '"'
+    return "'" + s + "'"
+
+
+def fmt_float(v):
+    r = repr(float(v))
+    if "e" in r or "E" in r:
+        return r.replace("e", "e") + ("" if "." in r.split("e")[0] else "")
+    if "." not in r and "inf" not in r and "nan" not in r:
+        r += ".0"
+    return r + "_f64"
+
+
+class Ctx:
+    """Code generation context for one function body."""
+
+    def __init__(self, cls=None, trait_this=False, fn_style=None, ret=None, ctor=False):
+        self.cls = cls                    # ClassInfo whose method we're in
+        self.trait_this = trait_this      # `this` is a generic S: I_cls (free function)
+        self.ret = ret
+        self.ctor = ctor
+        self.tmp = 0
+
+
+class Gen:
+    def __init__(self, checker):
+        self.c = checker
+        self.out = []
+        self.ctx = Ctx()
+        self.lambda_depth = 0
+
+    # ------------------------------------------------------------ helpers
+    def tmp(self, base="t"):
+        self.ctx.tmp += 1
+        return f"__{base}{self.ctx.tmp}"
+
+    def emit(self, line=""):
+        self.out.append(line)
+
+    def marker(self, loc):
+        return f"// @nova:{loc.line}:{loc.col}" if loc else ""
+
+    def trait_name(self, info):
+        return info.name if info.is_interface else f"I_{info.name}"
+
+    def rty(self, t, pos="storage"):
+        """Rust type for a Nova type. pos: storage | param | ret."""
+        if t is None:
+            return "()"
+        if isinstance(t, RefTy):
+            inner = self.rty(t.inner, "storage")
+            return f"&mut {inner}" if t.mut else f"&{inner}"
+        if t is INT:
+            return "i64"
+        if t is FLOAT:
+            return "f64"
+        if t is BOOL:
+            return "bool"
+        if t is CHAR:
+            return "char"
+        if t is STRING:
+            return "Str"
+        if t in (UNIT, ERROR):
+            return "()"
+        if t is NOTHING:
+            return "()" if pos != "ret" else "!"
+        if t is NULL:
+            return "Option<()>"
+        if t is RANGE:
+            return "IntRange"
+        if isinstance(t, ClassTy):
+            info = t.info
+            if info.polymorphic:
+                return f"Box<dyn {self.trait_name(info)}>"
+            return info.name
+        if isinstance(t, (EnumTy, UnionTy)):
+            return t.info.name
+        if isinstance(t, ListTy):
+            return f"Vec<{self.rty(t.elem)}>"
+        if isinstance(t, MapTy):
+            return f"NMap<{self.rty(t.k)}, {self.rty(t.v)}>"
+        if isinstance(t, NullableTy):
+            if isinstance(t.inner, RefTy):
+                return f"Option<{self.rty(t.inner)}>"
+            return f"Option<{self.rty(t.inner)}>"
+        if isinstance(t, ResultTy):
+            return f"Result<{self.rty(t.ok)}, {self.rty(t.err)}>"
+        if isinstance(t, TVar):
+            return t.name
+        if isinstance(t, FnTy):
+            ps = ", ".join(self.rty(p) for p in t.params)
+            r = "" if t.ret in (UNIT, None) else f" -> {self.rty(t.ret)}"
+            if pos == "param":
+                return f"impl FnMut({ps}){r}"
+            if pos == "dynparam":
+                return f"&mut dyn FnMut({ps}){r}"
+            return f"Box<dyn FnMut({ps}){r}>"
+        return "()"
+
+    # ------------------------------------------------------------ program
+    def generate(self):
+        c = self.c
+        self.emit("// Generated by the Nova compiler. Do not edit.")
+        self.emit("#![allow(unused, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_mut, "
+                  "unreachable_code, dead_code, unused_parens, unused_variables, unused_braces, "
+                  "unreachable_patterns, redundant_semicolons, irrefutable_let_patterns, unused_assignments)]")
+        self.emit("use nova_rt::*;")
+        self.emit()
+        for e in c.enums.values():
+            self.gen_enum(e)
+        for u in c.unions.values():
+            self.gen_union(u)
+        for info in c.classes.values():
+            if info.is_interface:
+                self.gen_interface(info)
+        for info in c.classes.values():
+            if not info.is_interface:
+                self.gen_class(info)
+        for name, d in c.topvals.items():
+            self.gen_topval(d)
+        for d in c.prog.decls:
+            if isinstance(d, A.FunDecl):
+                if d.receiver:
+                    f = c.exts[(c.type_key(c.resolve_type(d.receiver)), d.name)]
+                else:
+                    f = c.funs[d.name]
+                self.gen_fun(f)
+        return "\n".join(self.out) + "\n"
+
+    def gen_enum(self, e):
+        self.emit("#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]")
+        self.emit(f"pub enum {e.name} {{ {', '.join(e.cases)} }}")
+        self.emit(f"impl Show for {e.name} {{ fn show(&self) -> String {{ match self {{ "
+                  + " ".join(f'{e.name}::{c} => "{c}".to_string(),' for c in e.cases) + " } } }")
+        self.emit(f"impl {e.name} {{ pub fn name(&self) -> Str {{ Str::from(self.show()) }} "
+                  f"pub fn ordinal(&self) -> i64 {{ *self as i64 }} }}")
+        self.emit()
+
+    def gen_union(self, u):
+        variants = [(u.variant_name(m), m) for m in u.members]
+        eq = all(is_copy(m) or m is STRING or (isinstance(m, ClassTy) and m.info.is_data) for m in u.members)
+        self.emit("#[derive(Clone" + (", PartialEq" if eq else "") + ")]")
+        self.emit(f"pub enum {u.name} {{ " + ", ".join(f"{n}({self.rty(m)})" for n, m in variants) + " }")
+        self.emit(f"impl Show for {u.name} {{ fn show(&self) -> String {{ match self {{ "
+                  + " ".join(f"{u.name}::{n}(v) => v.show()," for n, _ in variants) + " } } }")
+        self.emit()
+
+    # ------------------------------------------------------------ classes
+    def fields_in_order(self, info):
+        return list(info.fields.values())
+
+    def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None):
+        style = "dynparam" if (m.owner is not None and (m.owner.polymorphic)) else "param"
+        params = []
+        if this_param:
+            params.append(this_param)
+        elif self_kw:
+            params.append(self_kw)
+        for p in m.params:
+            pt = p.ty
+            if isinstance(pt, FnTy):
+                params.append(f"mut {rid(p.name)}: {self.rty(pt, style)}")
+            elif isinstance(pt, RefTy):
+                params.append(f"{rid(p.name)}: {self.rty(pt)}")
+            else:
+                params.append(f"mut {rid(p.name)}: {self.rty(pt)}")
+        ret = self.c.fun_ret(m, None) if m.ret is None else m.ret
+        r = "" if ret in (UNIT, None, ERROR) else f" -> {self.rty(ret, 'ret')}"
+        g = f"<{generic}>" if generic else ""
+        return g, ", ".join(params), r
+
+    def gen_interface(self, info):
+        supers = [self.trait_name(i) for i in info.interfaces] + ["Show"]
+        tn = info.name
+        self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
+        self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}>;")
+        for m in info.methods.values():
+            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+            if m.is_abstract:
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
+            else:
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{")
+                self.emit("        let this = self;")
+                self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=2)
+                self.emit("    }")
+        self.emit("}")
+        self.emit(f"impl Clone for Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
+        self.emit()
+
+    def gen_class(self, info: ClassInfo):
+        name = info.name
+        derives = "Clone"
+        if info.is_data:
+            derives += ", PartialEq"
+        # struct
+        self.emit(f"#[derive({derives})]")
+        self.emit(f"pub struct {name} {{")
+        if info.base:
+            self.emit(f"    pub __base: {info.base.name},")
+        for f in self.fields_in_order(info):
+            self.emit(f"    pub {rid(f.name)}: {self.rty(f.ty)},")
+        self.emit("}")
+        # trait for open/abstract classes
+        if info.polymorphic:
+            self.gen_class_trait(info)
+        # inherent impl: constructor + final introduced methods
+        self.emit(f"impl {name} {{")
+        self.gen_ctor(info)
+        for m in info.methods.values():
+            if m.name == "toString":
+                continue
+            if not info.polymorphic and not m.is_override:
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
+                self.emit("        let this = self;")
+                self.gen_body(m, Ctx(cls=info, ret=m.ret), indent=2)
+                self.emit("    }")
+        if "toString" in info.methods and not info.polymorphic:
+            m = info.methods["toString"]
+            self.emit("    pub fn toString(&self) -> Str {")
+            self.emit("        let this = self;")
+            self.gen_body(m, Ctx(cls=info, ret=STRING), indent=2)
+            self.emit("    }")
+        self.emit("}")
+        # free functions for methods of polymorphic classes
+        if info.polymorphic:
+            for m in info.methods.values():
+                if m.is_abstract:
+                    continue
+                tp = f"this: &mut S" if m.is_mut else "this: &S"
+                g, ps, r = self.method_sig(m, None, this_param=tp, generic=f"S: {self.trait_name(info)} + ?Sized")
+                self.emit(f"pub fn {name}__{m.name}{g}({ps}){r} {{")
+                self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=1)
+                self.emit("}")
+        # Show
+        self.gen_show(info)
+        # trait impls for every polymorphic class in the chain
+        for a in info.chain():
+            if a.polymorphic:
+                self.gen_trait_impl(info, a)
+        # interface impls
+        for itf in info.all_interfaces():
+            self.gen_iface_impl(info, itf)
+        self.emit()
+
+    def gen_class_trait(self, info):
+        tn = self.trait_name(info)
+        supers = []
+        if info.base:
+            supers.append(self.trait_name(info.base))
+        supers += [self.trait_name(i) for i in info.interfaces]
+        supers.append("Show")
+        self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
+        self.emit(f"    fn __{info.name}(&self) -> &{info.name};")
+        self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name};")
+        self.emit(f"    fn __clone_{info.name}(&self) -> Box<dyn {tn}>;")
+        if info.base is None:
+            for q in [info] + info.descendants():
+                qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
+                self.emit(f"    fn __as_{q.name}(&self) -> Option<&{qref}> {{ None }}")
+        for m in info.methods.values():
+            if m.is_override or m.name == "toString":
+                continue
+            g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+            if m.is_abstract:
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
+            else:
+                args = ", ".join(rid(p.name) for p in m.params)
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ {info.name}__{m.name}(self{', ' if args else ''}{args}) }}")
+        self.emit("}")
+        self.emit(f"impl Clone for Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{info.name}() }} }}")
+
+    def path_to(self, k, a, mut):
+        """Rust expression reaching ancestor a's data inside self (of class k)."""
+        p = "self"
+        c = k
+        while c is not a:
+            p += ".__base"
+            c = c.base
+        if p == "self":
+            return "self"
+        return ("&mut " if mut else "&") + p
+
+    def impl_for(self, k, a, mname):
+        """Most-derived implementation of method `mname` (introduced in a) for class k."""
+        for c in k.chain():
+            if mname in c.methods and not c.methods[mname].is_abstract:
+                return c
+            if c is a:
+                break
+        return None
+
+    def forward(self, k, owner, m, indent="    "):
+        """Emit `fn m(&self, ..) { owner__m(self, ..) }` or the inline body for final k."""
+        g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+        # use the signature of the implementing method (same params by override rules)
+        impl_m = owner.methods[m.name]
+        args = ", ".join(rid(p.name) for p in m.params)
+        if owner.polymorphic:
+            self.emit(f"{indent}fn {rid(m.name)}{g}({ps}){r} {{ {owner.name}__{m.name}(self{', ' if args else ''}{args}) }}")
+        else:
+            self.emit(f"{indent}fn {rid(m.name)}{g}({ps}){r} {{")
+            # rename params to implementing method's names
+            self.emit(f"{indent}    let this = self;")
+            for p_decl, p_impl in zip(m.params, impl_m.params):
+                if p_decl.name != p_impl.name:
+                    self.emit(f"{indent}    let {rid(p_impl.name)} = {rid(p_decl.name)};")
+            self.gen_body(impl_m, Ctx(cls=owner, ret=impl_m.ret), indent=len(indent) // 4 + 1)
+            self.emit(f"{indent}}}")
+
+    def gen_trait_impl(self, k: ClassInfo, a: ClassInfo):
+        tn = self.trait_name(a)
+        self.emit(f"impl {tn} for {k.name} {{")
+        self.emit(f"    fn __{a.name}(&self) -> &{a.name} {{ {self.path_to(k, a, False)} }}")
+        self.emit(f"    fn __{a.name}_mut(&mut self) -> &mut {a.name} {{ {self.path_to(k, a, True)} }}")
+        if k.is_abstract:
+            self.emit(f"    fn __clone_{a.name}(&self) -> Box<dyn {tn}> {{ unreachable!() }}")
+        else:
+            self.emit(f"    fn __clone_{a.name}(&self) -> Box<dyn {tn}> {{ Box::new(self.clone()) }}")
+        if a.base is None:
+            for q in k.chain():
+                qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
+                self.emit(f"    fn __as_{q.name}(&self) -> Option<&{qref}> {{ Some(self as &{qref}) }}")
+        for m in a.methods.values():
+            if m.is_override or m.name == "toString":
+                continue
+            owner = self.impl_for(k, a, m.name)
+            if owner is a and not m.is_abstract:
+                continue  # trait default
+            if owner is None:
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ unreachable!(\"abstract method\") }}")
+                continue
+            self.forward(k, owner, m)
+        self.emit("}")
+
+    def gen_iface_impl(self, k: ClassInfo, itf: ClassInfo):
+        tn = itf.name
+        self.emit(f"impl {tn} for {k.name} {{")
+        if k.is_abstract:
+            self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}> {{ unreachable!() }}")
+        else:
+            self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}> {{ Box::new(self.clone()) }}")
+        for m in itf.methods.values():
+            owner = None
+            for c in k.chain():
+                if m.name in c.methods and not c.methods[m.name].is_abstract:
+                    owner = c
+                    break
+            if owner is None:
+                if not m.is_abstract:
+                    continue  # interface default
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ unreachable!(\"abstract method\") }}")
+                continue
+            self.forward(k, owner, m)
+        self.emit("}")
+
+    def gen_show(self, info):
+        name = info.name
+        impl = None
+        for c in info.chain():
+            if "toString" in c.methods:
+                impl = c
+                break
+        if impl is not None:
+            if impl.polymorphic:
+                body = f"{impl.name}__toString(self).as_str().to_string()"
+            else:
+                body = "self.toString().as_str().to_string()"
+        elif info.is_data:
+            parts = [f'"{f.name}=", self.{rid(f.name)}.show()' for f in info.fields.values() if f.ctor_param]
+            fmt = ", ".join("{}{}" for _ in parts)
+            args = ", ".join(parts)
+            body = f'format!("{name}({fmt})", {args})'
+        else:
+            body = f'"{name}".to_string()'
+        self.emit(f"impl Show for {name} {{ fn show(&self) -> String {{ {body} }} }}")
+
+    def gen_ctor(self, info: ClassInfo):
+        name = info.name
+        ps = []
+        for p in info.ctor_params:
+            if isinstance(p.ty, FnTy):
+                ps.append(f"mut {rid(p.name)}: {self.rty(p.ty, 'storage')}")
+            else:
+                ps.append(f"mut {rid(p.name)}: {self.rty(p.ty)}")
+        self.emit(f"    pub fn __make({', '.join(ps)}) -> {name} {{")
+        saved = self.ctx
+        self.ctx = Ctx(cls=info, ctor=True)
+        self.ctx.ctor_fields = {}
+        d = info.decl
+        lines = []
+        inits = []
+        if info.base:
+            args = self.gen_args(d.base_resolved)
+            self.emit(f"        let __b = {info.base.name}::__make({args});")
+            inits.append("__base: __b")
+        for f in info.fields.values():
+            if f.ctor_param:
+                inits.append(f"{rid(f.name)}: {rid(f.name)}.clone()" if not is_copy(f.ty) and self.param_used_later(info, f.name)
+                             else f"{rid(f.name)}: {rid(f.name)}")
+        # property initializers in order, as locals
+        for m in d.members:
+            if isinstance(m, A.PropDecl):
+                f = info.fields[m.name]
+                local = f"__f_{m.name}"
+                code = self.coerce(self.gen(m.init), m.init.ty, f.ty)
+                self.emit(f"        {self.marker(m.loc)}")
+                self.emit(f"        let mut {local}: {self.rty(f.ty)} = {code};")
+                self.ctx.ctor_fields[m.name] = local
+                inits.append(f"{rid(f.name)}: {local}")
+        self.emit(f"        let mut __s = {name} {{ {', '.join(inits)} }};")
+        has_init = any(isinstance(m, A.InitBlock) for m in d.members)
+        if has_init:
+            self.ctx.ctor_fields = {}
+            self.emit("        {")
+            self.emit("            let this = &mut __s;")
+            for m in d.members:
+                if isinstance(m, A.InitBlock):
+                    self.gen_block_stmts(m.body, 3)
+            self.emit("        }")
+        self.emit("        __s")
+        self.emit("    }")
+        self.ctx = saved
+
+    def param_used_later(self, info, name):
+        # a ctor param stored as a field and also used by initializers needs a clone
+        for m in info.decl.members:
+            if isinstance(m, (A.PropDecl,)) and m.init is not None:
+                return True
+            if isinstance(m, A.InitBlock):
+                return True
+        if info.base:
+            return True
+        return False
+
+    def gen_topval(self, d: A.VarDecl):
+        t = d.decl_ty
+        code = self.coerce(self.gen(d.init), d.init.ty, t)
+        self.emit(f"static {rid(d.name)}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
+
+    # ------------------------------------------------------------ functions
+    def gen_fun(self, f: FunInfo):
+        d = f.decl
+        generic = None
+        if f.type_params:
+            generic = ", ".join(f"{tv.name}: Clone + Show" for tv in f.type_params)
+        if f.receiver is not None:
+            rt = strip_ref(f.receiver)
+            this_p = f"this: &mut {self.rty(rt)}" if f.is_mut else f"this: &{self.rty(rt)}"
+            g, ps, r = self.method_sig(f, None, this_param=this_p, generic=generic)
+            key = self.c.type_key(rt)
+            self.emit(self.marker(d.loc))
+            self.emit(f"pub fn ext_{key}_{f.name}{g}({ps}){r} {{")
+            self.gen_body(f, Ctx(cls=rt.info if isinstance(rt, ClassTy) else None, ret=f.ret), indent=1)
+            self.emit("}")
+            return
+        g, ps, r = self.method_sig(f, None, generic=generic)
+        name = rid(f.name) if f.name != "main" else "main"
+        self.emit(self.marker(d.loc))
+        if f.name == "main":
+            ret = f.ret
+            self.emit(f"fn main(){r} {{")
+            self.emit("    nova_rt::install_panic_hook();")
+        else:
+            self.emit(f"pub fn {name}{g}({ps}){r} {{")
+        self.gen_body(f, Ctx(ret=f.ret), indent=1)
+        self.emit("}")
+
+    def gen_body(self, f: FunInfo, ctx, indent):
+        saved = self.ctx
+        self.ctx = ctx
+        d = f.decl
+        pad = "    " * indent
+        if isinstance(d.body, A.Block):
+            self.gen_block_stmts(d.body, indent)
+        else:
+            self.emit(pad + self.marker(d.body.loc))
+            ret = f.ret
+            code = self.gen(d.body)
+            if ret in (UNIT, NOTHING) or d.body.ty in (UNIT,):
+                self.emit(f"{pad}{code};")
+            else:
+                self.emit(f"{pad}{self.coerce(code, d.body.ty, ret)}")
+        self.ctx = saved
+
+    # ------------------------------------------------------------ statements
+    def gen_block_stmts(self, b: A.Block, indent, value_ty=None):
+        """Emit statements; if value_ty is given, the last ExprStmt is the block's value."""
+        pad = "    " * indent
+        for i, s in enumerate(b.stmts):
+            last = i == len(b.stmts) - 1
+            if last and value_ty is not None and isinstance(s, A.ExprStmt) and getattr(s, "is_value", False):
+                self.emit(pad + self.marker(s.loc))
+                code = self.gen(s.expr)
+                if s.expr.ty is NOTHING:
+                    self.emit(f"{pad}{code}")
+                else:
+                    self.emit(f"{pad}{self.coerce(code, s.expr.ty, value_ty)}")
+            else:
+                self.gen_stmt(s, indent)
+                sc = getattr(s, "after_smart", None)
+                if sc:
+                    v, kind, target = sc
+                    self.emit(f"{pad}let {rid(v.name)} = ({self.smart_source(v, kind, target)}).unwrap();")
+
+    def block_expr(self, b, value_ty, extra_bind=None):
+        """Generate a block as a Rust expression `{ ... }` with value."""
+        saved = self.out
+        self.out = []
+        if extra_bind:
+            self.emit(extra_bind)
+        self.gen_block_stmts(b, 1, value_ty)
+        body = self.out
+        self.out = saved
+        return "{\n" + "\n".join(body) + "\n}"
+
+    def gen_stmt(self, s, indent):
+        pad = "    " * indent
+        self.emit(pad + self.marker(s.loc))
+        if isinstance(s, A.VarDecl):
+            t = s.decl_ty
+            name = rid(s.name)
+            if s.init is None:
+                self.emit(f"{pad}let mut {name}: {self.rty(t)};")
+                return
+            code = self.gen(s.init)
+            if isinstance(t, FnTy) or isinstance(strip_ref(s.init.ty), FnTy):
+                self.emit(f"{pad}let mut {name} = {code};")
+            elif isinstance(t, RefTy):
+                self.emit(f"{pad}let mut {name}: {self.rty(t)} = {code};")
+            else:
+                self.emit(f"{pad}let mut {name}: {self.rty(t)} = {self.coerce(code, s.init.ty, t)};")
+        elif isinstance(s, A.ExprStmt):
+            e = s.expr
+            if isinstance(e, A.IfExpr):
+                self.emit(pad + self.gen_if(e, None) + ";")
+            elif isinstance(e, A.WhenExpr):
+                self.emit(pad + self.gen_when(e, None) + ";")
+            else:
+                self.emit(f"{pad}{self.gen(e)};")
+        elif isinstance(s, A.Assign):
+            self.gen_assign(s, pad)
+        elif isinstance(s, A.Return):
+            if s.value is None:
+                self.emit(f"{pad}return;")
+            else:
+                code = self.gen(s.value)
+                if s.fun_ret in (UNIT,) or s.value.ty is UNIT:
+                    self.emit(f"{pad}{{ {code}; return; }}")
+                else:
+                    self.emit(f"{pad}return {self.coerce(code, s.value.ty, s.fun_ret)};")
+        elif isinstance(s, A.Break):
+            self.emit(f"{pad}break{(' ' + chr(39) + s.label) if s.label else ''};")
+        elif isinstance(s, A.Continue):
+            self.emit(f"{pad}continue{(' ' + chr(39) + s.label) if s.label else ''};")
+        elif isinstance(s, A.While):
+            lbl = f"'{s.label}: " if s.label else ""
+            if s.do_while:
+                self.emit(f"{pad}{lbl}loop {{")
+                self.gen_block_stmts(s.body, indent + 1)
+                self.emit(f"{pad}    if !({self.gen(s.cond)}) {{ break; }}")
+                self.emit(f"{pad}}}")
+            else:
+                self.emit(f"{pad}{lbl}while {self.gen(s.cond)} {{")
+                self.gen_block_stmts(s.body, indent + 1)
+                self.emit(f"{pad}}}")
+        elif isinstance(s, A.For):
+            self.gen_for(s, pad, indent)
+        else:
+            self.emit(f"{pad}/* unsupported statement */")
+
+    def gen_for(self, s, pad, indent):
+        lbl = f"'{s.label}: " if s.label else ""
+        var = rid(s.var)
+        if s.iter_kind == "range":
+            it = f"({self.gen(s.iterable)})"
+        elif s.iter_kind == "string":
+            it = f"({self.place(s.iterable)}).as_str().chars().collect::<Vec<char>>()"
+        else:
+            src = self.place(s.iterable)
+            if is_cheap(s.elem_ty):
+                it = f"({src}).iter().cloned()"
+            else:
+                it = f"({src}).iter()"
+        if s.index_var:
+            self.emit(f"{pad}{lbl}for (__i, {var}) in {it}.into_iter().enumerate() {{")
+            self.emit(f"{pad}    let {rid(s.index_var)}: i64 = __i as i64;")
+        else:
+            self.emit(f"{pad}{lbl}for {var} in {it} {{")
+        self.gen_block_stmts(s.body, indent + 1)
+        self.emit(f"{pad}}}")
+
+    def gen_assign(self, s, pad):
+        tgt = s.target
+        op = s.op
+        if isinstance(tgt, A.Index):
+            obj = self.place_mut(tgt.obj)
+            idx = self.gen(tgt.index)
+            if tgt.kind == "list":
+                if op == "=":
+                    val = self.coerce(self.gen(s.value), s.value.ty, tgt.ty)
+                    self.emit(f"{pad}{{ let __i = {idx}; let __v = {val}; ({obj}).set_at(__i, __v); }}")
+                else:
+                    self.emit(f"{pad}{{ let __i = {idx}; let __v = {self.gen(s.value)}; "
+                              f"let __n = ({obj}).get_at(__i).clone() {op[0]} __v; ({obj}).set_at(__i, __n); }}")
+            else:
+                if op == "=":
+                    val = self.coerce(self.gen(s.value), s.value.ty, tgt.ty)
+                    self.emit(f"{pad}{{ let __k = {idx}; let __v = {val}; ({obj}).put(__k, __v); }}")
+                else:
+                    self.emit(f"{pad}{{ let __k = {idx}; let __v = {self.gen(s.value)}; "
+                              f"let __n = ({obj}).get(&__k).cloned().expect(\"key not found\") {op[0]} __v; ({obj}).put(__k, __n); }}")
+            return
+        lhs = self.place_mut(tgt)
+        tt = s.target_ty
+        if op == "=":
+            val = self.coerce(self.gen(s.value), s.value.ty, tt)
+            if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy):
+                self.emit(f"{pad}*{lhs} = {val};")
+            else:
+                self.emit(f"{pad}{lhs} = {val};")
+        elif tt is STRING:
+            v = self.place(s.value)
+            self.emit(f"{pad}{{ let __v = Str::from(format!(\"{{}}{{}}\", show(&{lhs}), show(&({v})))); {lhs} = __v; }}")
+        else:
+            val = self.coerce(self.gen(s.value), s.value.ty, tt)
+            self.emit(f"{pad}{lhs} {op} {val};")
+
+    # ------------------------------------------------------------ coercion
+    def coerce(self, code, src, dst):
+        if dst is None or src is None or src is ERROR or dst is ERROR:
+            return code
+        if src == dst:
+            return code
+        if src is NOTHING:
+            return code
+        if isinstance(src, RefTy) and not isinstance(dst, RefTy):
+            if is_copy(src.inner):
+                return self.coerce(f"(*{code})", src.inner, dst)
+            if is_cheap(src.inner):
+                return self.coerce(f"({code}).clone()", src.inner, dst)
+            return code
+        if isinstance(dst, RefTy):
+            return code
+        if isinstance(dst, NullableTy):
+            if src is NULL:
+                return "None"
+            if isinstance(src, NullableTy):
+                if src.inner == dst.inner:
+                    return code
+                inner = self.coerce("__v", src.inner, dst.inner)
+                return f"({code}).map(|__v| {inner})"
+            return f"Some({self.coerce(code, src, dst.inner)})"
+        if isinstance(dst, ClassTy) and isinstance(src, ClassTy):
+            di, si = dst.info, src.info
+            if di is si:
+                return code
+            if di.polymorphic:
+                tn = self.trait_name(di)
+                if si.polymorphic:
+                    return f"({code} as Box<dyn {tn}>)"
+                return f"(Box::new({code}) as Box<dyn {tn}>)"
+            return code
+        if isinstance(dst, UnionTy) and not isinstance(src, UnionTy):
+            for m in dst.info.members:
+                if self.c.assignable(src, m):
+                    return f"{dst.info.name}::{dst.info.variant_name(m)}({self.coerce(code, src, m)})"
+            return code
+        if isinstance(dst, ListTy) and isinstance(src, ListTy):
+            return code
+        if isinstance(dst, FnTy) and isinstance(src, FnTy):
+            return code
+        return code
+
+    # ------------------------------------------------------------ expressions
+    def gen(self, e):
+        """Expression as an owned value."""
+        return getattr(self, "g_" + type(e).__name__)(e, "value")
+
+    def place(self, e):
+        """Expression as a place (may be borrowed; no implicit clone)."""
+        return getattr(self, "g_" + type(e).__name__)(e, "place")
+
+    def ref_of(self, e):
+        """Code of type &T for expression e."""
+        if isinstance(e.ty, RefTy):
+            return self.place(e)
+        return f"&({self.place(e)})"
+
+    def read(self, code, t, mode):
+        if mode == "place":
+            return code
+        if isinstance(t, RefTy):
+            if is_copy(t.inner):
+                return f"(*{code})"
+            if is_cheap(t.inner):
+                return f"({code}).clone()"
+            return code
+        if is_copy(t):
+            return code
+        if is_cheap(t):
+            return f"{code}.clone()"
+        return code
+
+    def g_IntLit(self, e, mode):
+        if getattr(e, "as_float", False):
+            return fmt_float(e.value)
+        v = e.value
+        if v < 0:
+            return f"({v}_i64)"
+        return f"{v}_i64"
+
+    def g_FloatLit(self, e, mode):
+        v = fmt_float(e.value)
+        return f"({v})" if e.value < 0 else v
+
+    def g_BoolLit(self, e, mode):
+        return "true" if e.value else "false"
+
+    def g_CharLit(self, e, mode):
+        return rust_char(e.value)
+
+    def g_StrLit(self, e, mode):
+        return f"Str::new({rust_str(e.value)})"
+
+    def g_NullLit(self, e, mode):
+        return "None"
+
+    def g_Template(self, e, mode):
+        fmt = []
+        args = []
+        for p in e.parts:
+            if isinstance(p, str):
+                fmt.append(p.replace("{", "{{").replace("}", "}}"))
+            else:
+                fmt.append("{}")
+                args.append(f"show(&({self.place(p)}))")
+        f = rust_str("".join(fmt))
+        if not args:
+            return f"Str::new({f})"
+        return f"Str::from(format!({f}, {', '.join(args)}))"
+
+    def g_This(self, e, mode):
+        return "this"
+
+    def g_ListLit(self, e, mode):
+        lt = e.ty
+        elem = lt.elem if isinstance(lt, ListTy) else None
+        if not e.items:
+            return f"Vec::<{self.rty(elem)}>::new()"
+        items = [self.coerce(self.gen(i), i.ty, elem) for i in e.items]
+        return f"vec![{', '.join(items)}]"
+
+    def var_code(self, v: VarInfo):
+        if v.kind == "global":
+            return f"(*{rid(v.name)})"
+        return rid(v.name)
+
+    def g_Name(self, e, mode):
+        k = getattr(e, "kind", None)
+        if k == "var":
+            v = e.var
+            code = self.var_code(v)
+            return self.read(code, v.ty, mode)
+        if k == "field":
+            f = e.field
+            if self.ctx.ctor and f.name in getattr(self.ctx, "ctor_fields", {}):
+                return self.read(self.ctx.ctor_fields[f.name], f.ty, mode)
+            code = self.field_access("this", e.this_ty.info if isinstance(e.this_ty, ClassTy) else None, f, False,
+                                     this_obj=True)
+            return self.read(code, f.ty, mode)
+        if k == "this_prop":
+            return getattr(self, "g_Member")(e.member, mode)
+        return f"/* {e.name} */"
+
+    def in_init(self):
+        return getattr(self.ctx, "ctor_fields", None) == {}
+
+    def field_access(self, obj, static_info, f, mut, this_obj=False):
+        owner = f.owner
+        if static_info is None:
+            return f"({obj}).{rid(f.name)}"
+        if this_obj and self.ctx.trait_this:
+            use_accessor = True
+        elif this_obj and (self.ctx.ctor or not static_info.polymorphic):
+            use_accessor = static_info is not owner
+        else:
+            use_accessor = static_info.polymorphic or static_info is not owner
+        if use_accessor:
+            acc = f"__{owner.name}_mut()" if mut else f"__{owner.name}()"
+            return f"({obj}).{acc}.{rid(f.name)}"
+        return f"({obj}).{rid(f.name)}"
+
+    def g_Member(self, e, mode):
+        k = getattr(e, "kind", None)
+        if k == "enum_case":
+            return f"{e.enum.name}::{e.name}"
+        if e.safe:
+            inner = e.safe_inner
+            obj = self.place(e.obj)
+            tmp = "__o"
+            sub = A.Member(e.loc, A.Name(e.loc, tmp), e.name)
+            sub.kind = e.kind
+            sub.field = getattr(e, "field", None)
+            sub.obj_ty = inner
+            sub.ty = e.ty.inner if isinstance(e.ty, NullableTy) else e.ty
+            sub.obj.kind = "var"
+            sub.obj.var = VarInfo(tmp, RefTy(inner) if not is_cheap(inner) else RefTy(inner), False)
+            sub.obj.ty = sub.obj.var.ty
+            body = self.g_Member(sub, "value")
+            return f"({obj}).as_ref().map(|{tmp}| {body})"
+        if k == "field":
+            f = e.field
+            st = e.obj_ty
+            obj = self.place(e.obj)
+            code = self.field_access(obj, st.info if isinstance(st, ClassTy) else None, f, False,
+                                     this_obj=isinstance(e.obj, A.This))
+            return self.read(code, f.ty, mode)
+        if k == "builtin_prop":
+            obj = self.place(e.obj)
+            bt = e.obj_ty
+            if bt is STRING:
+                return f"({obj}).length()"
+            if isinstance(bt, ListTy):
+                if e.name == "size":
+                    return f"(({obj}).len() as i64)"
+                if e.name == "lastIndex":
+                    return f"(({obj}).len() as i64 - 1)"
+                if e.name == "indices":
+                    return f"IntRange::until(0, ({obj}).len() as i64)"
+            if isinstance(bt, MapTy):
+                if e.name == "size":
+                    return f"({obj}).size()"
+                if e.name == "keys":
+                    return f"({obj}).keys()"
+                if e.name == "values":
+                    return f"({obj}).values()"
+        return f"/* member {e.name} */"
+
+    def g_Index(self, e, mode):
+        obj = self.place(e.obj)
+        idx = self.gen(e.index)
+        if e.kind == "list":
+            code = f"lget(&({obj}), {idx})"
+            if is_cheap(e.ty):
+                return f"{code}.clone()" if not is_copy(e.ty) else f"(*{code})"
+            return code
+        if e.kind == "map":
+            return f"({obj}).get(&({idx})).cloned()"
+        if e.kind == "string":
+            return f"({obj}).char_at({idx})"
+        return "()"
+
+    def g_Unary(self, e, mode):
+        o = self.gen(e.operand)
+        return f"({e.op}{o})"
+
+    def cmp_operand(self, x):
+        t = strip_ref(x.ty)
+        if is_copy(t) or t is NULL:
+            return self.gen(x)
+        return f"(*{self.ref_of(x)})"
+
+    def g_Binary(self, e, mode):
+        op = e.op
+        if op in ("&&", "||"):
+            sc = getattr(e, "smart", None)
+            left = self.gen(e.left)
+            if sc:
+                v, kind, target = sc
+                pat_src = self.smart_source(v, kind, target)
+                return f"(match {pat_src} {{ Some({rid(v.name)}) => {self.gen(e.right)}, None => false }})"
+            return f"({left} {op} {self.gen(e.right)})"
+        if op == "in":
+            rt = strip_ref(e.right.ty)
+            r = self.place(e.right)
+            l = self.ref_of(e.left)
+            if rt is RANGE:
+                return f"({r}).contains({l})"
+            if isinstance(rt, ListTy):
+                return f"({r}).contains({l})"
+            if isinstance(rt, MapTy):
+                return f"({r}).contains_key({l})"
+            if rt is STRING:
+                return f"({r}).contains({l})"
+        if getattr(e, "string_concat", False):
+            return f"Str::from(format!(\"{{}}{{}}\", show(&({self.place(e.left)})), show(&({self.place(e.right)}))))"
+        if op in ("==", "!="):
+            if getattr(e, "null_cmp", False):
+                side = e.left if isinstance(e.right, A.NullLit) else e.right
+                if isinstance(side, A.NullLit):
+                    return "true" if op == "==" else "false"
+                s = self.place(side)
+                return f"({s}).is_none()" if op == "==" else f"({s}).is_some()"
+            lt, rt = strip_ref(e.left.ty), strip_ref(e.right.ty)
+            l = self.cmp_operand(e.left)
+            r = self.cmp_operand(e.right)
+            # Int? == Int  etc.
+            if isinstance(lt, NullableTy) and not isinstance(rt, NullableTy):
+                r = f"Some({self.gen(e.right)})"
+                l = f"({self.place(e.left)}).clone()" if not is_copy(lt) else self.gen(e.left)
+            elif isinstance(rt, NullableTy) and not isinstance(lt, NullableTy):
+                l = f"Some({self.gen(e.left)})"
+                r = f"({self.place(e.right)}).clone()" if not is_copy(rt) else self.gen(e.right)
+            return f"({l} {op} {r})"
+        if op in ("<", ">", "<=", ">="):
+            return f"({self.cmp_operand(e.left)} {op} {self.cmp_operand(e.right)})"
+        l = self.gen(e.left)
+        r = self.gen(e.right)
+        return f"({l} {op} {r})"
+
+    def g_RangeExpr(self, e, mode):
+        a = self.gen(e.start)
+        b = self.gen(e.end)
+        if e.kind == "..":
+            code = f"IntRange::inclusive({a}, {b})"
+        elif e.kind == "until":
+            code = f"IntRange::until({a}, {b})"
+        else:
+            code = f"IntRange::down_to({a}, {b})"
+        if e.step is not None:
+            code += f".step({self.gen(e.step)})"
+        return code
+
+    def g_NotNull(self, e, mode):
+        inner = self.place(e.expr)
+        if e.kind == "result":
+            return f"({inner}).clone().unwrap_or_else(|e| panic!(\"{{}}\", show(&e)))"
+        bt = strip_ref(e.expr.ty)
+        if isinstance(e.expr.ty, RefTy) or (isinstance(bt, NullableTy) and not is_cheap(bt.inner) and mode == "place"):
+            if isinstance(e.expr.ty, RefTy):
+                return f"({inner}).as_ref().expect(\"value was null\")"
+        if isinstance(bt, NullableTy) and not is_cheap(bt.inner):
+            return f"({self.gen(e.expr)}).expect(\"value was null\")"
+        return f"({self.gen(e.expr)}).expect(\"value was null\")"
+
+    def g_Elvis(self, e, mode):
+        lt = strip_ref(e.left.ty)
+        right_ty = e.right.ty
+        target = e.ty
+        if isinstance(lt, NullableTy):
+            left = self.gen(e.left)
+            if right_ty is NOTHING:
+                r = self.gen(e.right)
+                return f"(match {left} {{ Some(__v) => __v, None => {{ {r} }} }})"
+            r = self.coerce(self.gen(e.right), right_ty, target)
+            lv = self.coerce("__v", lt.inner, target)
+            return f"(match {left} {{ Some(__v) => {lv}, None => {r} }})"
+        return self.gen(e.left)
+
+    def g_Try(self, e, mode):
+        return f"({self.gen(e.expr)})?"
+
+    def downcast_code(self, obj_code, st, target):
+        """Code of type Option<&Target> (or Option<&dyn I_Target>)."""
+        if isinstance(st, NullableTy):
+            inner = self.downcast_code("__dv", st.inner, target)
+            return f"({obj_code}).as_ref().and_then(|__dv| {inner})"
+        ti = target.info
+        si = st.info
+        if si.polymorphic:
+            return f"({obj_code}).__as_{ti.name}()"
+        if si.is_subclass_of(ti):
+            if ti.polymorphic:
+                return f"Some(&({obj_code}) as &dyn {self.trait_name(ti)})"
+            return f"Some(&({obj_code}))"
+        return "None"
+
+    def smart_source(self, v, kind, target):
+        """The expression to pattern-match `Some(name)` against for a smart cast."""
+        name = self.var_code(v)
+        vt = v.ty
+        if kind == "nonnull":
+            inner = strip_ref(vt).inner
+            if isinstance(vt, RefTy):
+                return f"({name}).as_ref()" if not is_cheap(inner) else f"({name}).clone()"
+            if is_copy(inner):
+                return name
+            if is_cheap(inner):
+                return f"{name}.clone()"
+            return f"(&{name})"
+        if kind == "downcast":
+            return self.downcast_code(name, strip_ref(vt), target)
+        return name
+
+    def g_IsExpr(self, e, mode):
+        st = strip_ref(e.expr.ty)
+        target = e.target
+        obj = self.place(e.expr)
+        if isinstance(st, UnionTy) or (isinstance(st, NullableTy) and isinstance(st.inner, UnionTy)):
+            u = st if isinstance(st, UnionTy) else st.inner
+            pat = f"{u.info.name}::{u.info.variant_name(target)}(_)"
+            if isinstance(st, NullableTy):
+                pat = f"Some({pat})"
+            code = f"matches!(&({obj}), {pat})" if not isinstance(st, NullableTy) else f"matches!(&({obj}), {pat})"
+        else:
+            code = f"({self.downcast_code(obj, st, target)}).is_some()"
+        return f"(!{code})" if e.negated else code
+
+    def g_AsExpr(self, e, mode):
+        if e.kind == "upcast":
+            return self.coerce(self.gen(e.expr), strip_ref(e.expr.ty), e.target)
+        st = strip_ref(e.expr.ty)
+        return self.downcast_code(self.place(e.expr), st, e.target)
+
+    def g_BlockExpr(self, e, mode):
+        return self.block_expr(e.block, e.ty)
+
+    # ------------------------------------------------------------ if / when
+    def g_IfExpr(self, e, mode):
+        return self.gen_if(e, e.ty if e.is_expr else None)
+
+    def branch_code(self, block, value_ty, bind=None):
+        if isinstance(block, A.IfExpr):
+            return "{ " + self.gen_if(block, value_ty) + " }"
+        return self.block_expr(block, value_ty, bind)
+
+    def gen_if(self, e, value_ty):
+        vt = value_ty if (value_ty is not None and value_ty is not UNIT) else None
+        sc = e.smart
+        if sc:
+            v, kind, target = sc
+            head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+        else:
+            neg = self.c.negative_smart_cast_of(e.cond) if e.els is not None else None
+            if neg:
+                # if (x == null) A else B   ==>   if let Some(x) = .. { B } else { A }
+                v, kind, target = neg
+                head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+                then = self.branch_code(e.els, vt)
+                els = self.branch_code(e.then, vt)
+                return f"{head} {then} else {els}"
+            head = f"if {self.gen(e.cond)}"
+        then = self.branch_code(e.then, vt)
+        if e.els is None:
+            return f"{head} {then}"
+        if isinstance(e.els, A.IfExpr):
+            return f"{head} {then} else {self.gen_if(e.els, vt)}"
+        return f"{head} {then} else {self.branch_code(e.els, vt)}"
+
+    def g_WhenExpr(self, e, mode):
+        return self.gen_when(e, e.ty if e.is_expr else None)
+
+    def gen_when(self, e, value_ty):
+        vt = value_ty if (value_ty is not None and value_ty is not UNIT) else None
+        st = e.subject_ty
+        pre = ""
+        subj = None
+        if e.subject is not None:
+            if isinstance(e.subject, A.Name) and getattr(e.subject, "kind", None) == "var":
+                subj = e.subject
+            else:
+                tmpname = self.tmp("w")
+                pre = f"let {tmpname} = {self.gen(e.subject)}; "
+                subj = A.Name(e.subject.loc, tmpname)
+                subj.kind = "var"
+                subj.var = VarInfo(tmpname, e.subject.ty, False)
+                subj.ty = e.subject.ty
+        parts = []
+        else_code = None
+        for br in e.branches:
+            body = self.branch_code(br.body, vt)
+            if not br.conds:
+                else_code = body
+                continue
+            sc = br.smart
+            if sc:
+                v, kind, target = sc
+                if kind == "union":
+                    u = strip_ref(v.ty)
+                    if isinstance(u, NullableTy):
+                        u = u.inner
+                    head = f"if let {u.info.name}::{u.info.variant_name(target)}({rid(v.name)}) = &{self.var_code(v)}" \
+                        if not isinstance(v.ty, RefTy) else \
+                        f"if let {u.info.name}::{u.info.variant_name(target)}({rid(v.name)}) = {self.var_code(v)}"
+                else:
+                    head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+                parts.append(f"{head} {body}")
+                continue
+            conds = []
+            for c in br.conds:
+                conds.append(self.when_cond(c, subj, st))
+            parts.append(f"if {' || '.join(conds)} {body}")
+        if else_code is None:
+            if vt is not None or e.exhaustive:
+                else_code = "{ unreachable!() }" if parts else None
+        code = " else ".join(parts)
+        if else_code is not None:
+            code = f"{code} else {else_code}" if parts else else_code
+        if not code:
+            code = "{}"
+        if pre:
+            return "{ " + pre + code + " }"
+        return code
+
+    def when_cond(self, c, subj, st):
+        if isinstance(c, A.IsPattern):
+            target = c.target
+            obj = self.place(subj)
+            if isinstance(st, UnionTy):
+                code = f"matches!(&({obj}), {st.info.name}::{st.info.variant_name(target)}(_))"
+            else:
+                code = f"({self.downcast_code(obj, st, target)}).is_some()"
+            return f"(!{code})" if c.negated else code
+        if isinstance(c, A.Binary) and c.op == "in" and c.left is None:
+            rt = strip_ref(c.right.ty)
+            r = self.place(c.right)
+            if isinstance(rt, MapTy):
+                return f"({r}).contains_key({self.ref_of(subj)})"
+            return f"({r}).contains({self.ref_of(subj)})"
+        if subj is None:
+            return self.gen(c)
+        b = A.Binary(c.loc, "==", subj, c)
+        b.ty = BOOL
+        if isinstance(c, A.NullLit):
+            b.null_cmp = True
+        return self.g_Binary(b, "value")
+
+    # ------------------------------------------------------------ lambdas
+    def g_Lambda(self, e, mode, by_ref=None):
+        """by_ref: list of bools; param i is received as &T (list helpers)."""
+        ps = []
+        binds = []
+        for i, (p, t) in enumerate(zip(e.params, e.param_tys)):
+            name = rid(p.name)
+            if by_ref and by_ref[i]:
+                if isinstance(t, RefTy):
+                    ps.append(f"{name}: {self.rty(t)}")
+                else:
+                    ps.append(f"__p{i}: &{self.rty(t)}")
+                    binds.append(f"let mut {name}: {self.rty(t)} = (*__p{i}).clone();")
+            else:
+                ps.append(f"mut {name}: {self.rty(t)}" if not isinstance(t, RefTy) else f"{name}: {self.rty(t)}")
+        ret = e.ret_ty
+        saved_ret = self.ctx.ret
+        r = "" if ret in (UNIT, None, NOTHING, ERROR) else f" -> {self.rty(ret)}"
+        body = self.block_expr(e.body, ret if ret not in (UNIT, None) else None,
+                               extra_bind=" ".join(binds) if binds else None)
+        return f"(move |{', '.join(ps)}|{r} {body})" if False else f"(|{', '.join(ps)}|{r} {body})"
+
+    def lam(self, e, i, by_ref):
+        v = e.args[i].value
+        if isinstance(v, A.Lambda):
+            return self.g_Lambda(v, "value", by_ref)
+        return self.gen(v)
+
+    # ------------------------------------------------------------ calls
+    def gen_args(self, resolved, dyn_fn=False):
+        out = []
+        for kind, a, pt in resolved:
+            if kind == "vararg":
+                items = [self.coerce(self.gen(x), x.ty, pt.elem) for x in a]
+                out.append(f"vec![{', '.join(items)}]")
+            elif kind == "default":
+                code = self.coerce(self.gen(a), a.ty, pt) if a is not None else "Default::default()"
+                out.append(code)
+            else:
+                out.append(self.arg_code(a, pt, dyn_fn))
+        return ", ".join(out)
+
+    def arg_code(self, a: A.Arg, pt, dyn_fn=False):
+        v = a.value
+        if isinstance(pt, RefTy):
+            if isinstance(v.ty, RefTy):
+                code = self.place(v)
+                if pt.mut:
+                    return f"&mut *{code}"
+                return code
+            if a.ref == "mut":
+                return f"&mut {self.place_mut(v)}"
+            if getattr(a, "auto_ref", False) or a.ref == "ref":
+                if is_copy(pt.inner) and not isinstance(v, (A.Name, A.Member)):
+                    return f"&({self.gen(v)})"
+                return f"&{self.place(v)}" if isinstance(v, (A.Name, A.Member, A.This)) else f"&({self.gen(v)})"
+        code = self.gen(v)
+        if isinstance(pt, FnTy) and dyn_fn:
+            return f"&mut {code}"
+        return self.coerce(code, v.ty, pt)
+
+    def g_Call(self, e, mode):
+        k = getattr(e, "kind", None)
+        if k == "fun":
+            f = e.fun
+            name = rid(f.name)
+            return f"{name}({self.gen_args(e.resolved)})"
+        if k == "ctor":
+            info = e.cls
+            code = f"{info.name}::__make({self.gen_args(e.resolved)})"
+            if info.polymorphic:
+                code = f"(Box::new({code}) as Box<dyn {self.trait_name(info)}>)"
+            return code
+        if k == "lambda":
+            callee = self.place(e.callee)
+            ft = strip_ref(e.callee.ty)
+            args = [self.coerce(self.gen(a.value), a.value.ty, pt) for a, pt in zip(e.args, ft.params)]
+            if not args:
+                return f"({callee})()"
+            binds = " ".join(f"let __a{i} = {a};" for i, a in enumerate(args))
+            names = ", ".join(f"__a{i}" for i in range(len(args)))
+            return f"{{ {binds} ({callee})({names}) }}"
+        if k == "method":
+            m = e.fun
+            dyn = m.owner is not None and m.owner.polymorphic
+            if getattr(e.callee, "safe", False):
+                return self.safe_call(e, lambda recv: f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})")
+            recv = self.recv_code(e.recv, m.is_mut)
+            return f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})"
+        if k == "super":
+            m = e.fun
+            owner = m.owner
+            args = self.gen_args(e.resolved, owner.polymorphic)
+            return f"{owner.name}__{m.name}(this{', ' if args else ''}{args})"
+        if k == "ext":
+            f = e.fun
+            key = self.c.type_key(strip_ref(f.receiver))
+            if getattr(e.callee, "safe", False):
+                return self.safe_call(e, lambda recv: f"ext_{key}_{f.name}({recv}{', ' if e.resolved else ''}{self.gen_args(e.resolved)})", as_ref=True)
+            recv = e.recv
+            if isinstance(recv.ty, RefTy):
+                rc = self.place(recv)
+                if f.is_mut:
+                    rc = f"&mut *{rc}"
+            else:
+                rc = f"&mut {self.place_mut(recv)}" if f.is_mut else f"&({self.place(recv)})"
+            args = self.gen_args(e.resolved)
+            return f"ext_{key}_{f.name}({rc}{', ' if args else ''}{args})"
+        if k == "data_copy":
+            recv = self.place(e.recv)
+            info = strip_ref(e.recv.ty).info
+            sets = []
+            for a in e.args:
+                f = info.fields[a.name]
+                sets.append(f"__c.{rid(a.name)} = {self.coerce(self.gen(a.value), a.value.ty, f.ty)};")
+            return f"{{ let mut __c = ({recv}).clone(); {' '.join(sets)} __c }}"
+        if k == "builtin":
+            return self.builtin_call(e)
+        if k == "builtin_method":
+            if getattr(e.callee, "safe", False):
+                return self.safe_call(e, lambda recv: self.builtin_method(e, recv, strip_ref(e.safe_inner)), raw=True)
+            return self.builtin_method(e, None, strip_ref(e.recv.ty))
+        return "/* call */"
+
+    def safe_call(self, e, make, as_ref=False, raw=False):
+        obj = self.place(e.recv)
+        inner = e.safe_inner
+        r = make("__o" if not raw else "__o")
+        if e.ty is UNIT:
+            return f"if let Some(__o) = ({obj}).as_ref() {{ {r}; }}"
+        ret = e.ty.inner if isinstance(e.ty, NullableTy) else e.ty
+        # method results that are cheap come back owned
+        return f"({obj}).as_ref().map(|__o| {r})"
+
+    def recv_code(self, recv, mut):
+        if isinstance(recv, A.This):
+            return "this"
+        if mut:
+            return self.place_mut(recv)
+        code = self.place(recv)
+        return code if isinstance(recv, (A.Name, A.Member)) else f"({code})"
+
+    def place_mut(self, e):
+        """An lvalue for writing."""
+        if isinstance(e, A.Name):
+            k = getattr(e, "kind", None)
+            if k == "var":
+                return self.var_code(e.var)
+            if k == "field":
+                f = e.field
+                if self.ctx.ctor and f.name in getattr(self.ctx, "ctor_fields", {}):
+                    return self.ctx.ctor_fields[f.name]
+                return self.field_access("this", e.this_ty.info, f, True, this_obj=True)
+        if isinstance(e, A.Member) and getattr(e, "kind", None) == "field":
+            st = e.obj_ty
+            obj = "this" if isinstance(e.obj, A.This) else self.place_mut(e.obj)
+            return self.field_access(obj, st.info if isinstance(st, ClassTy) else None, e.field, True,
+                                     this_obj=isinstance(e.obj, A.This))
+        if isinstance(e, A.This):
+            return "this"
+        if isinstance(e, A.Index):
+            obj = self.place_mut(e.obj)
+            if e.kind == "list":
+                return f"({obj})[({self.gen(e.index)}) as usize]"
+        return self.place(e)
+
+    # ------------------------------------------------------------ builtins
+    def builtin_call(self, e):
+        name = e.builtin
+        args = e.args
+        if name == "println":
+            if not args:
+                return "println!()"
+            return f"println_show(&({self.place(args[0].value)}))"
+        if name == "print":
+            return f"print_show(&({self.place(args[0].value)}))"
+        if name == "readLine":
+            return "read_line()"
+        if name in ("Ok", "Err"):
+            et = e.ty
+            inner = et.ok if name == "Ok" else et.err
+            v = self.coerce(self.gen(args[0].value), args[0].value.ty, inner if inner is not NOTHING else None)
+            return f"{name}({v})"
+        if name in ("maxOf", "minOf"):
+            a, b = self.gen(args[0].value), self.gen(args[1].value)
+            fn = "max" if name == "maxOf" else "min"
+            if e.ty is FLOAT:
+                return f"({a}).{fn}({b})"
+            return f"std::cmp::{fn}({a}, {b})"
+        if name == "abs":
+            return f"({self.gen(args[0].value)}).abs()"
+        if name in ("sqrt", "floor", "ceil"):
+            return f"({self.gen(args[0].value)}).{name}()"
+        if name == "pow":
+            return f"({self.gen(args[0].value)}).powf({self.gen(args[1].value)})"
+        if name in ("listOf", "mutableListOf"):
+            elem = e.elem_ty
+            if not args:
+                return f"Vec::<{self.rty(elem)}>::new()"
+            items = [self.coerce(self.gen(a.value), a.value.ty, elem) for a in args]
+            return f"vec![{', '.join(items)}]"
+        if name in ("emptyList", "List"):
+            return f"Vec::<{self.rty(e.elem_ty)}>::new()"
+        if name == "Map":
+            return f"NMap::<{self.rty(e.ty.k)}, {self.rty(e.ty.v)}>::new()"
+        if name == "panic":
+            return f"panic!(\"{{}}\", show(&({self.place(args[0].value)})))"
+        if name == "TODO":
+            return "panic!(\"not implemented yet (TODO)\")"
+        if name == "assert":
+            msg = f"show(&({self.place(args[1].value)}))" if len(args) == 2 else '"assertion failed"'
+            return f"if !({self.gen(args[0].value)}) {{ panic!(\"{{}}\", {msg}); }}"
+        if name == "repeat":
+            lam = self.lam(e, 1, None)
+            return f"{{ let mut __f = {lam}; for __i in 0..({self.gen(args[0].value)}) {{ __f(__i); }} }}"
+        return f"/* builtin {name} */"
+
+    def builtin_method(self, e, recv_override, bt):
+        name = e.builtin
+        args = e.args
+        recv = recv_override if recv_override is not None else self.place(e.recv)
+        r = f"({recv})"
+
+        def a(i):
+            return self.gen(args[i].value)
+
+        def aref(i):
+            return self.ref_of(args[i].value)
+
+        if name == "toString":
+            return f"Str::from(show(&{r}))"
+        if name == "copy":
+            return f"{r}.clone()"
+        if name == "ordinal":
+            return f"{r}.ordinal()"
+        if name == "name" and isinstance(bt, EnumTy):
+            return f"{r}.name()"
+        if bt in (INT, FLOAT, CHAR):
+            if name in ("toFloat", "toDouble"):
+                return f"({r} as f64)"
+            if name in ("toInt",):
+                if bt is CHAR:
+                    return f"({r} as i64)"
+                return f"({r} as i64)"
+            if name == "roundToInt":
+                return f"({r}.round() as i64)"
+            if name == "toChar":
+                return f"(char::from_u32({r} as u32).unwrap_or('?'))"
+            if name == "code":
+                return f"({r} as i64)"
+            if name == "isDigit":
+                return f"{r}.is_ascii_digit()"
+            if name == "isLetter":
+                return f"{r}.is_alphabetic()"
+            if name == "isWhitespace":
+                return f"{r}.is_whitespace()"
+            if name == "isUpperCase":
+                return f"{r}.is_uppercase()"
+            if name == "isLowerCase":
+                return f"{r}.is_lowercase()"
+            if name == "uppercaseChar":
+                return f"{r}.to_uppercase().next().unwrap()"
+            if name == "lowercaseChar":
+                return f"{r}.to_lowercase().next().unwrap()"
+            if name == "coerceIn":
+                return f"{r}.clamp({a(0)}, {a(1)})"
+            if name == "coerceAtLeast":
+                return f"{r}.max({a(0)})"
+            if name == "coerceAtMost":
+                return f"{r}.min({a(0)})"
+            if name == "pow":
+                if bt is FLOAT:
+                    return f"{r}.powf({a(0)})"
+                return f"{r}.pow({a(0)} as u32)"
+            if name == "abs":
+                return f"{r}.abs()"
+            if name in ("sqrt", "floor", "ceil", "round"):
+                return f"{r}.{name}()"
+        if bt is STRING:
+            m = {"uppercase": "uppercase", "lowercase": "lowercase", "trim": "trim", "isEmpty": "is_empty",
+                 "contains": "contains", "startsWith": "starts_with", "endsWith": "ends_with", "split": "split",
+                 "toInt": "to_int", "toIntOrNull": "to_int", "toFloat": "to_float", "toFloatOrNull": "to_float",
+                 "repeat": "repeat", "replace": "replace", "reversed": "reversed", "lines": "lines",
+                 "toList": "chars", "indexOf": "index_of", "padStart": "pad_start", "padEnd": "pad_end",
+                 "isBlank": "is_blank"}
+            if name == "isNotEmpty":
+                return f"!{r}.is_empty()"
+            if name == "substring":
+                if len(args) == 1:
+                    return f"{r}.substring({a(0)}, {r}.length())"
+                return f"{r}.substring({a(0)}, {a(1)})"
+            if name in ("any", "all", "count"):
+                fn = {"any": "sany", "all": "sall", "count": "scount"}[name]
+                return f"{fn}(&{r}, {self.lam(e, 0, None)})"
+            if name in m:
+                ps = []
+                for i in range(len(args)):
+                    at = strip_ref(args[i].value.ty)
+                    ps.append(aref(i) if at is STRING else a(i))
+                return f"{r}.{m[name]}({', '.join(ps)})"
+        if isinstance(bt, NullableTy):
+            if name == "isNullOrEmpty":
+                return f"{r}.as_ref().map_or(true, |s| s.is_empty())"
+            if name == "orEmpty":
+                return f"{r}.clone().unwrap_or_default()"
+        if isinstance(bt, ListTy):
+            el = bt.elem
+            cheap = is_cheap(el)
+            by_ref = [True]
+
+            def clone_opt(code):
+                return f"{code}.cloned()" if cheap else code
+
+            if name == "isEmpty":
+                return f"{r}.is_empty()"
+            if name == "isNotEmpty":
+                return f"!{r}.is_empty()"
+            if name == "add":
+                return f"{self.place_mut(e.recv)}.push({self.coerce(a(0), args[0].value.ty, el)})"
+            if name == "addAll":
+                return f"{self.place_mut(e.recv)}.extend({a(0)})"
+            if name == "insert":
+                return f"{self.place_mut(e.recv)}.insert({a(0)} as usize, {self.coerce(a(1), args[1].value.ty, el)})"
+            if name == "removeAt":
+                return f"{self.place_mut(e.recv)}.remove_at({a(0)})"
+            if name == "removeLast":
+                return f"{self.place_mut(e.recv)}.pop().expect(\"list is empty\")"
+            if name == "clear":
+                return f"{self.place_mut(e.recv)}.clear()"
+            if name == "contains":
+                return f"{r}.contains({aref(0)})"
+            if name == "indexOf":
+                return f"lindex_of(&{r}, {aref(0)})"
+            if name in ("first", "last"):
+                code = f"lget(&{r}, 0)" if name == "first" else f"lget(&{r}, {r}.len() as i64 - 1)"
+                return f"{code}.clone()" if cheap else code
+            if name in ("first_pred", "last_pred"):
+                fn = "lfind" if name == "first_pred" else "lfind_last"
+                code = f"{fn}(&{r}, {self.lam(e, 0, by_ref)}).expect(\"no element matches\")"
+                return f"{code}.clone()" if cheap else code
+            if name in ("firstOrNull", "lastOrNull"):
+                code = f"{r}.first()" if name == "firstOrNull" else f"{r}.last()"
+                return clone_opt(code)
+            if name == "get":
+                code = f"lget(&{r}, {a(0)})"
+                return f"{code}.clone()" if cheap else code
+            if name == "getOrNull":
+                return clone_opt(f"lget_or_null(&{r}, {a(0)})")
+            if name == "map":
+                return f"lmap(&{r}, {self.lam(e, 0, by_ref)})"
+            if name == "mapIndexed":
+                return f"lmap_indexed(&{r}, {self.lam(e, 0, [False, True])})"
+            if name == "filter":
+                return f"lfilter(&{r}, {self.lam(e, 0, by_ref)})"
+            if name == "filterNot":
+                return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; lfilter(&{r}, |__x| !__f(__x)) }}"
+            if name == "forEach":
+                return f"lforeach(&{r}, {self.lam(e, 0, by_ref)})"
+            if name == "forEachIndexed":
+                return f"lforeach_indexed(&{r}, {self.lam(e, 0, [False, True])})"
+            if name in ("any", "all", "none"):
+                if not args:
+                    return f"!{r}.is_empty()" if name == "any" else f"{r}.is_empty()"
+                fn = {"any": "lany", "all": "lall", "none": "lany"}[name]
+                code = f"{fn}(&{r}, {self.lam(e, 0, by_ref)})"
+                return f"!{code}" if name == "none" else code
+            if name == "count":
+                if not args:
+                    return f"({r}.len() as i64)"
+                return f"lcount(&{r}, {self.lam(e, 0, by_ref)})"
+            if name == "find":
+                return clone_opt(f"lfind(&{r}, {self.lam(e, 0, by_ref)})")
+            if name == "sum":
+                return f"lsum_i(&{r})" if el is INT else f"lsum_f(&{r})"
+            if name == "sumOf":
+                fn = "lsum_by_i" if strip_ref(e.ty) is INT else "lsum_by_f"
+                return f"{fn}(&{r}, {self.lam(e, 0, by_ref)})"
+            if name in ("max", "min"):
+                fn = "lmax" if name == "max" else "lmin"
+                return f"{fn}(&{r}).expect(\"list is empty\")"
+            if name in ("maxOrNull", "minOrNull"):
+                return f"{'lmax' if name == 'maxOrNull' else 'lmin'}(&{r})"
+            if name in ("maxBy", "minBy", "maxByOrNull", "minByOrNull"):
+                fn = "lmax_by" if name.startswith("max") else "lmin_by"
+                code = f"{fn}(&{r}, {self.lam(e, 0, by_ref)})"
+                if name.endswith("OrNull"):
+                    return clone_opt(code)
+                code = f"{code}.expect(\"list is empty\")"
+                return f"{code}.clone()" if cheap else code
+            if name in ("sorted", "sortedDescending"):
+                return f"lsorted(&{r}, {'true' if name == 'sortedDescending' else 'false'})"
+            if name in ("sortedBy", "sortedByDescending"):
+                return f"lsorted_by(&{r}, {self.lam(e, 0, by_ref)}, {'true' if name == 'sortedByDescending' else 'false'})"
+            if name == "reversed":
+                return f"lreversed(&{r})"
+            if name == "distinct":
+                return f"ldistinct(&{r})"
+            if name in ("toList", "copy"):
+                return f"{r}.clone()"
+            if name in ("take", "drop", "takeLast", "dropLast"):
+                fn = {"take": "ltake", "drop": "ldrop", "takeLast": "ltake_last", "dropLast": "ldrop_last"}[name]
+                return f"{fn}(&{r}, {a(0)})"
+            if name == "joinToString":
+                sep = self.place(args[0].value) if args else 'Str::new(", ")'
+                return f"join_to_string(&{r}, ({sep}).as_str())"
+            if name == "joinToString_map":
+                if len(args) == 2:
+                    sep = self.place(args[0].value)
+                    return f"ljoin_map(&{r}, ({sep}).as_str(), {self.lam(e, 1, by_ref)})"
+                return f"ljoin_map(&{r}, \", \", {self.lam(e, 0, by_ref)})"
+            if name == "groupBy":
+                return f"lgroup_by(&{r}, {self.lam(e, 0, by_ref)})"
+            if name == "associateBy":
+                return f"lassociate_by(&{r}, {self.lam(e, 0, by_ref)})"
+        if isinstance(bt, MapTy):
+            if name == "containsKey":
+                return f"{r}.contains_key({aref(0)})"
+            if name == "get":
+                return f"{r}.get({aref(0)}).cloned()"
+            if name == "getOrDefault":
+                return f"{r}.get_or_default({aref(0)}, {a(1)})"
+            if name in ("put", "set"):
+                return f"{self.place_mut(e.recv)}.put({a(0)}, {self.coerce(a(1), args[1].value.ty, bt.v)})"
+            if name == "remove":
+                return f"{self.place_mut(e.recv)}.remove({aref(0)})"
+            if name == "isEmpty":
+                return f"{r}.is_empty()"
+            if name == "isNotEmpty":
+                return f"!{r}.is_empty()"
+            if name == "clear":
+                return f"{self.place_mut(e.recv)}.clear()"
+        if isinstance(bt, ResultTy):
+            if name == "isOk":
+                return f"{r}.is_ok()"
+            if name == "isErr":
+                return f"{r}.is_err()"
+            if name == "getOrNull":
+                return f"{r}.clone().ok()"
+            if name == "getOrElse":
+                return f"{r}.clone().unwrap_or({a(0)})"
+            if name == "errorOrNull":
+                return f"{r}.clone().err()"
+        if bt is RANGE:
+            if name == "forEach":
+                return f"{{ let mut __f = {self.lam(e, 0, None)}; for __x in {r} {{ __f(__x); }} }}"
+            if name == "map":
+                return f"{{ let mut __f = {self.lam(e, 0, None)}; {r}.into_iter().map(|__x| __f(__x)).collect::<Vec<_>>() }}"
+            if name == "filter":
+                return f"{{ let mut __f = {self.lam(e, 0, None)}; {r}.into_iter().filter(|__x| __f(*__x)).collect::<Vec<i64>>() }}"
+            if name == "toList":
+                return f"{r}.to_list()"
+            if name == "sum":
+                return f"{r}.into_iter().sum::<i64>()"
+            if name == "reversed":
+                return f"{r}.reversed()"
+        return f"/* builtin method {name} */"
+
+
+def generate(checker):
+    return Gen(checker).generate()

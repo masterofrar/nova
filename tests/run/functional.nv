@@ -1,0 +1,97 @@
+// lambdas, collections, nullable, Result, generics, extensions, maps
+data class Product(val name: String, val price: Float, val stock: Int)
+
+fun applyTwice(x: Int, f: (Int) -> Int): Int = f(f(x))
+
+fun <T> firstOr(xs: ref List<T>, fallback: T): T {
+    if (xs.isEmpty()) return fallback
+    return xs[0].copy()
+}
+
+fun String.shout(): String = uppercase() + "!"
+fun Int.isEven(): Bool = this % 2 == 0
+
+fun parseAge(s: String): Result<Int, String> {
+    val n = s.toInt()
+    if (n == null) return Err("'$s' is not a number")
+    if (n < 0) return Err("age can't be negative")
+    return Ok(n)
+}
+
+fun nextYear(s: String): Result<Int, String> {
+    val age = parseAge(s)?
+    return Ok(age + 1)
+}
+
+fun findName(id: Int): String? = if (id == 1) "Ada" else null
+
+fun main() {
+    val nums = [5, 3, 8, 1, 9, 2]
+    println(nums.map { it * 10 })
+    println(nums.filter { it > 4 })
+    println(nums.sum())
+    println(nums.sorted())
+    println(nums.sortedDescending().take(3))
+    println(nums.any { it > 8 })
+    println(nums.all { it > 0 })
+    println(nums.count { it % 2 == 0 })
+    println(nums.find { it > 6 })
+    println(nums.find { it > 100 })
+    println(nums.maxOrNull())
+    println(nums.joinToString(" | "))
+    println(applyTwice(3) { x -> x * x })
+    var total = 0
+    nums.forEach { total += it }
+    println(total)
+
+    val products = [Product("pen", 1.5, 100), Product("book", 12.0, 0), Product("bag", 25.0, 4)]
+    val inStock = products.filter { it.stock > 0 }.map { it.name }
+    println(inStock)
+    println(products.sortedBy { it.price }.map { it.name })
+    println(products.maxBy { it.price }.name)
+    println(products.sumOf { it.price * it.stock.toFloat() })
+    println(products.joinToString(", ") { "${it.name}=${it.price}" })
+
+    val words = ["apple", "avocado", "banana", "blueberry", "cherry"]
+    val byLetter = words.groupBy { it[0] }
+    for (k in byLetter.keys) println("$k: ${byLetter.get(k)}")
+
+    println(firstOr(ref words, "none"))
+    val empty: List<String> = []
+    println(firstOr(ref empty, "none"))
+    println("hello".shout())
+    println(4.isEven())
+
+    println(parseAge("42"))
+    println(parseAge("abc"))
+    println(nextYear("41"))
+    println(nextYear("-3"))
+    val r = parseAge("7")
+    when {
+        r.isOk() -> println("ok ${r.getOrNull()}")
+        else -> println("error")
+    }
+
+    val name = findName(1)
+    if (name != null) println("found ${name.length} letters")
+    println(findName(2)?.length)
+    println(findName(2) ?: "unknown")
+    println(findName(1)!!.uppercase())
+
+    val scores = Map<String, Int>()
+    scores["ann"] = 90
+    scores["bob"] = 72
+    scores["ann"] += 5
+    println(scores)
+    println(scores["ann"])
+    println(scores["zed"] ?: 0)
+    println("bob" in scores)
+    for (k in scores.keys) println("$k -> ${scores[k]}")
+
+    val square = { x: Int -> x * x }
+    println(square(12))
+    val evens = (1..10).filter { it % 2 == 0 }
+    println(evens)
+    repeat(3) { i -> print("$i;") }
+    println()
+}

@@ -1,0 +1,8 @@
+// expect: was moved and can't be used again
+class Box(val v: Int)
+fun take(b: Box) {}
+fun main() {
+    val b = Box(1)
+    take(b)
+    take(b)
+}

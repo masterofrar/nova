@@ -1,0 +1,5 @@
+// expect: is abstract and can't be created
+abstract class Shape { abstract fun area(): Float }
+fun main() {
+    val s = Shape()
+}

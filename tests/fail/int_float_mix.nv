@@ -1,0 +1,6 @@
+// expect: can't mix Int and Float
+fun main() {
+    val a = 1
+    val b = 2.5
+    println(a * b)
+}

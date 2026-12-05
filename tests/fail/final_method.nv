@@ -1,0 +1,4 @@
+// expect: is final and cannot be overridden
+open class A { fun f(): Int = 1 }
+class B : A() { override fun f(): Int = 2 }
+fun main() {}

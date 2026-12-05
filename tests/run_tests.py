@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Nova test suite.
+
+tests/run/*.nv   must compile and print exactly the matching .out file
+tests/fail/*.nv  must be rejected; the first line is `// expect: <text>` and that text
+                 must appear in the compiler's error output
+Also fails if a fail-test is rejected by rustc instead of Nova's own checker.
+
+usage: python3 tests/run_tests.py [name-filter]
+"""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NOVA = os.path.join(os.path.dirname(HERE), "nova")
+
+
+def run(cmd, stdin=None):
+    return subprocess.run(cmd, capture_output=True, text=True, input=stdin, timeout=300)
+
+
+def main():
+    flt = sys.argv[1] if len(sys.argv) > 1 else ""
+    passed, failed = 0, []
+    for name in sorted(os.listdir(os.path.join(HERE, "run"))):
+        if not name.endswith(".nv") or flt not in name:
+            continue
+        path = os.path.join(HERE, "run", name)
+        want = open(path[:-3] + ".out").read()
+        stdin_path = path[:-3] + ".in"
+        stdin = open(stdin_path).read() if os.path.exists(stdin_path) else None
+        p = run([NOVA, "run", path], stdin)
+        if p.returncode == 0 and p.stdout == want:
+            passed += 1
+            print(f"  ok    run/{name}")
+        else:
+            failed.append(name)
+            print(f"  FAIL  run/{name}")
+            print("    --- expected ---\n" + "\n".join("    " + l for l in want.splitlines()))
+            print("    --- got (stdout) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
+            if p.stderr.strip():
+                print("    --- stderr ---\n" + "\n".join("    " + l for l in p.stderr.splitlines()[:40]))
+    for name in sorted(os.listdir(os.path.join(HERE, "fail"))):
+        if not name.endswith(".nv") or flt not in name:
+            continue
+        path = os.path.join(HERE, "fail", name)
+        first = open(path).readline()
+        expect = first.split("expect:", 1)[1].strip() if "expect:" in first else ""
+        p = run([NOVA, "check", path])
+        ok = p.returncode != 0 and expect in p.stderr
+        if ok:
+            passed += 1
+            print(f"  ok    fail/{name}")
+        else:
+            failed.append(name)
+            print(f"  FAIL  fail/{name}: expected an error containing {expect!r}")
+            print("    --- got ---\n" + "\n".join("    " + l for l in (p.stderr or p.stdout).splitlines()[:20]))
+    total = passed + len(failed)
+    print(f"\n{passed}/{total} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

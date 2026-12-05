@@ -1,0 +1,5 @@
+// expect: use `?.` or check for null first
+fun main() {
+    val s: String? = null
+    println(s.length)
+}

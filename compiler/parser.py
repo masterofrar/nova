@@ -1,0 +1,942 @@
+"""Nova parser: tokens -> syntax tree (recursive descent + precedence climbing).
+
+Newlines end statements. Inside (...) and [...] they are ignored, and a line that
+starts with `.`, `?.`, `?:`, `&&` or `||` continues the previous expression.
+"""
+from .lexer import Token, tokenize
+from .diagnostics import NovaError
+from . import ast as A
+
+ASSIGN_OPS = {"=", "+=", "-=", "*=", "/=", "%="}
+CONTINUATION = {".", "?.", "?:", "&&", "||"}
+MODIFIERS = {"open", "abstract", "override", "data", "sealed", "private", "protected",
+             "internal", "public", "mut"}
+
+
+class Parser:
+    def __init__(self, tokens):
+        self.toks = tokens
+        self.i = 0
+        self.nl_depth = [0]   # >0 => newlines are insignificant
+
+    # ------------------------------------------------------------ token helpers
+    @property
+    def ignoring_nl(self):
+        return self.nl_depth[-1] > 0
+
+    def raw(self, k=0):
+        j = min(self.i + k, len(self.toks) - 1)
+        return self.toks[j]
+
+    def peek(self, k=0):
+        """k-th significant token (skipping newlines when they're insignificant)."""
+        j = self.i
+        n = -1
+        while True:
+            t = self.toks[min(j, len(self.toks) - 1)]
+            if t.kind == "NEWLINE" and self.ignoring_nl:
+                j += 1
+                continue
+            n += 1
+            if n == k or t.kind == "EOF":
+                return t
+            j += 1
+
+    def peek_any(self, k=0):
+        """k-th token skipping ALL newlines."""
+        j = self.i
+        n = -1
+        while True:
+            t = self.toks[min(j, len(self.toks) - 1)]
+            if t.kind == "NEWLINE":
+                j += 1
+                continue
+            n += 1
+            if n == k or t.kind == "EOF":
+                return t
+            j += 1
+
+    def next(self):
+        if self.ignoring_nl:
+            self.skip_nl()
+        t = self.toks[self.i]
+        if t.kind != "EOF":
+            self.i += 1
+        return t
+
+    def skip_nl(self):
+        while self.toks[self.i].kind in ("NEWLINE",) or self.toks[self.i].is_sym(";"):
+            self.i += 1
+
+    def at_sym(self, s):
+        return self.peek().is_sym(s)
+
+    def at_kw(self, s):
+        return self.peek().is_kw(s)
+
+    def accept_sym(self, s):
+        if self.at_sym(s):
+            return self.next()
+        return None
+
+    def accept_kw(self, s):
+        if self.at_kw(s):
+            return self.next()
+        return None
+
+    def error(self, msg, tok=None):
+        tok = tok or self.peek()
+        raise NovaError(msg, tok.loc)
+
+    def describe(self, t):
+        if t.kind == "EOF":
+            return "end of file"
+        if t.kind == "NEWLINE":
+            return "end of line"
+        return f"'{t.value}'"
+
+    def expect_sym(self, s):
+        t = self.peek()
+        if not t.is_sym(s):
+            self.error(f"expected '{s}' but found {self.describe(t)}")
+        return self.next()
+
+    def expect_kw(self, s):
+        t = self.peek()
+        if not t.is_kw(s):
+            self.error(f"expected '{s}' but found {self.describe(t)}")
+        return self.next()
+
+    def expect_ident(self, what="a name"):
+        t = self.peek()
+        if t.kind != "IDENT":
+            self.error(f"expected {what} but found {self.describe(t)}")
+        return self.next()
+
+    def push_nl(self, ignore):
+        self.nl_depth.append(self.nl_depth[-1] + 1 if ignore else 0)
+
+    def pop_nl(self):
+        self.nl_depth.pop()
+
+    def end_stmt(self):
+        t = self.raw()
+        if t.kind in ("NEWLINE", "EOF") or t.is_sym(";") or t.is_sym("}"):
+            self.skip_nl()
+            return
+        self.error(f"expected end of line but found {self.describe(t)}")
+
+    # ------------------------------------------------------------ program
+    def parse_program(self):
+        loc = self.raw().loc
+        decls, imports = [], []
+        self.skip_nl()
+        while self.raw().kind != "EOF":
+            if self.at_kw("import"):
+                self.next()
+                parts = [self.expect_ident().value]
+                while self.accept_sym("."):
+                    if self.accept_sym("*"):
+                        parts.append("*")
+                        break
+                    parts.append(self.expect_ident().value)
+                imports.append(".".join(parts))
+                self.end_stmt()
+                continue
+            decls.append(self.parse_decl(top=True))
+            self.skip_nl()
+        return A.Program(loc, decls, imports)
+
+    def parse_annotations(self):
+        anns = []
+        while self.at_sym("@") and self.peek(1).kind == "IDENT":
+            self.next()
+            name = self.next().value
+            args = []
+            if self.at_sym("(") and not self.raw().space_before:
+                args = self.parse_call_args()
+            anns.append((name, args))
+            self.skip_nl()
+        return anns
+
+    def parse_modifiers(self):
+        mods = set()
+        while True:
+            t = self.peek()
+            if t.kind == "KEYWORD" and t.value in MODIFIERS:
+                # `data class`, `open class`, `mut fun` ... (only when followed by a declaration word)
+                nxt = self.peek(1)
+                if nxt.kind == "KEYWORD" and (nxt.value in MODIFIERS or nxt.value in ("fun", "class", "val", "var", "interface", "enum")):
+                    mods.add(self.next().value)
+                    continue
+            break
+        return mods
+
+    def parse_decl(self, top=False, in_class=False):
+        anns = self.parse_annotations()
+        start = self.peek()
+        mods = self.parse_modifiers()
+        t = self.peek()
+        if t.is_kw("fun"):
+            f = self.parse_fun(mods)
+            f.annotations = anns
+            return f
+        if t.is_kw("class") or t.is_kw("interface"):
+            c = self.parse_class(mods)
+            c.annotations = anns
+            return c
+        if t.is_kw("enum"):
+            return self.parse_enum()
+        if t.is_kw("union"):
+            return self.parse_union()
+        if t.is_kw("val") or t.is_kw("var"):
+            v = self.parse_var_decl()
+            if in_class:
+                return A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
+            return A.TopVal(v.loc, v, const=False)
+        if in_class and t.is_kw("init"):
+            self.next()
+            return A.InitBlock(t.loc, self.parse_block())
+        self.error(f"expected a declaration (fun, class, val, ...) but found {self.describe(t)}", start)
+
+    def parse_type_params(self):
+        params = []
+        if self.accept_sym("<"):
+            self.push_nl(True)
+            while True:
+                name = self.expect_ident("a type parameter").value
+                bound = None
+                if self.accept_sym(":"):
+                    bound = self.parse_type()
+                params.append((name, bound))
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym(">")
+            self.pop_nl()
+        return params
+
+    def parse_fun(self, mods):
+        loc = self.expect_kw("fun").loc
+        tparams = self.parse_type_params()
+        receiver = None
+        # extension? Type '.' name
+        save = self.i
+        if self.peek().kind == "IDENT":
+            try:
+                rt = self.parse_type(allow_ref=False)
+                if self.at_sym(".") and self.peek(1).kind == "IDENT":
+                    self.next()
+                    receiver = rt
+                else:
+                    self.i = save
+            except NovaError:
+                self.i = save
+        name = self.expect_ident("a function name").value
+        params = self.parse_params()
+        ret = None
+        if self.accept_sym(":"):
+            ret = self.parse_type()
+        body = None
+        if self.at_sym("="):
+            self.next()
+            self.skip_nl()
+            body = self.parse_expr()
+        elif self.at_sym("{"):
+            body = self.parse_block()
+        return A.FunDecl(loc, name, params, ret, body, tparams, receiver, mods)
+
+    def parse_params(self, ctor=False):
+        self.expect_sym("(")
+        self.push_nl(True)
+        params = []
+        while not self.at_sym(")"):
+            anns = self.parse_annotations()
+            vis = "public"
+            t = self.peek()
+            if t.kind == "KEYWORD" and t.value in ("private", "protected", "internal", "public"):
+                vis = self.next().value
+            prop = None
+            if ctor and (self.at_kw("val") or self.at_kw("var")):
+                prop = self.next().value
+            vararg = False
+            if self.peek().kind == "IDENT" and self.peek().value == "vararg":
+                self.next()
+                vararg = True
+            nt = self.expect_ident("a parameter name")
+            ty = None
+            if self.accept_sym(":"):
+                ty = self.parse_type()
+            elif not ctor or True:
+                self.error(f"parameter '{nt.value}' needs a type, e.g. {nt.value}: Int", nt)
+            default = None
+            if self.accept_sym("="):
+                default = self.parse_expr()
+            params.append(A.Param(nt.value, ty, default, nt.loc, prop, vararg, vis))
+            if not self.accept_sym(","):
+                break
+        self.expect_sym(")")
+        self.pop_nl()
+        return params
+
+    def parse_class(self, mods):
+        kw = self.next()
+        kind = kw.value
+        name_tok = self.expect_ident("a class name")
+        tparams = self.parse_type_params()
+        params = []
+        if kind == "class" and self.at_sym("(") :
+            params = self.parse_params(ctor=True)
+        base, base_args, ifaces = None, [], []
+        if self.accept_sym(":"):
+            while True:
+                tr = self.parse_type(allow_ref=False)
+                if self.at_sym("(") and kind == "class":
+                    if base is not None:
+                        self.error("a class can extend only one base class", self.peek())
+                    base = tr
+                    base_args = self.parse_call_args()
+                else:
+                    ifaces.append(tr)
+                if not self.accept_sym(","):
+                    break
+        members = []
+        if self.raw().is_sym("{") or (self.peek().is_sym("{")):
+            self.expect_sym("{")
+            self.push_nl(False)
+            self.skip_nl()
+            while not self.at_sym("}"):
+                if self.peek().kind == "EOF":
+                    self.error("missing '}' at end of class", kw)
+                members.append(self.parse_decl(in_class=True))
+                self.skip_nl()
+            self.pop_nl()
+            self.expect_sym("}")
+        if kind == "interface":
+            mods = mods | {"abstract"}
+        return A.ClassDecl(kw.loc, name_tok.value, kind, params, base, base_args, ifaces, members, mods, tparams)
+
+    def parse_enum(self):
+        loc = self.expect_kw("enum").loc
+        self.expect_kw("class")
+        name = self.expect_ident("an enum name").value
+        self.expect_sym("{")
+        self.push_nl(True)
+        cases = []
+        while not self.at_sym("}"):
+            cases.append(self.expect_ident("an enum case").value)
+            if not self.accept_sym(","):
+                break
+        self.accept_sym(";")
+        self.expect_sym("}")
+        self.pop_nl()
+        return A.EnumDecl(loc, name, cases)
+
+    def parse_union(self):
+        loc = self.expect_kw("union").loc
+        name = self.expect_ident("a union name").value
+        self.expect_sym("=")
+        members = [self.parse_type(allow_ref=False)]
+        while self.accept_sym("|"):
+            members.append(self.parse_type(allow_ref=False))
+        return A.UnionDecl(loc, name, members)
+
+    # ------------------------------------------------------------ types
+    def parse_type(self, allow_ref=True):
+        t = self.peek()
+        ref = None
+        if allow_ref and t.is_kw("ref"):
+            self.next()
+            ref = "ref"
+        elif allow_ref and t.is_kw("mut") and self.peek(1).is_kw("ref"):
+            self.next()
+            self.next()
+            ref = "mut"
+        t = self.peek()
+        if t.is_sym("("):
+            # function type (A, B) -> C
+            self.next()
+            self.push_nl(True)
+            ps = []
+            while not self.at_sym(")"):
+                ps.append(self.parse_type())
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym(")")
+            self.pop_nl()
+            self.expect_sym("->")
+            ret = self.parse_type()
+            tr = A.TypeRef(t.loc, "(fn)", [], False, ref, ps, ret)
+            return tr
+        name_tok = self.expect_ident("a type")
+        name = name_tok.value
+        args = []
+        if self.at_sym("<") and not self.raw().space_before:
+            self.next()
+            self.push_nl(True)
+            while True:
+                args.append(self.parse_type())
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym(">")
+            self.pop_nl()
+        nullable = False
+        if self.raw().is_sym("?") and not self.raw().space_before:
+            self.next()
+            nullable = True
+        return A.TypeRef(name_tok.loc, name, args, nullable, ref)
+
+    # ------------------------------------------------------------ statements
+    def parse_block(self):
+        lb = self.expect_sym("{")
+        self.push_nl(False)
+        self.skip_nl()
+        stmts = []
+        while not self.at_sym("}"):
+            if self.peek().kind == "EOF":
+                self.error("missing '}' to close this block", lb)
+            stmts.append(self.parse_stmt())
+            self.end_stmt()
+        self.pop_nl()
+        self.expect_sym("}")
+        return A.Block(lb.loc, stmts)
+
+    def parse_body(self):
+        """Block, or a single statement wrapped in a block."""
+        if self.at_sym("{"):
+            return self.parse_block()
+        self.push_nl(False)
+        s = self.parse_stmt()
+        self.pop_nl()
+        return A.Block(s.loc, [s])
+
+    def parse_var_decl(self):
+        kw = self.next()
+        name = self.expect_ident("a variable name")
+        ty = None
+        if self.accept_sym(":"):
+            ty = self.parse_type(allow_ref=False)
+        init = None
+        if self.accept_sym("="):
+            self.skip_nl_if_ignoring()
+            init = self.parse_expr()
+        return A.VarDecl(kw.loc, name.value, ty, init, kw.value == "var")
+
+    def skip_nl_if_ignoring(self):
+        if self.raw().kind == "NEWLINE":
+            self.skip_nl()
+
+    def parse_stmt(self):
+        t = self.peek()
+        label = None
+        if t.kind == "LABEL":
+            label = self.next().value
+            t = self.peek()
+            if not (t.is_kw("for") or t.is_kw("while") or t.is_kw("do")):
+                self.error("a label can only be placed on a loop", t)
+        if t.is_kw("val") or t.is_kw("var"):
+            return self.parse_var_decl()
+        if t.is_kw("fun"):
+            self.error("local functions are not supported yet; use a lambda: val f = { x: Int -> x * 2 }")
+        if t.is_kw("return"):
+            self.next()
+            val = None
+            nt = self.raw()
+            if not (nt.kind in ("NEWLINE", "EOF") or nt.is_sym("}") or nt.is_sym(";")):
+                val = self.parse_expr()
+            return A.Return(t.loc, val)
+        if t.is_kw("break") or t.is_kw("continue"):
+            self.next()
+            lbl = None
+            if self.raw().is_sym("@") and not self.raw().space_before:
+                self.next()
+                lbl = self.expect_ident("a loop label").value
+            return (A.Break if t.value == "break" else A.Continue)(t.loc, lbl)
+        if t.is_kw("while"):
+            self.next()
+            self.expect_sym("(")
+            self.push_nl(True)
+            cond = self.parse_expr()
+            self.expect_sym(")")
+            self.pop_nl()
+            body = self.parse_body()
+            return A.While(t.loc, cond, body, label)
+        if t.is_kw("do"):
+            self.next()
+            body = self.parse_block()
+            self.expect_kw("while")
+            self.expect_sym("(")
+            self.push_nl(True)
+            cond = self.parse_expr()
+            self.expect_sym(")")
+            self.pop_nl()
+            return A.While(t.loc, cond, body, label, do_while=True)
+        if t.is_kw("for"):
+            self.next()
+            self.expect_sym("(")
+            self.push_nl(True)
+            idx = None
+            if self.at_sym("("):
+                self.next()
+                idx = self.expect_ident().value
+                self.expect_sym(",")
+                var = self.expect_ident().value
+                self.expect_sym(")")
+            else:
+                var = self.expect_ident("a loop variable").value
+            self.expect_kw("in")
+            it = self.parse_expr()
+            self.expect_sym(")")
+            self.pop_nl()
+            body = self.parse_body()
+            return A.For(t.loc, var, it, body, label, idx)
+        e = self.parse_expr()
+        nt = self.peek()
+        if nt.kind == "SYM" and nt.value in ASSIGN_OPS:
+            self.next()
+            self.skip_nl_if_ignoring()
+            v = self.parse_expr()
+            return A.Assign(nt.loc, e, nt.value, v)
+        if nt.kind == "SYM" and nt.value in ("++", "--"):
+            self.next()
+            return A.Assign(nt.loc, e, "+=" if nt.value == "++" else "-=", A.IntLit(nt.loc, 1))
+        return A.ExprStmt(e.loc, e)
+
+    # ------------------------------------------------------------ expressions
+    def parse_expr(self):
+        return self.parse_or()
+
+    def infix_peek(self):
+        """Next token for an infix operator; a newline followed by a continuation op is skipped."""
+        t = self.raw()
+        if t.kind == "NEWLINE":
+            if self.ignoring_nl:
+                return self.peek()
+            nxt = self.peek_any()
+            if nxt.kind == "SYM" and nxt.value in CONTINUATION:
+                return nxt
+            return t
+        return t
+
+    def take_infix(self):
+        if self.raw().kind == "NEWLINE":
+            self.skip_nl()
+        return self.next()
+
+    def parse_or(self):
+        left = self.parse_and()
+        while self.infix_peek().is_sym("||"):
+            op = self.take_infix()
+            self.skip_nl()
+            left = A.Binary(op.loc, "||", left, self.parse_and())
+        return left
+
+    def parse_and(self):
+        left = self.parse_equality()
+        while self.infix_peek().is_sym("&&"):
+            op = self.take_infix()
+            self.skip_nl()
+            left = A.Binary(op.loc, "&&", left, self.parse_equality())
+        return left
+
+    def parse_equality(self):
+        left = self.parse_comparison()
+        while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("==", "!="):
+            op = self.take_infix()
+            left = A.Binary(op.loc, op.value, left, self.parse_comparison())
+        return left
+
+    def parse_comparison(self):
+        left = self.parse_named_check()
+        while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("<", ">", "<=", ">="):
+            op = self.take_infix()
+            left = A.Binary(op.loc, op.value, left, self.parse_named_check())
+        return left
+
+    def parse_named_check(self):
+        left = self.parse_elvis()
+        while True:
+            t = self.infix_peek()
+            if t.is_kw("is"):
+                self.take_infix()
+                left = A.IsExpr(t.loc, left, self.parse_type(allow_ref=False))
+            elif t.is_sym("!") and self.peek(1).is_kw("is") and t.kind != "NEWLINE":
+                self.next()
+                self.next()
+                left = A.IsExpr(t.loc, left, self.parse_type(allow_ref=False), negated=True)
+            elif t.is_kw("in"):
+                self.take_infix()
+                left = A.Binary(t.loc, "in", left, self.parse_elvis())
+            elif t.is_sym("!") and self.peek(1).is_kw("in") and t.kind != "NEWLINE":
+                self.next()
+                self.next()
+                left = A.Unary(t.loc, "!", A.Binary(t.loc, "in", left, self.parse_elvis()))
+            else:
+                return left
+
+    def parse_elvis(self):
+        left = self.parse_infix_fn()
+        while self.infix_peek().is_sym("?:"):
+            op = self.take_infix()
+            self.skip_nl()
+            left = A.Elvis(op.loc, left, self.parse_infix_fn())
+        return left
+
+    def parse_infix_fn(self):
+        left = self.parse_range()
+        while True:
+            t = self.infix_peek()
+            if t.is_kw("until") or t.is_kw("downTo"):
+                self.take_infix()
+                right = self.parse_range()
+                left = A.RangeExpr(t.loc, left, right, t.value)
+            elif t.is_kw("step") and isinstance(left, A.RangeExpr):
+                self.take_infix()
+                left.step = self.parse_range()
+            else:
+                return left
+
+    def parse_range(self):
+        left = self.parse_additive()
+        t = self.infix_peek()
+        if t.is_sym(".."):
+            self.take_infix()
+            left = A.RangeExpr(t.loc, left, self.parse_additive(), "..")
+        return left
+
+    def parse_additive(self):
+        left = self.parse_mult()
+        while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("+", "-"):
+            op = self.take_infix()
+            left = A.Binary(op.loc, op.value, left, self.parse_mult())
+        return left
+
+    def parse_mult(self):
+        left = self.parse_as()
+        while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("*", "/", "%"):
+            op = self.take_infix()
+            left = A.Binary(op.loc, op.value, left, self.parse_as())
+        return left
+
+    def parse_as(self):
+        left = self.parse_prefix()
+        while self.infix_peek().is_kw("as"):
+            t = self.take_infix()
+            safe = False
+            if self.raw().is_sym("?") and not self.raw().space_before:
+                self.next()
+                safe = True
+            left = A.AsExpr(t.loc, left, self.parse_type(allow_ref=False), safe)
+        return left
+
+    def parse_prefix(self):
+        t = self.peek()
+        if t.kind == "SYM" and t.value in ("-", "!", "+"):
+            self.next()
+            operand = self.parse_prefix()
+            if t.value == "-" and isinstance(operand, A.IntLit):
+                operand.value = -operand.value
+                return operand
+            if t.value == "-" and isinstance(operand, A.FloatLit):
+                operand.value = -operand.value
+                return operand
+            if t.value == "+":
+                return operand
+            return A.Unary(t.loc, t.value, operand)
+        return self.parse_postfix()
+
+    def parse_call_args(self):
+        self.expect_sym("(")
+        self.push_nl(True)
+        args = []
+        while not self.at_sym(")"):
+            name = None
+            ref = None
+            if self.peek().kind == "IDENT" and self.peek(1).is_sym("="):
+                name = self.next().value
+                self.next()
+            if self.at_kw("ref"):
+                self.next()
+                ref = "ref"
+            elif self.at_kw("mut") and self.peek(1).is_kw("ref"):
+                self.next()
+                self.next()
+                ref = "mut"
+            args.append(A.Arg(self.parse_expr(), name, ref))
+            if not self.accept_sym(","):
+                break
+        self.expect_sym(")")
+        self.pop_nl()
+        return args
+
+    def parse_postfix(self):
+        e = self.parse_primary()
+        while True:
+            t = self.infix_peek()
+            if t.kind == "NEWLINE":
+                return e
+            if t.is_sym(".") or t.is_sym("?."):
+                self.take_infix()
+                self.skip_nl()
+                nt = self.peek()
+                if nt.kind == "IDENT" or (nt.kind == "KEYWORD" and nt.value in ("step", "until", "downTo", "data")):
+                    name = self.next()
+                else:
+                    self.error(f"expected a member name after '{t.value}'")
+                e = A.Member(name.loc, e, name.value, safe=(t.value == "?."))
+                continue
+            if t.is_sym("(") and not self.raw().space_before and self.raw() is t:
+                args = self.parse_call_args()
+                e = A.Call(t.loc, e, args)
+                if self.raw().is_sym("{") and self.trailing_lambda_ok(e):
+                    e.args.append(A.Arg(self.parse_lambda()))
+                continue
+            if t.is_sym("{") and self.raw() is t and self.trailing_lambda_ok(e):
+                lam = self.parse_lambda()
+                if isinstance(e, A.Call):
+                    e.args.append(A.Arg(lam))
+                else:
+                    e = A.Call(t.loc, e, [A.Arg(lam)])
+                continue
+            if t.is_sym("[") and self.raw() is t and not t.space_before:
+                self.next()
+                self.push_nl(True)
+                idx = self.parse_expr()
+                self.expect_sym("]")
+                self.pop_nl()
+                e = A.Index(t.loc, e, idx)
+                continue
+            if t.is_sym("!!") and self.raw() is t:
+                self.next()
+                e = A.NotNull(t.loc, e)
+                continue
+            if t.is_sym("?") and self.raw() is t and not t.space_before:
+                self.next()
+                e = A.Try(t.loc, e)
+                continue
+            if t.is_sym("<") and self.raw() is t and not t.space_before and isinstance(e, A.Name) and self.looks_like_type_args():
+                # explicit type args: foo<Int>(...)
+                self.next()
+                targs = []
+                while True:
+                    targs.append(self.parse_type(allow_ref=False))
+                    if not self.accept_sym(","):
+                        break
+                self.expect_sym(">")
+                args = self.parse_call_args()
+                e = A.Call(t.loc, e, args, targs)
+                continue
+            return e
+
+    def looks_like_type_args(self):
+        # name<Type, Type>(  -- scan for matching '>' followed by '('
+        depth = 0
+        j = self.i
+        while j < len(self.toks):
+            t = self.toks[j]
+            if t.is_sym("<"):
+                depth += 1
+            elif t.is_sym(">"):
+                depth -= 1
+                if depth == 0:
+                    return j + 1 < len(self.toks) and self.toks[j + 1].is_sym("(")
+            elif t.kind in ("IDENT",) or t.is_sym(",") or t.is_sym("?"):
+                pass
+            else:
+                return False
+            j += 1
+        return False
+
+    def trailing_lambda_ok(self, e):
+        return isinstance(e, (A.Name, A.Member, A.Call))
+
+    def parse_lambda(self):
+        lb = self.expect_sym("{")
+        params = []
+        # detect "a, b ->" or "a: Int ->" or "(a, b) ->"
+        j = self.i
+        toks = self.toks
+        while toks[j].kind == "NEWLINE":
+            j += 1
+        k = j
+        has_arrow = False
+        depth = 0
+        while k < len(toks):
+            t = toks[k]
+            if t.is_sym("->") and depth == 0:
+                has_arrow = True
+                break
+            if t.is_sym("<") or t.is_sym("("):
+                depth += 1
+            elif t.is_sym(">") or t.is_sym(")"):
+                depth -= 1
+            elif not (t.kind == "IDENT" or t.is_sym(",") or t.is_sym(":") or t.is_sym("?") or t.kind == "NEWLINE"):
+                break
+            k += 1
+        if has_arrow:
+            self.push_nl(True)
+            while not self.at_sym("->"):
+                nt = self.expect_ident("a lambda parameter")
+                ty = None
+                if self.accept_sym(":"):
+                    ty = self.parse_type()
+                params.append(A.Param(nt.value, ty, None, nt.loc))
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym("->")
+            self.pop_nl()
+        self.push_nl(False)
+        self.skip_nl()
+        stmts = []
+        while not self.at_sym("}"):
+            if self.peek().kind == "EOF":
+                self.error("missing '}' to close this lambda", lb)
+            stmts.append(self.parse_stmt())
+            self.end_stmt()
+        self.pop_nl()
+        self.expect_sym("}")
+        lam = A.Lambda(lb.loc, params, A.Block(lb.loc, stmts), implicit_it=not has_arrow)
+        return lam
+
+    def parse_primary(self):
+        t = self.peek()
+        k = t.kind
+        if k == "INT":
+            self.next()
+            return A.IntLit(t.loc, t.value)
+        if k == "FLOAT":
+            self.next()
+            return A.FloatLit(t.loc, t.value)
+        if k == "STRING":
+            self.next()
+            return A.StrLit(t.loc, t.value)
+        if k == "CHAR":
+            self.next()
+            return A.CharLit(t.loc, t.value)
+        if k == "TEMPLATE":
+            self.next()
+            parts = []
+            for p in t.value:
+                if isinstance(p, str):
+                    parts.append(p)
+                else:
+                    sub = Parser(p if p[-1].kind == "EOF" else p + [Token("EOF", None, t.loc)])
+                    sub.nl_depth = [1]
+                    e = sub.parse_expr()
+                    if sub.peek().kind != "EOF":
+                        sub.error("unexpected text inside ${...}")
+                    parts.append(e)
+            return A.Template(t.loc, parts)
+        if k == "IDENT":
+            self.next()
+            return A.Name(t.loc, t.value)
+        if k == "KEYWORD":
+            v = t.value
+            if v in ("true", "false"):
+                self.next()
+                return A.BoolLit(t.loc, v == "true")
+            if v == "null":
+                self.next()
+                return A.NullLit(t.loc)
+            if v == "this":
+                self.next()
+                return A.This(t.loc)
+            if v == "super":
+                self.next()
+                return A.Super(t.loc)
+            if v == "if":
+                return self.parse_if()
+            if v == "when":
+                return self.parse_when()
+        if t.is_sym("("):
+            self.next()
+            self.push_nl(True)
+            e = self.parse_expr()
+            self.expect_sym(")")
+            self.pop_nl()
+            return e
+        if t.is_sym("["):
+            self.next()
+            self.push_nl(True)
+            items = []
+            while not self.at_sym("]"):
+                items.append(self.parse_expr())
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym("]")
+            self.pop_nl()
+            return A.ListLit(t.loc, items)
+        if t.is_sym("{"):
+            return self.parse_lambda()
+        self.error(f"expected an expression but found {self.describe(t)}")
+
+    def parse_if(self):
+        t = self.expect_kw("if")
+        self.expect_sym("(")
+        self.push_nl(True)
+        cond = self.parse_expr()
+        self.expect_sym(")")
+        self.pop_nl()
+        then = self.parse_body()
+        els = None
+        # `else` may be on the next line
+        j = self.i
+        while self.toks[j].kind == "NEWLINE":
+            j += 1
+        if self.toks[j].is_kw("else"):
+            self.i = j
+            self.next()
+            if self.at_kw("if"):
+                els = self.parse_if()
+            else:
+                els = self.parse_body()
+        return A.IfExpr(t.loc, cond, then, els)
+
+    def parse_when(self):
+        t = self.expect_kw("when")
+        subject = None
+        if self.at_sym("("):
+            self.next()
+            self.push_nl(True)
+            subject = self.parse_expr()
+            self.expect_sym(")")
+            self.pop_nl()
+        self.expect_sym("{")
+        self.push_nl(False)
+        self.skip_nl()
+        branches = []
+        while not self.at_sym("}"):
+            bt = self.peek()
+            conds = []
+            if self.accept_kw("else"):
+                pass
+            else:
+                while True:
+                    ct = self.peek()
+                    if ct.is_kw("is"):
+                        self.next()
+                        conds.append(A.IsPattern(self.parse_type(allow_ref=False), False, ct.loc))
+                    elif ct.is_sym("!") and self.peek(1).is_kw("is"):
+                        self.next()
+                        self.next()
+                        conds.append(A.IsPattern(self.parse_type(allow_ref=False), True, ct.loc))
+                    elif ct.is_kw("in"):
+                        self.next()
+                        conds.append(A.Binary(ct.loc, "in", None, self.parse_expr()))
+                    else:
+                        conds.append(self.parse_expr())
+                    if not self.accept_sym(","):
+                        break
+                    self.skip_nl()
+            self.expect_sym("->")
+            self.skip_nl_if_ignoring()
+            body = self.parse_body()
+            branches.append(A.WhenBranch(conds, body, bt.loc))
+            self.end_stmt()
+        self.pop_nl()
+        self.expect_sym("}")
+        return A.WhenExpr(t.loc, subject, branches)
+
+
+def parse(src: str, file: str = "<input>"):
+    p = Parser(tokenize(src, file))
+    return p.parse_program()

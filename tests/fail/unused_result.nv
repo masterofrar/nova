@@ -1,0 +1,5 @@
+// expect: this Result is ignored
+fun parse(s: String): Result<Int, String> = Ok(1)
+fun main() {
+    parse("1")
+}
