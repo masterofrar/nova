@@ -43,5 +43,11 @@ echo.
 echo === Running shapes.nv ===
 python nova run examples\shapes.nv
 echo.
+where code >nul 2>nul && (
+  echo === Installing the Nova extension for VS Code ===
+  call code --install-extension "editors\nova-lang-0.1.0.vsix" --force
+)
+echo.
 echo Nova is ready. Run your own program with:  python nova run yourfile.nv
+echo In VS Code: File - Open Folder - choose this nova folder, then open any .nv file.
 pause

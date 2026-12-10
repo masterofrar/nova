@@ -35,5 +35,11 @@ echo "=== Running hello.nv (the first build takes about a minute) ==="
 echo
 echo "=== Running shapes.nv ==="
 ./nova run examples/shapes.nv
+if command -v code >/dev/null 2>&1; then
+  echo
+  echo "=== Installing the Nova extension for VS Code ==="
+  code --install-extension editors/nova-lang-0.1.0.vsix --force
+fi
 echo
 echo "Nova is ready. Run your own program with:  ./nova run yourfile.nv"
+echo "In VS Code: File > Open Folder > choose this nova folder, then open any .nv file."
