@@ -321,6 +321,20 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
     pub fn from_pairs(v: Vec<(K, V)>) -> Self { let mut m = NMap::new(); for (k, x) in v { m.put(k, x); } m }
 }
 
+/// Kotlin-style StringBuilder.
+#[derive(Clone, Default)]
+pub struct NStrBuf(String);
+impl NStrBuf {
+    pub fn new() -> Self { NStrBuf(String::new()) }
+    pub fn append(&mut self, s: &str) { self.0.push_str(s); }
+    pub fn append_line(&mut self, s: &str) { self.0.push_str(s); self.0.push('\n'); }
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn length(&self) -> i64 { self.0.chars().count() as i64 }
+    pub fn to_str(&self) -> Str { Str::from(self.0.clone()) }
+}
+impl Show for NStrBuf { fn show(&self) -> String { self.0.clone() } }
+
 /// Nova `Set<T>`: unique elements, kept in insertion order (like Kotlin's setOf).
 #[derive(Clone)]
 pub struct NSet<T> { items: Vec<T>, idx: std::collections::HashMap<T, usize> }

@@ -189,6 +189,8 @@ class Gen:
             return f"::std::boxed::Box<{name}>" if info.boxed else name
         if isinstance(t, (EnumTy, UnionTy)):
             return t.info.name
+        if t is SBUILDER:
+            return "NStrBuf"
         if isinstance(t, SetTy):
             return f"NSet<{self.rty(t.elem)}>"
         if isinstance(t, ListTy):
@@ -395,18 +397,31 @@ class Gen:
         supers = [self.trait_ref(t) for t in getattr(info, "iface_tys", [])] + ["Show", "NovaObj", "Send", "Sync"]
         tn = info.name
         ta = self.own_targs(info)
+        defaults = []
         self.emit(f"pub trait {tn}{self.gparams(info)}: {' + '.join(supers)} {{")
         self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}{ta}>;")
         for m in info.methods.values():
             g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=m.is_abstract)
             if m.is_abstract:
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
+            elif not info.tparams and not m.type_params:
+                # the default body lives in a free function, so `super<I>.m()` can still reach it
+                names = ", ".join(rid(p.name) for p in m.params)
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ {tn}__{m.name}(self{', ' if names else ''}{names}) }}")
+                defaults.append(m)
             else:
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{")
                 self.emit("        let this = self;")
                 self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=2)
                 self.emit("    }")
         self.emit("}")
+        for m in defaults:
+            sref = "&mut S" if m.is_mut else "&S"
+            g, ps, r = self.method_sig(m, None, this_param=f"this: {sref}")
+            gp = f"<S: {tn} + ?Sized" + (", " + g[1:-1] if g else "") + ">"
+            self.emit(f"pub fn {tn}__{m.name}{gp}({ps}){r} {{")
+            self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=1)
+            self.emit("}")
         self.emit(f"impl{self.gparams(info)} Clone for ::std::boxed::Box<dyn {tn}{ta}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
         self.gen_box_forwarding(info)
         self.emit()
@@ -449,7 +464,8 @@ class Gen:
         for m in info.methods.values():
             if m.name == "toString":
                 continue
-            if not info.polymorphic and not m.is_override:
+            if not info.polymorphic:
+                # overrides too: an inherent method avoids ambiguity when two interfaces share a name
                 own = [tv for tv in m.type_params if tv.name not in info.tvars]
                 gen = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in own) or None
                 g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", generic=gen)
@@ -1176,6 +1192,8 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "object_value_member":
             return self.gen(e.as_object)
+        if k == "num_const":
+            return e.code
         if k == "ext_prop":
             f = e.fun
             key = self.c.type_key(strip_ref(f.receiver))
@@ -1228,7 +1246,7 @@ class Gen:
         if k == "builtin_prop":
             obj = self.place(e.obj)
             bt = e.obj_ty
-            if bt is STRING:
+            if bt in (STRING, SBUILDER):
                 return f"({obj}).length()"
             if isinstance(bt, ListTy):
                 if e.name == "size":
@@ -1706,6 +1724,8 @@ class Gen:
 
     def g_Call(self, e, mode):
         k = getattr(e, "kind", None)
+        if k == "build_string":
+            return f"({self.scope_fn(e)}).to_str()"
         if k == "fun":
             f = e.fun
             name = self.fname(f)
@@ -1764,6 +1784,8 @@ class Gen:
             m = e.fun
             owner = m.owner
             args = self.gen_args(e.resolved, owner.polymorphic)
+            if owner.is_interface:
+                return f"{owner.name}__{m.name}(this{', ' if args else ''}{args})"
             return f"{owner.name}__{m.name}{self.turbofish(owner, self.ctx.cls)}(this{', ' if args else ''}{args})"
         if k == "ext":
             f = e.fun
@@ -1898,6 +1920,8 @@ class Gen:
                 else:
                     items.append(f"{{ let __p = {self.gen(v)}; (__p.first, __p.second) }}")
             return f"NMap::from_pairs(vec![{', '.join(items)}])"
+        if name == "StringBuilder":
+            return "NStrBuf::new()"
         if name in ("emptyList", "List"):
             return f"Vec::<{self.rty(e.elem_ty)}>::new()"
         if name == "Map":
@@ -2065,6 +2089,40 @@ class Gen:
         name = e.builtin
         if name in ("scope_apply", "scope_run"):
             return self.scope_fn(e)
+        if bt is SBUILDER:
+            r = self.place(e.recv) if not isinstance(e.recv, A.This) else "this"
+            if name in ("append", "appendLine"):
+                if e.args:
+                    v = e.args[0].value
+                    arg = f"&show(&({self.place(v)}))"
+                else:
+                    arg = '""'
+                tgt = self.place_mut(e.recv) if not isinstance(e.recv, A.This) else "this"
+                return f"{tgt}.{'append' if name == 'append' else 'append_line'}({arg})"
+            if name == "clear":
+                return f"{self.place_mut(e.recv)}.clear()"
+            if name == "toString":
+                return f"{r}.to_str()"
+            if name == "isEmpty":
+                return f"{r}.is_empty()"
+            if name == "isNotEmpty":
+                return f"!{r}.is_empty()"
+        if name in ("sortedWith", "sortWith"):
+            src = self.place(e.recv)
+            if getattr(e, "cmp_lambda", False):
+                cmp = f"{{ let mut __f = {self.lam(e, 0, [True, True])}; move |__a: &_, __b: &_| __f(__a, __b).cmp(&0) }}"
+            else:
+                parts = []
+                binds = []
+                for i, (lam, desc) in enumerate(e.cmp_keys):
+                    binds.append(f"let mut __k{i} = {self.g_Lambda(lam, 'value', [True])};")
+                    x, y = ("__b", "__a") if desc else ("__a", "__b")
+                    parts.append(f"__k{i}({x}).partial_cmp(&__k{i}({y})).unwrap_or(::std::cmp::Ordering::Equal)")
+                chain = parts[0] + "".join(f".then_with(|| {p})" for p in parts[1:])
+                cmp = f"{{ {' '.join(binds)} move |__a: &_, __b: &_| {chain} }}"
+            if name == "sortWith":
+                return f"{{ let mut __c = {cmp}; {self.place_mut(e.recv)}.sort_by(|__a, __b| __c(__a, __b)) }}"
+            return f"{{ let mut __c = {cmp}; let mut __v = ({src}).to_vec(); __v.sort_by(|__a, __b| __c(__a, __b)); __v }}"
         args = e.args
         recv = recv_override if recv_override is not None else self.place(e.recv)
         r = f"({recv})"

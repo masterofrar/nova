@@ -36,8 +36,10 @@ UNIT = Prim("Unit")
 NOTHING = Prim("Nothing")
 NULL = Prim("Nothing?")   # type of the `null` literal
 ERROR = Prim("<error>")
+SBUILDER = Prim("StringBuilder")
 PRIMS = {"Int": INT, "Float": FLOAT, "Bool": BOOL, "Boolean": BOOL, "Char": CHAR,
-         "String": STRING, "Unit": UNIT, "Nothing": NOTHING, "Double": FLOAT, "Long": INT}
+         "String": STRING, "Unit": UNIT, "Nothing": NOTHING, "Double": FLOAT, "Long": INT,
+         "StringBuilder": SBUILDER}
 
 
 class ClassTy(Ty):

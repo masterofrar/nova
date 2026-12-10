@@ -54,7 +54,8 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
-                "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with"}
+                "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with", "StringBuilder",
+                "compareBy", "compareByDescending"}
 
 
 RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
@@ -1768,6 +1769,33 @@ class Checker:
             return ListTy(self.pair_of(k, v))
         return None
 
+    def check_sorted_with(self, e, bt, name):
+        el = bt.elem
+        lp = el if is_cheap(el) else RefTy(el)
+        if len(e.args) != 1:
+            self.err(f"{name} takes a comparator: compareBy {{ it.x }}, or {{ a, b -> ... }} returning an Int", e.loc)
+            return ERROR
+        v = e.args[0].value
+        keys = []
+        if isinstance(v, A.Call) and isinstance(v.callee, A.Name) and v.callee.name in ("compareBy", "compareByDescending"):
+            desc = v.callee.name == "compareByDescending"
+            for i, a in enumerate(v.args):
+                ft = self.lam_arg(v, i, [lp], None)
+                k = strip_ref(ft.ret)
+                if k not in (INT, FLOAT, STRING, CHAR, BOOL, ERROR) and not isinstance(k, EnumTy):
+                    self.err("compareBy keys must be numbers, strings, chars, bools or enums", a.value.loc)
+                keys.append((a.value, desc))
+            if not keys:
+                self.err("compareBy needs at least one key { ... }", v.loc)
+            e.cmp_keys = keys
+        else:
+            self.lam_arg(e, 0, [lp, lp], INT)
+            e.cmp_lambda = True
+        if name == "sortWith":
+            self.check_mutable_arg(e.recv)
+            return UNIT
+        return ListTy(el)
+
     def writable_recv(self, r):
         """Can a scope function change this receiver? (a temporary, or a `var` / mutable borrow)"""
         root = r
@@ -2648,7 +2676,23 @@ class Checker:
         return FnTy(tys, ret)
 
     # ------------------------------------------------------------ members
+    NUM_CONSTS = {("Int", "MAX_VALUE"): (INT, "i64::MAX"), ("Int", "MIN_VALUE"): (INT, "i64::MIN"),
+                  ("Long", "MAX_VALUE"): (INT, "i64::MAX"), ("Long", "MIN_VALUE"): (INT, "i64::MIN"),
+                  ("Float", "MAX_VALUE"): (FLOAT, "f64::MAX"), ("Float", "MIN_VALUE"): (FLOAT, "f64::MIN_POSITIVE"),
+                  ("Double", "MAX_VALUE"): (FLOAT, "f64::MAX"), ("Double", "MIN_VALUE"): (FLOAT, "f64::MIN_POSITIVE"),
+                  ("Float", "NaN"): (FLOAT, "f64::NAN"), ("Double", "NaN"): (FLOAT, "f64::NAN"),
+                  ("Float", "POSITIVE_INFINITY"): (FLOAT, "f64::INFINITY"),
+                  ("Float", "NEGATIVE_INFINITY"): (FLOAT, "f64::NEG_INFINITY"),
+                  ("Double", "POSITIVE_INFINITY"): (FLOAT, "f64::INFINITY"),
+                  ("Double", "NEGATIVE_INFINITY"): (FLOAT, "f64::NEG_INFINITY"),
+                  ("Char", "MAX_VALUE"): (CHAR, "char::MAX"), ("Char", "MIN_VALUE"): (CHAR, "'\\0'")}
+
     def x_Member(self, e, expected, stmt):
+        if isinstance(e.obj, A.Name) and (e.obj.name, e.name) in self.NUM_CONSTS and not self.scope.lookup(e.obj.name):
+            t, code = self.NUM_CONSTS[(e.obj.name, e.name)]
+            e.kind = "num_const"
+            e.code = code
+            return t
         ov = self.object_value_expr(e.obj)
         if ov is not None:
             e.obj = ov
@@ -2735,7 +2779,7 @@ class Checker:
             ("list", "size"): INT,
             ("map", "size"): INT,
         }
-        if bt is STRING and name == "length":
+        if bt in (STRING, SBUILDER) and name == "length":
             e.kind = "builtin_prop"
             return INT
         if isinstance(bt, EnumTy):
@@ -2917,6 +2961,19 @@ class Checker:
             if nn is not None and nn in self.classes:
                 c.name = nn
                 return self.x_Call(e, expected, stmt)
+            if c.name == "copy" and self.ctx.cls is not None and self.ctx.cls.is_data:
+                e.callee = A.Member(c.loc, A.This(c.loc), "copy")
+                return self.check_method_call(e, e.callee, expected)
+            if c.name == "buildString":
+                if len(e.args) != 1 or not isinstance(e.args[0].value, A.Lambda):
+                    self.err("write buildString { append(...) }", e.loc)
+                    return ERROR
+                sb = A.Call(c.loc, A.Name(c.loc, "StringBuilder"), [])
+                self.check_expr(sb)
+                e.kind = "build_string"
+                self.check_scope_fn(e, "apply", sb, SBUILDER, e.args[0].value)
+                e.kind = "build_string"
+                return STRING
             if self.ctx.cls is not None:
                 fld = self.ctx.cls.find_field(c.name)
                 if fld is not None and isinstance(fld.ty, FnTy):
@@ -2963,6 +3020,20 @@ class Checker:
             nn = self.nested_name(c.obj.name)
             if nn is not None:
                 c.obj = A.Name(c.obj.loc, nn)
+        if isinstance(c.obj, A.Super) and getattr(c.obj, "qual", None):
+            cls = self.ctx.cls
+            q = self.classes.get(c.obj.qual)
+            if cls is None or q is None or not cls.is_subclass_of(q):
+                self.err(f"super<{c.obj.qual}> needs '{c.obj.qual}' to be a parent of this class", c.loc)
+                return ERROR
+            impl = q.find_method(c.name)
+            if impl is None or impl.is_abstract:
+                self.err(f"'{q.name}' has no implementation of '{c.name}' to call", c.loc)
+                return ERROR
+            e.kind = "super"
+            e.fun = impl
+            c.obj.ty = ClassTy(q)
+            return self.call_method(e, impl, ClassTy(cls), implicit=True)
         if isinstance(c.obj, A.Super):
             cls = self.ctx.cls
             if cls is None or cls.base is None:
@@ -3545,6 +3616,13 @@ class Checker:
             t = self.check_expr(args[0].value)
             bt = strip_ref(t)
             return self.check_scope_fn(e, "with", args[0].value, bt, args[1].value)
+        if name == "StringBuilder":
+            if args:
+                self.err("StringBuilder() takes no arguments", e.loc)
+            return SBUILDER
+        if name in ("compareBy", "compareByDescending"):
+            self.err(f"{name} is used inside sortedWith(...) / sortWith(...)", e.loc)
+            return ERROR
         if name in ("panic", "TODO"):
             if name == "panic":
                 if nargs(1):
@@ -3823,6 +3901,28 @@ class Checker:
             return STRING
         if name == "copy" and n == 0 and not is_cheap(bt) and bt is not ERROR:
             return bt
+        if bt is SBUILDER:
+            if name in ("append", "appendLine"):
+                if n > 1 or (name == "append" and n == 0):
+                    self.err(f"{name} takes one value", e.loc)
+                for a in args:
+                    t = self.check_expr(a.value)
+                    if t is UNIT:
+                        self.err("this expression has no value (Unit)", a.value.loc)
+                self.check_mutable_arg(e.recv)
+                return UNIT
+            if name == "clear":
+                want(0)
+                self.check_mutable_arg(e.recv)
+                return UNIT
+            if name == "toString":
+                want(0)
+                return STRING
+            if name in ("isEmpty", "isNotEmpty"):
+                want(0)
+                return BOOL
+        if isinstance(bt, ListTy) and name in ("sortedWith", "sortWith") and bt is not ERROR:
+            return self.check_sorted_with(e, bt, name)
         if name in ("apply", "run") and n == 1 and isinstance(args[0].value, A.Lambda) and bt is not ERROR:
             return self.check_scope_fn(e, name, e.recv, bt, args[0].value)
         if name in ("let", "also", "takeIf") and n == 1 and bt is not ERROR:

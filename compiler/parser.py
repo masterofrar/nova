@@ -303,6 +303,10 @@ class Parser:
         if self.accept_sym("<"):
             self.push_nl(True)
             while True:
+                t = self.peek()
+                if (t.kind == "IDENT" and t.value == "out") or t.is_kw("in"):
+                    if self.peek(1).kind == "IDENT":
+                        self.next()     # variance markers (out T / in T) are accepted and ignored
                 name = self.expect_ident("a type parameter").value
                 bound = None
                 if self.accept_sym(":"):
@@ -1091,7 +1095,12 @@ class Parser:
                 return A.This(t.loc)
             if v == "super":
                 self.next()
-                return A.Super(t.loc)
+                sup = A.Super(t.loc)
+                if self.raw().is_sym("<"):
+                    self.next()
+                    sup.qual = self.expect_ident("an interface name").value
+                    self.expect_sym(">")
+                return sup
             if v == "if":
                 return self.parse_if()
             if v == "when":
