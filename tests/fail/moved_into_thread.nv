@@ -1,0 +1,7 @@
+// expect: was moved and can't be used again
+class Data(val v: Int)
+fun main() {
+    val d = Data(1)
+    val t = spawn { println(d.v) }
+    println(d.v)
+}

@@ -144,6 +144,23 @@ class RangeTy(Ty):
 RANGE = RangeTy()
 
 
+class ConcTy(Ty):
+    """Shared<T>, Channel<T>, Task<T>, Thread<T>."""
+
+    def __init__(self, kind, inner):
+        self.kind = kind
+        self.inner = inner
+
+    def key(self):
+        return ("conc", self.kind, self.inner.key())
+
+    def __str__(self):
+        return f"{self.kind}<{self.inner}>"
+
+
+ATOMIC = Prim("AtomicInt")
+
+
 class TVar(Ty):
     def __init__(self, name, bound=None):
         self.name = name
@@ -197,7 +214,9 @@ def is_copy(t):
 def is_cheap(t):
     """Types that are copied (cloned) implicitly on read, so they never 'move'."""
     t = strip_ref(t)
-    if is_copy(t) or t is STRING or t is RANGE:
+    if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC:
+        return True
+    if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel"):
         return True
     if isinstance(t, NullableTy):
         return is_cheap(t.inner)

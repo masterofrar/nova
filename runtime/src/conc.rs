@@ -1,0 +1,285 @@
+//! Concurrency runtime: threads, tasks, structured scopes, Shared, Channel, atomics, parallel helpers.
+//! Stage 3 prototype: each task runs on its own OS thread; `.await` blocks the waiting thread.
+
+use crate::Show;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+thread_local! {
+    pub(crate) static IN_TASK: Cell<bool> = const { Cell::new(false) };
+    static SCOPES: RefCell<Vec<Arc<ScopeInner>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn panic_message(e: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = e.downcast_ref::<&str>() { s.to_string() }
+    else if let Some(s) = e.downcast_ref::<String>() { s.clone() }
+    else { "unknown error".to_string() }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
+
+// ---------------------------------------------------------------- scopes
+
+pub struct ScopeInner {
+    tasks: Mutex<Vec<Arc<dyn Waitable>>>,
+    cancelled: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+impl ScopeInner {
+    fn fail(&self, msg: &str) {
+        let mut e = lock(&self.error);
+        if e.is_none() { *e = Some(msg.to_string()); }
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+fn current_scope() -> Option<Arc<ScopeInner>> { SCOPES.with(|s| s.borrow().last().cloned()) }
+
+/// Panics with "cancelled" if the surrounding taskScope has been cancelled.
+/// True while panics on this thread are reported later (inside a task or a taskScope body).
+pub(crate) fn panics_deferred() -> bool {
+    IN_TASK.with(|c| c.get()) || SCOPES.with(|s| !s.borrow().is_empty())
+}
+
+pub fn check_cancelled() {
+    if let Some(s) = current_scope() {
+        if s.cancelled.load(Ordering::SeqCst) { panic!("cancelled"); }
+    }
+}
+
+/// Run `body`; every task started inside (directly or by its tasks) must finish before this returns.
+/// If any task fails, the others are cancelled and the first error is raised here.
+pub fn task_scope<T>(body: impl FnOnce() -> T) -> T {
+    let scope = Arc::new(ScopeInner { tasks: Mutex::new(Vec::new()), cancelled: AtomicBool::new(false), error: Mutex::new(None) });
+    SCOPES.with(|s| s.borrow_mut().push(scope.clone()));
+    let r = catch_unwind(AssertUnwindSafe(body));
+    SCOPES.with(|s| { s.borrow_mut().pop(); });
+    if let Err(e) = &r { scope.fail(&panic_message(&**e)); }
+    loop {
+        let pending: Vec<Arc<dyn Waitable>> = lock(&scope.tasks).drain(..).collect();
+        if pending.is_empty() { break; }
+        for t in pending { t.wait_done(); }
+    }
+    // the first real failure wins over the "cancelled" errors it caused
+    let err = lock(&scope.error).clone();
+    match (r, err) {
+        (_, Some(m)) => panic!("{}", m),
+        (Ok(v), None) => v,
+        (Err(e), None) => resume_unwind(e),
+    }
+}
+
+// ---------------------------------------------------------------- tasks and threads
+
+trait Waitable: Send + Sync { fn wait_done(&self); }
+
+struct TaskState<T> { slot: Mutex<(bool, Option<Result<T, String>>)>, cv: Condvar }
+
+impl<T: Send> Waitable for TaskState<T> {
+    fn wait_done(&self) {
+        let mut g = lock(&self.slot);
+        while !g.0 { g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner()); }
+    }
+}
+
+/// A running computation: `async { }` / `spawn { }`. `.await` / `.join()` waits for its value.
+pub struct Task<T> { st: Arc<TaskState<T>> }
+
+impl<T: Send + 'static> Task<T> {
+    fn start(f: impl FnOnce() -> T + Send + 'static, structured: bool) -> Task<T> {
+        let st = Arc::new(TaskState { slot: Mutex::new((false, None)), cv: Condvar::new() });
+        let scope = if structured { current_scope() } else { None };
+        if let Some(s) = &scope { lock(&s.tasks).push(st.clone() as Arc<dyn Waitable>); }
+        let st2 = st.clone();
+        std::thread::spawn(move || {
+            IN_TASK.with(|c| c.set(true));
+            if let Some(s) = &scope { SCOPES.with(|v| v.borrow_mut().push(s.clone())); }
+            let r = catch_unwind(AssertUnwindSafe(f)).map_err(|e| panic_message(&*e));
+            if let (Err(m), Some(s)) = (&r, &scope) { s.fail(m); }
+            let mut g = lock(&st2.slot);
+            *g = (true, Some(r));
+            st2.cv.notify_all();
+        });
+        Task { st }
+    }
+    /// `async { }`: joins the surrounding taskScope, if any.
+    pub fn spawn_async(f: impl FnOnce() -> T + Send + 'static) -> Task<T> { Task::start(f, true) }
+    /// `spawn { }`: a plain thread.
+    pub fn spawn_thread(f: impl FnOnce() -> T + Send + 'static) -> Task<T> { Task::start(f, false) }
+
+    /// Wait for the result. A failure inside the task is raised again here.
+    pub fn await_(self) -> T {
+        let mut g = lock(&self.st.slot);
+        while !g.0 { g = self.st.cv.wait(g).unwrap_or_else(|p| p.into_inner()); }
+        match g.1.take().expect("task result already taken") {
+            Ok(v) => v,
+            Err(m) => { drop(g); panic!("{}", m) }
+        }
+    }
+    pub fn is_done(&self) -> bool { lock(&self.st.slot).0 }
+}
+
+impl<T> Show for Task<T> { fn show(&self) -> String { "Task".to_string() } }
+
+pub fn await_all<T: Send + 'static>(v: Vec<Task<T>>) -> Vec<T> { v.into_iter().map(|t| t.await_()).collect() }
+
+/// Sleep, waking early (with "cancelled") if the surrounding taskScope is cancelled.
+pub fn sleep_ms(ms: i64) {
+    let mut left = ms.max(0) as u64;
+    loop {
+        check_cancelled();
+        if left == 0 { break; }
+        let step = left.min(10);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+}
+
+pub fn cpu_count() -> i64 { std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1) }
+
+// ---------------------------------------------------------------- Shared
+
+/// Nova `Shared<T>`: a value shared between threads, changed only while locked.
+pub struct Shared<T>(Arc<Mutex<T>>);
+
+impl<T> Clone for Shared<T> { fn clone(&self) -> Self { Shared(self.0.clone()) } }
+
+impl<T> Shared<T> {
+    pub fn new(v: T) -> Shared<T> { Shared(Arc::new(Mutex::new(v))) }
+    pub fn lock(&self) -> MutexGuard<'_, T> { lock(&self.0) }
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { let mut g = lock(&self.0); f(&mut g) }
+}
+impl<T: Clone> Shared<T> {
+    pub fn get(&self) -> T { lock(&self.0).clone() }
+}
+impl<T> Shared<T> {
+    pub fn set(&self, v: T) { *lock(&self.0) = v; }
+}
+impl<T: Show> Show for Shared<T> { fn show(&self) -> String { format!("Shared({})", lock(&self.0).show()) } }
+impl<T: PartialEq> PartialEq for Shared<T> { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+// ---------------------------------------------------------------- AtomicInt
+
+#[derive(Clone)]
+pub struct AtomicInt(Arc<AtomicI64>);
+
+impl AtomicInt {
+    pub fn new(v: i64) -> AtomicInt { AtomicInt(Arc::new(AtomicI64::new(v))) }
+    pub fn get(&self) -> i64 { self.0.load(Ordering::SeqCst) }
+    pub fn set(&self, v: i64) { self.0.store(v, Ordering::SeqCst) }
+    pub fn add(&self, n: i64) -> i64 { self.0.fetch_add(n, Ordering::SeqCst) + n }
+    pub fn increment_and_get(&self) -> i64 { self.add(1) }
+    pub fn decrement_and_get(&self) -> i64 { self.add(-1) }
+    pub fn compare_and_set(&self, expect: i64, new: i64) -> bool {
+        self.0.compare_exchange(expect, new, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+}
+impl Show for AtomicInt { fn show(&self) -> String { self.get().to_string() } }
+impl PartialEq for AtomicInt { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+// ---------------------------------------------------------------- Channel
+
+struct ChanState<T> { queue: VecDeque<T>, closed: bool, cap: usize }
+struct ChanInner<T> { st: Mutex<ChanState<T>>, not_empty: Condvar, not_full: Condvar }
+
+/// Nova `Channel<T>`: a queue for passing values between threads. Clones share the same channel.
+pub struct Channel<T>(Arc<ChanInner<T>>);
+
+impl<T> Clone for Channel<T> { fn clone(&self) -> Self { Channel(self.0.clone()) } }
+impl<T> PartialEq for Channel<T> { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+impl<T> Channel<T> {
+    pub fn new(capacity: i64) -> Channel<T> {
+        let cap = if capacity <= 0 { usize::MAX } else { capacity as usize };
+        Channel(Arc::new(ChanInner { st: Mutex::new(ChanState { queue: VecDeque::new(), closed: false, cap }), not_empty: Condvar::new(), not_full: Condvar::new() }))
+    }
+    /// Blocks while the channel is full.
+    pub fn send(&self, v: T) {
+        let mut g = lock(&self.0.st);
+        while g.queue.len() >= g.cap && !g.closed {
+            g = self.0.not_full.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
+            drop(g); check_cancelled(); g = lock(&self.0.st);
+        }
+        if g.closed { panic!("send on a closed channel"); }
+        g.queue.push_back(v);
+        self.0.not_empty.notify_one();
+    }
+    /// Blocks until a value arrives; null once the channel is closed and empty.
+    pub fn receive(&self) -> Option<T> {
+        let mut g = lock(&self.0.st);
+        loop {
+            if let Some(v) = g.queue.pop_front() { self.0.not_full.notify_one(); return Some(v); }
+            if g.closed { return None; }
+            g = self.0.not_empty.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
+            drop(g); check_cancelled(); g = lock(&self.0.st);
+        }
+    }
+    pub fn try_receive(&self) -> Option<T> {
+        let mut g = lock(&self.0.st);
+        let v = g.queue.pop_front();
+        if v.is_some() { self.0.not_full.notify_one(); }
+        v
+    }
+    pub fn close(&self) {
+        let mut g = lock(&self.0.st);
+        g.closed = true;
+        self.0.not_empty.notify_all();
+        self.0.not_full.notify_all();
+    }
+    pub fn is_closed(&self) -> bool { lock(&self.0.st).closed }
+    pub fn iter(&self) -> ChannelIter<T> { ChannelIter(self.clone()) }
+}
+pub struct ChannelIter<T>(Channel<T>);
+impl<T> Iterator for ChannelIter<T> { type Item = T; fn next(&mut self) -> Option<T> { self.0.receive() } }
+impl<T> Show for Channel<T> { fn show(&self) -> String { "Channel".to_string() } }
+
+/// Wait on several channels; returns (index, value) of the first that delivers.
+/// Index is -1 if `timeout_ms` (>= 0) passes first, or if all channels are closed.
+pub fn select_any<T>(chans: &[Channel<T>], timeout_ms: i64) -> (i64, Option<T>) {
+    let start = std::time::Instant::now();
+    loop {
+        let mut all_closed = true;
+        for (i, c) in chans.iter().enumerate() {
+            if let Some(v) = c.try_receive() { return (i as i64, Some(v)); }
+            if !c.is_closed() { all_closed = false; }
+        }
+        if all_closed { return (-1, None); }
+        if timeout_ms >= 0 && start.elapsed().as_millis() as i64 >= timeout_ms { return (-1, None); }
+        check_cancelled();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// ---------------------------------------------------------------- data parallelism
+
+fn chunks(n: usize) -> usize { let w = cpu_count().max(1) as usize; ((n + w - 1) / w).max(1) }
+
+/// `list.parMap { }`: runs the lambda on all CPU cores, keeps the order.
+pub fn lpar_map<T: Sync, U: Send>(v: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    if v.len() < 2 { return v.iter().map(|x| f(x)).collect(); }
+    let size = chunks(v.len());
+    let f = &f;
+    let parts: Vec<Vec<U>> = std::thread::scope(|s| {
+        let hs: Vec<_> = v.chunks(size).map(|c| s.spawn(move || c.iter().map(|x| f(x)).collect::<Vec<U>>())).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|e| resume_unwind(e))).collect()
+    });
+    parts.into_iter().flatten().collect()
+}
+
+pub fn lpar_foreach<T: Sync>(v: &[T], f: impl Fn(&T) + Sync) { lpar_map(v, |x| f(x)); }
+
+pub fn lpar_filter<T: Sync + Clone + Send>(v: &[T], f: impl Fn(&T) -> bool + Sync) -> Vec<T> {
+    let keep = lpar_map(v, |x| f(x));
+    v.iter().zip(keep).filter(|(_, k)| *k).map(|(x, _)| x.clone()).collect()
+}
+
+/// `parFor(0 until n) { i -> }`
+pub fn par_for(r: crate::IntRange, f: impl Fn(i64) + Sync) {
+    let idx: Vec<i64> = r.to_list();
+    lpar_map(&idx, |i| f(*i));
+}

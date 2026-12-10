@@ -163,6 +163,10 @@ class Parser:
         mods = set()
         while True:
             t = self.peek()
+            if t.kind == "IDENT" and t.value == "async" and self.peek(1).is_kw("fun"):
+                self.next()
+                mods.add("async")
+                continue
             if t.kind == "KEYWORD" and t.value in MODIFIERS:
                 # `data class`, `open class`, `mut fun` ... (only when followed by a declaration word)
                 nxt = self.peek(1)

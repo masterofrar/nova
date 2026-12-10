@@ -126,6 +126,11 @@ class Gen:
             return "Option<()>"
         if t is RANGE:
             return "IntRange"
+        if t is ATOMIC:
+            return "AtomicInt"
+        if isinstance(t, ConcTy):
+            k = "Task" if t.kind in ("Task", "Thread") else t.kind
+            return f"{k}<{self.rty(t.inner)}>"
         if isinstance(t, ClassTy):
             info = t.info
             if info.polymorphic:
@@ -229,7 +234,7 @@ class Gen:
         return g, ", ".join(params), r
 
     def gen_interface(self, info):
-        supers = [self.trait_name(i) for i in info.interfaces] + ["Show"]
+        supers = [self.trait_name(i) for i in info.interfaces] + ["Show", "Send", "Sync"]
         tn = info.name
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}>;")
@@ -308,7 +313,7 @@ class Gen:
         if info.base:
             supers.append(self.trait_name(info.base))
         supers += [self.trait_name(i) for i in info.interfaces]
-        supers.append("Show")
+        supers += ["Show", "Send", "Sync"]
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __{info.name}(&self) -> &{info.name};")
         self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name};")
@@ -504,7 +509,7 @@ class Gen:
         d = f.decl
         generic = None
         if f.type_params:
-            generic = ", ".join(f"{tv.name}: Clone + Show" for tv in f.type_params)
+            generic = ", ".join(f"{tv.name}: Clone + Show + Send + Sync + 'static" for tv in f.type_params)
         if f.receiver is not None:
             rt = strip_ref(f.receiver)
             this_p = f"this: &mut {self.rty(rt)}" if f.is_mut else f"this: &{self.rty(rt)}"
@@ -517,6 +522,17 @@ class Gen:
             return
         g, ps, r = self.method_sig(f, None, generic=generic)
         name = rid(f.name) if f.name != "main" else "main"
+        if "async" in f.modifiers and f.name != "main":
+            self.emit(self.marker(d.loc))
+            self.emit(f"fn {name}__body{g}({ps}){r} {{")
+            self.gen_body(f, Ctx(ret=f.ret), indent=1)
+            self.emit("}")
+            args = ", ".join(rid(p.name) for p in f.params)
+            plain = ", ".join(f"{rid(p.name)}: {self.rty(p.ty, 'storage' if not isinstance(p.ty, FnTy) else 'param')}" for p in f.params)
+            self.emit(f"pub fn {name}{g}({plain}) -> Task<{self.rty(f.ret)}> {{")
+            self.emit(f"    Task::spawn_async(move || {name}__body({args}))")
+            self.emit("}")
+            return
         self.emit(self.marker(d.loc))
         if f.name == "main":
             ret = f.ret
@@ -640,6 +656,8 @@ class Gen:
             it = f"({self.gen(s.iterable)})"
         elif s.iter_kind == "string":
             it = f"({self.place(s.iterable)}).as_str().chars().collect::<Vec<char>>()"
+        elif s.iter_kind == "channel":
+            it = f"({self.place(s.iterable)}).iter()"
         else:
             src = self.place(s.iterable)
             if is_cheap(s.elem_ty):
@@ -674,6 +692,14 @@ class Gen:
                 else:
                     self.emit(f"{pad}{{ let __k = {idx}; let __v = {self.gen(s.value)}; "
                               f"let __n = ({obj}).get(&__k).cloned().expect(\"key not found\") {op[0]} __v; ({obj}).put(__k, __n); }}")
+            return
+        if getattr(tgt, "assign_lock", False):
+            lock = self.place(tgt)
+            val = self.coerce(self.gen(s.value), s.value.ty, s.target_ty)
+            if op == "=":
+                self.emit(f"{pad}*{lock} = {val};")
+            else:
+                self.emit(f"{pad}*{lock} {op} {val};")
             return
         lhs = self.place_mut(tgt)
         tt = s.target_ty
@@ -880,6 +906,8 @@ class Gen:
             code = self.field_access(obj, st.info if isinstance(st, ClassTy) else None, f, False,
                                      this_obj=isinstance(e.obj, A.This))
             return self.read(code, f.ty, mode)
+        if k == "await":
+            return f"({self.gen(e.obj)}).await_()"
         if k == "builtin_prop":
             obj = self.place(e.obj)
             bt = e.obj_ty
@@ -1181,7 +1209,7 @@ class Gen:
         return self.g_Binary(b, "value")
 
     # ------------------------------------------------------------ lambdas
-    def g_Lambda(self, e, mode, by_ref=None):
+    def g_Lambda(self, e, mode, by_ref=None, move=False):
         """by_ref: list of bools; param i is received as &T (list helpers)."""
         ps = []
         binds = []
@@ -1200,7 +1228,8 @@ class Gen:
         r = "" if ret in (UNIT, None, NOTHING, ERROR) else f" -> {self.rty(ret)}"
         body = self.block_expr(e.body, ret if ret not in (UNIT, None) else None,
                                extra_bind=" ".join(binds) if binds else None)
-        return f"(move |{', '.join(ps)}|{r} {body})" if False else f"(|{', '.join(ps)}|{r} {body})"
+        kw = "move " if move else ""
+        return f"({kw}|{', '.join(ps)}|{r} {body})"
 
     def lam(self, e, i, by_ref):
         v = e.args[i].value
@@ -1392,10 +1421,53 @@ class Gen:
         if name == "assert":
             msg = f"show(&({self.place(args[1].value)}))" if len(args) == 2 else '"assertion failed"'
             return f"if !({self.gen(args[0].value)}) {{ panic!(\"{{}}\", {msg}); }}"
+        if name in ("spawn", "async"):
+            lam = e.args[0].value
+            clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
+            fn = "spawn_thread" if name == "spawn" else "spawn_async"
+            code = f"Task::{fn}({self.g_Lambda(lam, 'value', None, move=True)})"
+            return f"{{ {clones} {code} }}" if clones else code
+        if name == "taskScope":
+            return f"task_scope({self.g_Lambda(e.args[0].value, 'value')})"
+        if name == "parFor":
+            return f"par_for({self.gen(args[0].value)}, {self.lam(e, 1, None)})"
+        if name == "sleep":
+            return f"sleep_ms({self.gen(args[0].value)})"
+        if name == "cpuCount":
+            return "cpu_count()"
+        if name == "AtomicInt":
+            return f"AtomicInt::new({self.gen(args[0].value) if args else '0'})"
+        if name == "Shared":
+            v = self.coerce(self.gen(args[0].value), args[0].value.ty, e.inner_ty)
+            return f"Shared::new({v})"
+        if name == "Channel":
+            cap = self.gen(args[0].value) if args else "0"
+            return f"Channel::<{self.rty(e.inner_ty)}>::new({cap})"
+        if name == "select":
+            return self.gen_select(e)
         if name == "repeat":
             lam = self.lam(e, 1, None)
             return f"{{ let mut __f = {lam}; for __i in 0..({self.gen(args[0].value)}) {{ __f(__i); }} }}"
         return f"/* builtin {name} */"
+
+    def gen_select(self, e):
+        parts = ["let __start = std::time::Instant::now();", "'__sel: loop {", "let mut __all_closed = true;"]
+        timeout = None
+        for kind, ch, lam in e.select_cases:
+            if kind == "recv":
+                c = self.place(ch)
+                call = "__f(__v);" if lam.params else "__f();"
+                parts.append(f"if let Some(__v) = ({c}).try_receive() {{ let mut __f = {self.g_Lambda(lam, 'value')}; {call} break '__sel; }}")
+                parts.append(f"if !({c}).is_closed() {{ __all_closed = false; }}")
+            else:
+                timeout = (self.gen(ch), lam)
+        if timeout:
+            ms, lam = timeout
+            parts.append(f"if __start.elapsed().as_millis() as i64 >= {ms} {{ let mut __f = {self.g_Lambda(lam, 'value')}; __f(); break '__sel; }}")
+        parts.append("if __all_closed { break '__sel; }")
+        parts.append("check_cancelled(); std::thread::sleep(std::time::Duration::from_millis(1));")
+        parts.append("}")
+        return "{ " + " ".join(parts) + " }"
 
     def builtin_method(self, e, recv_override, bt):
         name = e.builtin
@@ -1623,6 +1695,41 @@ class Gen:
                 return f"!{r}.is_empty()"
             if name == "clear":
                 return f"{self.place_mut(e.recv)}.clear()"
+        if bt is ATOMIC:
+            m = {"get": "get", "set": "set", "add": "add", "incrementAndGet": "increment_and_get",
+                 "decrementAndGet": "decrement_and_get", "compareAndSet": "compare_and_set"}
+            if name in m:
+                return f"{r}.{m[name]}({', '.join(a(i) for i in range(len(args)))})"
+        if isinstance(bt, ConcTy):
+            if bt.kind == "Shared":
+                if name == "lock":
+                    return f"{r}.lock()"
+                if name == "withLock":
+                    return f"{r}.with_lock({self.lam(e, 0, None)})"
+                if name == "get":
+                    return f"{r}.get()"
+                if name == "set":
+                    return f"{r}.set({self.coerce(a(0), args[0].value.ty, bt.inner)})"
+            if bt.kind == "Channel":
+                if name == "send":
+                    return f"{r}.send({self.coerce(a(0), args[0].value.ty, bt.inner)})"
+                m = {"receive": "receive", "tryReceive": "try_receive", "close": "close", "isClosed": "is_closed"}
+                if name in m:
+                    return f"{r}.{m[name]}()"
+            if bt.kind in ("Thread", "Task"):
+                if name in ("join", "await"):
+                    return f"({self.gen(e.recv)}).await_()"
+                if name == "isDone":
+                    return f"{r}.is_done()"
+        if isinstance(bt, ListTy):
+            if name in ("awaitAll", "joinAll"):
+                return f"await_all({self.gen(e.recv)})"
+            if name == "parMap":
+                return f"lpar_map(&{r}, {self.lam(e, 0, [True])})"
+            if name == "parForEach":
+                return f"lpar_foreach(&{r}, {self.lam(e, 0, [True])})"
+            if name == "parFilter":
+                return f"lpar_filter(&{r}, {self.lam(e, 0, [True])})"
         if isinstance(bt, ResultTy):
             if name == "isOk":
                 return f"{r}.is_ok()"

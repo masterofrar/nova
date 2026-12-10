@@ -2,6 +2,7 @@
 """Nova test suite.
 
 tests/run/*.nv   must compile and print exactly the matching .out file
+tests/panic/*.nv must compile, then stop with `error: <text>` from the `// expect-runtime:` line
 tests/fail/*.nv  must be rejected; the first line is `// expect: <text>` and that text
                  must appear in the compiler's error output
 Also fails if a fail-test is rejected by rustc instead of Nova's own checker.
@@ -59,6 +60,20 @@ def main():
             failed.append(name)
             print(f"  FAIL  fail/{name}: expected an error containing {expect!r}")
             print("    --- got ---\n" + "\n".join("    " + l for l in (p.stderr or p.stdout).splitlines()[:20]))
+    for name in sorted(os.listdir(os.path.join(HERE, "panic"))):
+        if not name.endswith(".nv") or flt not in name:
+            continue
+        path = os.path.join(HERE, "panic", name)
+        first = open(path).readline()
+        expect = first.split("expect-runtime:", 1)[1].strip()
+        p = run([NOVA, "run", path])
+        if p.returncode != 0 and f"error: {expect}" in p.stderr:
+            passed += 1
+            print(f"  ok    panic/{name}")
+        else:
+            failed.append(name)
+            print(f"  FAIL  panic/{name}: expected a runtime error {expect!r}")
+            print("    --- got ---\n" + "\n".join("    " + l for l in (p.stderr + p.stdout).splitlines()[:20]))
     total = passed + len(failed)
     print(f"\n{passed}/{total} passed")
     return 1 if failed else 0

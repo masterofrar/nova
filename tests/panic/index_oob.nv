@@ -1,0 +1,5 @@
+// expect-runtime: index 5 out of bounds for list of size 3
+fun main() {
+    val xs = [1, 2, 3]
+    println(xs[5])
+}

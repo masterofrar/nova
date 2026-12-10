@@ -52,7 +52,8 @@ class FunCtx:
 
 BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
-                "floor", "ceil", "pow"}
+                "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
+                "Shared", "Channel", "AtomicInt", "select"}
 
 
 class Checker:
@@ -213,6 +214,14 @@ class Checker:
                 t = ResultTy(self.resolve_type(tr.args[0], tvars), self.resolve_type(tr.args[1], tvars))
         elif tr.name == "IntRange":
             t = RANGE
+        elif tr.name == "AtomicInt":
+            t = ATOMIC
+        elif tr.name in ("Shared", "Channel", "Task", "Thread"):
+            if len(tr.args) != 1:
+                self.err(f"{tr.name} needs one type argument, e.g. {tr.name}<Int>", tr.loc)
+                t = ConcTy(tr.name, ERROR)
+            else:
+                t = ConcTy(tr.name, self.resolve_type(tr.args[0], tvars))
         elif tr.name in self.classes:
             t = ClassTy(self.classes[tr.name])
         elif tr.name in self.enums:
@@ -251,6 +260,15 @@ class Checker:
         if owner and owner.is_interface and d.body is None:
             mods.add("abstract")
         f = FunInfo(d.name, params, ret, d, owner, tlist, None, mods)
+        if "async" in mods:
+            if owner is not None or d.receiver is not None:
+                self.err("only top-level functions can be `async` in this version", d.loc)
+            for p in params:
+                if isinstance(p.ty, RefTy):
+                    self.err(f"an async function runs on another thread, so it can't borrow '{p.name}'; "
+                             "take an owned value or a Shared", d.loc)
+            if ret is None:
+                self.err("an async function needs a declared return type", d.loc)
         if d.receiver:
             f.receiver = self.resolve_type(d.receiver, tvars)
         f.tvars = tvars
@@ -627,6 +645,9 @@ class Checker:
                     self.check_mutable_root(tgt, s.loc)
                 elif tt is not ERROR:
                     self.err("can't assign to this", s.loc)
+            elif isinstance(tgt, A.Call) and getattr(tgt, "builtin", None) == "lock":
+                tt = strip_ref(tt)
+                tgt.assign_lock = True
             elif isinstance(tgt, A.Member):
                 f = getattr(tgt, "field", None)
                 if f is None:
@@ -685,6 +706,9 @@ class Checker:
         elif it is STRING:
             elem = CHAR
             s.iter_kind = "string"
+        elif isinstance(it, ConcTy) and it.kind == "Channel":
+            elem = it.inner
+            s.iter_kind = "channel"
         elif it is ERROR:
             elem = ERROR
             s.iter_kind = "list"
@@ -1366,6 +1390,9 @@ class Checker:
         if bt is STRING and name == "length":
             e.kind = "builtin_prop"
             return INT
+        if isinstance(bt, ConcTy) and bt.kind == "Task" and name == "await":
+            e.kind = "await"
+            return bt.inner
         if isinstance(bt, ListTy) and name in ("size", "lastIndex", "indices"):
             e.kind = "builtin_prop"
             return RANGE if name == "indices" else INT
@@ -1618,7 +1645,10 @@ class Checker:
             elif tv.bound is not None:
                 if not self.assignable(subst[tv.name], tv.bound):
                     self.err(f"{subst[tv.name]} doesn't satisfy the bound {tv.name}: {tv.bound}", e.loc)
-        return self.subst(self.fun_ret(f, e.loc), subst)
+        r = self.subst(self.fun_ret(f, e.loc), subst)
+        if "async" in f.modifiers and f.name != "main":
+            return ConcTy("Task", r)
+        return r
 
     def subst(self, t, s):
         if not s or t is None:
@@ -1939,6 +1969,77 @@ class Checker:
                 if len(args) == 2:
                     arg(1)
             return UNIT
+        if name in ("spawn", "async"):
+            if not nargs(1):
+                return ERROR
+            what = "spawn { }" if name == "spawn" else "async { }"
+            lam = args[0].value
+            if not isinstance(lam, A.Lambda):
+                self.err(f"{name} needs a lambda: {what}", lam.loc)
+                return ERROR
+            r = self.thread_lambda(lam, what)
+            return ConcTy("Thread" if name == "spawn" else "Task", r)
+        if name == "taskScope":
+            if not nargs(1):
+                return ERROR
+            lam = args[0].value
+            ft = self.lam_arg_value(lam, [], expected)
+            lam.inline_lambda = True
+            r = ft.ret
+            return strip_ref(r) if isinstance(r, RefTy) and is_cheap(r.inner) else r
+        if name == "parFor":
+            if not nargs(2):
+                return UNIT
+            arg(0)
+            if strip_ref(args[0].value.ty) is not RANGE:
+                self.err("parFor needs a range, e.g. parFor(0 until n) { i -> ... }", args[0].value.loc)
+            self.lam_arg_value(args[1].value, [INT], UNIT)
+            self.pure_lambda(args[1].value, "parFor")
+            return UNIT
+        if name == "sleep":
+            if nargs(1):
+                arg(0, INT)
+                self.expect_type(args[0].value, INT)
+            return UNIT
+        if name == "cpuCount":
+            nargs(0)
+            return INT
+        if name == "AtomicInt":
+            if nargs(0, 1) and args:
+                arg(0, INT)
+                self.expect_type(args[0].value, INT)
+            return ATOMIC
+        if name == "Shared":
+            if not nargs(1):
+                return ERROR
+            exp = self.resolve_type(e.type_args[0]) if e.type_args else (
+                strip_ref(expected).inner if isinstance(strip_ref(expected), ConcTy) else None)
+            t = arg(0, exp)
+            if exp is not None:
+                self.expect_assignable(args[0].value, exp)
+                inner = exp
+            else:
+                if isinstance(t, RefTy) and not is_cheap(t.inner):
+                    self.err("Shared() takes ownership of its value; this one is borrowed (use .copy())", args[0].value.loc)
+                inner = strip_ref(t)
+            e.inner_ty = inner
+            return ConcTy("Shared", inner)
+        if name == "Channel":
+            et = strip_ref(expected)
+            if e.type_args:
+                inner = self.resolve_type(e.type_args[0])
+            elif isinstance(et, ConcTy) and et.kind == "Channel":
+                inner = et.inner
+            else:
+                self.err("write Channel<Int>() so the channel knows what it carries", e.loc)
+                inner = ERROR
+            if nargs(0, 1) and args:
+                arg(0, INT)
+                self.expect_type(args[0].value, INT)
+            e.inner_ty = inner
+            return ConcTy("Channel", inner)
+        if name == "select":
+            return self.check_select(e)
         if name == "repeat":
             if nargs(2):
                 arg(0, INT)
@@ -1952,6 +2053,140 @@ class Checker:
             return UNIT
         self.err(f"unknown function '{name}'", e.loc)
         return ERROR
+
+    # ------------------------------------------------------------ concurrency helpers
+    def walk(self, node, fn):
+        """Call fn on every AST node under node (expressions, statements, blocks)."""
+        seen = set()
+
+        def go(n):
+            if n is None or id(n) in seen:
+                return
+            if isinstance(n, list):
+                for x in n:
+                    go(x)
+                return
+            if isinstance(n, (A.Node, A.Arg, A.WhenBranch, A.IsPattern, A.Param)):
+                seen.add(id(n))
+                fn(n)
+                for k, v in vars(n).items():
+                    if k in ("ty", "var", "field", "fun", "cls", "loc", "this_ty", "obj_ty", "subject_ty",
+                             "decl_ty", "var_info", "elem_ty", "smart", "resolved", "enum", "subst",
+                             "param_tys", "ret_ty", "safe_inner", "fun_ret", "target_ty", "captures", "key_ty"):
+                        continue
+                    if isinstance(v, (list, A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                        go(v)
+        go(node)
+
+    def outer_vars(self):
+        out = set()
+        s = self.scope
+        while s:
+            for v in s.vars.values():
+                out.add(v)
+            s = s.parent
+        return out
+
+    def thread_lambda(self, lam, what):
+        """Check a lambda that runs on another thread (spawn / async)."""
+        outer = self.outer_vars()
+        ft = self.lam_arg_value(lam, [], None)
+        caps = []
+
+        def visit(n):
+            if isinstance(n, A.Name) and getattr(n, "kind", None) == "var" and n.var in outer:
+                v = n.var
+                if v.kind == "global":
+                    return
+                if isinstance(v.ty, RefTy):
+                    self.err(f"'{v.name}' is borrowed, so it can't be used inside {what}; "
+                             f"pass an owned value, a copy, or a Shared", n.loc)
+                elif v not in caps:
+                    caps.append(v)
+            elif isinstance(n, A.This) or (isinstance(n, A.Name) and getattr(n, "kind", None) == "field"):
+                self.err(f"`this` can't be used inside {what}; copy the values you need into local variables first", n.loc)
+        self.walk(lam.body, visit)
+        lam.captures = caps
+        lam.thread_lambda = True
+        r = ft.ret
+        if isinstance(r, RefTy):
+            if is_cheap(r.inner):
+                r = r.inner
+            else:
+                self.err(f"{what} must return an owned value, not a borrowed one; use .copy()", lam.loc)
+                r = r.inner
+        return r
+
+    def pure_lambda(self, lam, what):
+        """Parallel lambdas may not change variables from outside (that would be a data race)."""
+        if not isinstance(lam, A.Lambda):
+            return
+        inside = set()
+
+        def collect(n):
+            if isinstance(n, A.VarDecl) and getattr(n, "var", None) is not None:
+                inside.add(n.var)
+
+        self.walk(lam.body, collect)
+
+        def visit(n):
+            if isinstance(n, A.Assign):
+                t = n.target
+                while isinstance(t, (A.Member, A.Index)):
+                    t = t.obj
+                if isinstance(t, A.Name) and getattr(t, "var", None) is not None and t.var not in inside \
+                        and t.var.name not in [p.name for p in lam.params]:
+                    self.err(f"{what} runs on several threads at once, so it can't change '{t.var.name}'",
+                             n.loc, hint="use an AtomicInt or a Shared, or return values and combine them afterwards")
+            if isinstance(n, A.Call) and getattr(n, "builtin", None) in ("add", "put", "set", "insert", "removeAt", "clear") \
+                    and isinstance(strip_ref(getattr(getattr(n, "recv", None), "ty", None)), (ListTy, MapTy)):
+                r = getattr(n, "recv", None)
+                while isinstance(r, (A.Member, A.Index)):
+                    r = r.obj
+                if isinstance(r, A.Name) and getattr(r, "var", None) is not None and r.var not in inside:
+                    self.err(f"{what} runs on several threads at once, so it can't change '{r.var.name}'",
+                             n.loc, hint="return values and combine them afterwards, or use a Shared")
+        self.walk(lam.body, visit)
+
+    def lam_arg_value(self, v, param_tys, ret):
+        if isinstance(v, A.Lambda):
+            t = self.check_lambda(v, param_tys, ret)
+            v.ty = t
+            return t
+        self.err("expected a lambda { ... }", v.loc)
+        return FnTy(param_tys, ERROR)
+
+    def check_select(self, e):
+        if len(e.args) != 1 or not isinstance(e.args[0].value, A.Lambda) or e.args[0].value.params:
+            self.err("write select { onReceive(channel) { value -> ... }  onTimeout(ms) { ... } }", e.loc)
+            return UNIT
+        lam = e.args[0].value
+        cases = []
+        for st in lam.body.stmts:
+            c = st.expr if isinstance(st, A.ExprStmt) else None
+            if not (isinstance(c, A.Call) and isinstance(c.callee, A.Name) and c.callee.name in ("onReceive", "onTimeout")
+                    and len(c.args) == 2 and isinstance(c.args[1].value, A.Lambda)):
+                self.err("each line of select must be `onReceive(channel) { value -> ... }` or `onTimeout(ms) { ... }`", st.loc)
+                continue
+            if c.callee.name == "onReceive":
+                ct = strip_ref(self.check_expr(c.args[0].value))
+                if not (isinstance(ct, ConcTy) and ct.kind == "Channel"):
+                    if ct is not ERROR:
+                        self.err(f"onReceive needs a Channel, not {ct}", c.args[0].value.loc)
+                    continue
+                lb = c.args[1].value
+                self.check_lambda(lb, [ct.inner] if (lb.params or lb.implicit_it) else [], UNIT)
+                cases.append(("recv", c.args[0].value, lb))
+            else:
+                self.check_expr(c.args[0].value, INT)
+                self.expect_type(c.args[0].value, INT)
+                lb = c.args[1].value
+                self.check_lambda(lb, [], UNIT)
+                cases.append(("timeout", c.args[0].value, lb))
+        if sum(1 for k, _, _ in cases if k == "timeout") > 1:
+            self.err("select can have only one onTimeout", e.loc)
+        e.select_cases = cases
+        return UNIT
 
     def lam_arg(self, e, i, param_tys, ret):
         """Check argument i as a lambda with given parameter types."""
@@ -2268,6 +2503,89 @@ class Checker:
             if name == "clear":
                 want(0)
                 return UNIT
+        if bt is ATOMIC:
+            if name in ("get", "incrementAndGet", "decrementAndGet"):
+                want(0)
+                return INT
+            if name in ("set",):
+                if want(1):
+                    arg(0, INT)
+                return UNIT
+            if name == "add":
+                if want(1):
+                    arg(0, INT)
+                return INT
+            if name == "compareAndSet":
+                if want(2):
+                    arg(0, INT)
+                    arg(1, INT)
+                return BOOL
+        if isinstance(bt, ConcTy):
+            inner = bt.inner
+            if bt.kind == "Shared":
+                if name == "lock":
+                    want(0)
+                    return RefTy(inner, True)
+                if name == "withLock":
+                    ft = self.lam_arg(e, 0, [RefTy(inner, True)], None)
+                    r = ft.ret
+                    if isinstance(r, RefTy):
+                        if is_cheap(r.inner):
+                            r = r.inner
+                        else:
+                            self.err("withLock { } can't return a borrowed value; use .copy()", e.loc)
+                    return r
+                if name == "get":
+                    want(0)
+                    return inner
+                if name == "set":
+                    if want(1):
+                        arg(0, inner)
+                    return UNIT
+            if bt.kind == "Channel":
+                if name == "send":
+                    if want(1):
+                        arg(0, inner)
+                    return UNIT
+                if name in ("receive", "tryReceive"):
+                    want(0)
+                    return nullable(inner)
+                if name == "close":
+                    want(0)
+                    return UNIT
+                if name == "isClosed":
+                    want(0)
+                    return BOOL
+            if bt.kind in ("Thread", "Task"):
+                if name in ("join", "await"):
+                    want(0)
+                    return inner
+                if name == "isDone":
+                    want(0)
+                    return BOOL
+        if isinstance(bt, ListTy) and isinstance(bt.elem, ConcTy) and bt.elem.kind in ("Task", "Thread") and name in ("awaitAll", "joinAll"):
+            want(0)
+            return ListTy(bt.elem.inner)
+        if isinstance(bt, ListTy) and name in ("parMap", "parForEach", "parFilter"):
+            el = bt.elem
+            lp = el if is_cheap(el) else RefTy(el)
+            if name == "parMap":
+                ft = self.lam_arg(e, 0, [lp], None)
+                self.pure_lambda(e.args[0].value if e.args else None, "parMap { }")
+                r = ft.ret
+                if isinstance(r, RefTy):
+                    if is_cheap(r.inner):
+                        r = r.inner
+                    else:
+                        self.err("parMap { } must return a new value, not a borrowed one; use .copy()", e.loc)
+                return ListTy(r)
+            if name == "parForEach":
+                self.lam_arg(e, 0, [lp], UNIT)
+                self.pure_lambda(e.args[0].value if e.args else None, "parForEach { }")
+                return UNIT
+            self.lam_arg(e, 0, [lp], BOOL)
+            self.pure_lambda(e.args[0].value if e.args else None, "parFilter { }")
+            return ListTy(el)
         if isinstance(bt, ResultTy):
             if name in ("isOk", "isErr"):
                 want(0)

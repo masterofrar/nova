@@ -1,0 +1,5 @@
+// expect: can't change 'sum'
+fun main() {
+    var sum = 0
+    val xs = [1, 2, 3].parMap { sum += it; it }
+}

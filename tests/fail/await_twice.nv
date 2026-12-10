@@ -1,0 +1,7 @@
+// expect: was moved and can't be used again
+async fun f(): Int = 1
+fun main() {
+    val t = f()
+    println(t.await)
+    println(t.await)
+}

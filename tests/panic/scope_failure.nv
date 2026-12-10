@@ -1,0 +1,20 @@
+// expect-runtime: payment service down
+async fun failing(): Int {
+    sleep(20)
+    panic("payment service down")
+}
+
+async fun slowWork(): Int {
+    sleep(5000)        // would take 5 s, but gets cancelled
+    return 1
+}
+
+fun main() {
+    val start = AtomicInt(0)
+    val r = taskScope {
+        val a = slowWork()
+        val b = failing()
+        a.await + b.await
+    }
+    println("never printed $r")
+}

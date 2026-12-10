@@ -1,0 +1,5 @@
+// expect: only top-level functions can be `async`
+class Api {
+    async fun load(): Int = 1
+}
+fun main() {}

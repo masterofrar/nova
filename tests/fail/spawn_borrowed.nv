@@ -1,0 +1,7 @@
+// expect: is borrowed, so it can't be used inside spawn
+class Job(val id: Int)
+fun run(j: ref Job) {
+    val t = spawn { println(j.id) }
+    t.join()
+}
+fun main() {}

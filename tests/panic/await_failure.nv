@@ -1,0 +1,8 @@
+// expect-runtime: disk full
+async fun save(): Int {
+    panic("disk full")
+}
+fun main() {
+    val t = save()
+    println(t.await)
+}

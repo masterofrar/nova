@@ -1,0 +1,98 @@
+// threads, Shared, AtomicInt, channels, select, parallel loops, async/await, taskScope
+class Counter {
+    var n = 0
+    mut fun bump() { n += 1 }
+}
+
+data class Order(val id: Int, val amount: Int)
+
+fun slowSquare(x: Int): Int {
+    sleep(10)
+    return x * x
+}
+
+async fun fetchPrice(item: String): Int {
+    sleep(20)
+    return item.length * 10
+}
+
+async fun failing(): Int {
+    sleep(5)
+    panic("payment service down")
+}
+
+fun main() {
+    // --- threads + Shared
+    val counter = Shared(Counter())
+    var threads: List<Thread<Unit>> = []
+    for (t in 1..4) {
+        threads.add(spawn {
+            repeat(1000) { counter.lock().bump() }
+        })
+    }
+    threads.joinAll()
+    println("counter: ${counter.lock().n}")
+
+    // a thread returns a value
+    val worker = spawn { (1..100).sum() }
+    println("sum from thread: ${worker.join()}")
+
+    // --- AtomicInt
+    val hits = AtomicInt(0)
+    parFor(0 until 500) { i -> hits.add(1) }
+    println("hits: ${hits.get()}")
+
+    // --- Shared simple value
+    val total = Shared(0)
+    val ts = (1..5).map { k -> spawn { total.lock() += k } }
+    ts.joinAll()
+    println("total: ${total.get()}")
+
+    // --- channels: producer / consumer
+    val orders = Channel<Order>(2)
+    val producer = spawn {
+        for (i in 1..5) orders.send(Order(i, i * 100))
+        orders.close()
+    }
+    var revenue = 0
+    for (o in orders) revenue += o.amount
+    producer.join()
+    println("revenue: $revenue")
+
+    // --- select over two channels with a timeout
+    val fast = Channel<String>()
+    val slow = Channel<Int>()
+    spawn { sleep(200); slow.send(1) }
+    spawn { sleep(10); fast.send("fast wins") }
+    select {
+        onReceive(fast) { msg -> println(msg) }
+        onReceive(slow) { n -> println("slow $n") }
+        onTimeout(1000) { println("timeout") }
+    }
+    val never = Channel<Int>()
+    select {
+        onReceive(never) { n -> println(n) }
+        onTimeout(30) { println("timed out") }
+    }
+
+    // --- data parallelism
+    val nums = (1..8).toList()
+    println(nums.parMap { slowSquare(it) })
+    println(nums.parFilter { it % 2 == 0 })
+
+    // --- async / await
+    val a = fetchPrice("apple")
+    val b = fetchPrice("kiwi")
+    println("prices: ${a.await + b.await}")
+    val tasks = ["tea", "coffee", "milk"].map { fetchPrice(it) }
+    println(tasks.awaitAll())
+
+    // --- structured concurrency: the scope waits for every task
+    val best = taskScope {
+        val x = async { slowSquare(3) }
+        val y = async { slowSquare(4) }
+        maxOf(x.await, y.await)
+    }
+    println("best: $best")
+    println(cpuCount() > 0)
+}

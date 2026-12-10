@@ -151,7 +151,7 @@ class Ownership:
             self.expr(e.right, st, False)
             return
         if isinstance(e, A.Member):
-            self.expr(e.obj, st, False)
+            self.expr(e.obj, st, getattr(e, "kind", None) == "await")
             return
         if isinstance(e, A.Index):
             self.expr(e.obj, st, False)
@@ -200,6 +200,21 @@ class Ownership:
             for o in outs:
                 st.merge(o)
             return
+        if isinstance(e, A.Lambda) and getattr(e, "thread_lambda", False):
+            # spawn { } / async { }: captured objects move into the new thread
+            for v in getattr(e, "captures", []):
+                self.use(v, e, st, move=not is_cheap(v.ty))
+            saved = self.in_lambda, self.lambda_vars
+            self.in_lambda, self.lambda_vars = 0, []
+            saved_loops = self.loop_vars
+            self.loop_vars = []
+            self.block(e.body, State())
+            self.loop_vars = saved_loops
+            self.in_lambda, self.lambda_vars = saved
+            return
+        if isinstance(e, A.Lambda) and getattr(e, "inline_lambda", False):
+            self.block(e.body, st)   # taskScope { }: runs right here, once
+            return
         if isinstance(e, A.Lambda):
             self.in_lambda += 1
             self.lambda_vars.append(set())
@@ -218,8 +233,9 @@ class Ownership:
     def call(self, e, st):
         k = getattr(e, "kind", None)
         recv = getattr(e, "recv", None)
+        consuming = k == "builtin_method" and getattr(e, "builtin", "") in ("join", "await", "awaitAll", "joinAll")
         if recv is not None:
-            self.expr(recv, st, False)
+            self.expr(recv, st, consuming)
         elif isinstance(e.callee, A.Member):
             self.expr(e.callee.obj, st, False)
         resolved = getattr(e, "resolved", None)
@@ -231,8 +247,13 @@ class Ownership:
                 elif kind == "arg":
                     self.expr(a.value, st, not isinstance(pt, RefTy))
             return
-        moving = k == "builtin" and getattr(e, "builtin", "") in ("Ok", "Err", "listOf", "mutableListOf")
-        moving_methods = ("add", "insert", "put", "set", "addAll")
+        if k == "builtin" and getattr(e, "builtin", "") == "select":
+            for kind, ch, lam in getattr(e, "select_cases", []):
+                self.expr(ch, st, False)
+                self.expr(lam, st, False)
+            return
+        moving = k == "builtin" and getattr(e, "builtin", "") in ("Ok", "Err", "listOf", "mutableListOf", "Shared")
+        moving_methods = ("add", "insert", "put", "set", "addAll", "send")
         for i, a in enumerate(e.args):
             mv = moving or (k == "builtin_method" and getattr(e, "builtin", "") in moving_methods) or k in ("lambda", "data_copy")
             self.expr(a.value, st, mv)

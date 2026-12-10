@@ -1,0 +1,5 @@
+// expect: `this` can't be used inside spawn
+class Worker(val id: Int) {
+    fun start(): Thread<Int> = spawn { id * 2 }
+}
+fun main() {}

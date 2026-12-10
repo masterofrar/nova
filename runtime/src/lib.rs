@@ -4,6 +4,9 @@
 use std::fmt;
 use std::sync::Arc;
 
+pub mod conc;
+pub use conc::*;
+
 // ---------------------------------------------------------------- Str
 
 /// Nova `String`: immutable, cheap to clone, safe to share across threads.
@@ -161,6 +164,7 @@ pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.
 /// Clean panic output: Nova programs print `error: <message>` and exit with code 1.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        if conc::panics_deferred() { return; }   // reported where the task is awaited
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() { s.to_string() }
             else if let Some(s) = info.payload().downcast_ref::<String>() { s.clone() }
             else { "unknown error".to_string() };
