@@ -34,6 +34,14 @@ No internet access is needed to build Nova programs.
 
 ## Quick start
 
+**Easiest:** run the setup script. It installs Python and Rust if they're missing, then runs
+the examples.
+
+- Windows: double-click `setup-windows.bat`
+- macOS and Linux: in a terminal in this folder, run `sh setup-mac-linux.sh`
+
+Or do it by hand:
+
 ```sh
 ./nova run examples/hello.nv          # compile and run
 ./nova build examples/shapes.nv --release -o shapes
