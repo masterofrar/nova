@@ -1,0 +1,37 @@
+// `is` / `as?` against interfaces and across hierarchies
+interface Swimmer { fun swim(): String }
+interface Flyer { fun fly(): String }
+
+open class Animal(val name: String)
+class Duck(name: String) : Animal(name), Swimmer, Flyer {
+    override fun swim(): String = "$name paddles"
+    override fun fly(): String = "$name flaps"
+}
+class Fish(name: String) : Animal(name), Swimmer {
+    override fun swim(): String = "$name darts"
+}
+class Dog(name: String) : Animal(name)
+
+fun abilities(a: ref Animal): String {
+    var out: List<String> = []
+    if (a is Swimmer) out.add(a.swim())
+    if (a is Flyer) out.add(a.fly())
+    if (out.isEmpty()) out.add("${a.name} walks")
+    return out.joinToString(", ")
+}
+
+fun main() {
+    val zoo: List<Animal> = [Duck("Donald"), Fish("Nemo"), Dog("Rex")]
+    for (a in zoo) println(abilities(ref a))
+
+    val swimmers: List<Swimmer> = [Duck("Daisy"), Fish("Dory")]
+    for (s in swimmers) {
+        val kind = when (s) {
+            is Duck -> "duck"
+            is Fish -> "fish"
+            else -> "?"
+        }
+        val f = s as? Flyer
+        println("$kind: ${s.swim()}, flies: ${f?.fly() ?: "no"}")
+    }
+}

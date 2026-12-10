@@ -1045,6 +1045,7 @@ class Checker:
             self.scope.define(VarInfo(s.index_var, INT, False))
         s.var_info = self.scope.define(VarInfo(s.var, elem, False))
         s.var_info.decl_loc = s.loc
+        s.var_info.box_ref = isinstance(elem, RefTy)
         s.elem_ty = elem
         self.ctx.loops += 1
         self.ctx.labels.append(s.label)
@@ -1557,10 +1558,16 @@ class Checker:
         if t is ERROR or target is ERROR:
             return
         if isinstance(t, ClassTy) and isinstance(target, ClassTy):
-            if not target.info.is_subclass_of(t.info) and not t.info.is_subclass_of(target.info):
-                self.err(f"a {t} can never be a {target}", loc)
-            elif target.info.is_interface or t.info.is_interface:
-                self.err("`is` checks against interfaces are not supported yet", loc)
+            ti, si = target.info, t.info
+            if ti.polymorphic and ti.tparams:
+                self.err(f"`is` checks against the generic type {target} aren't supported", loc)
+            elif not (ti.is_subclass_of(si) or si.is_subclass_of(ti)):
+                # an interface can be implemented by any class that isn't final
+                possible = (ti.is_interface and (si.polymorphic or si.is_subclass_of(ti))) or \
+                           (si.is_interface and (ti.polymorphic or ti.is_subclass_of(si) or
+                                                 any(c.is_subclass_of(si) for c in [ti] + ti.descendants())))
+                if not possible:
+                    self.err(f"a {t} can never be a {target}", loc)
             return
         if isinstance(t, UnionTy):
             if not any(m == target for m in t.info.members):
@@ -1660,6 +1667,7 @@ class Checker:
         nv = self.scope.define(VarInfo(v.name, nt, False, v.kind if v.kind != "global" else "local", smart=kind))
         self.smart_count = getattr(self, "smart_count", 0) + 1
         nv.rust_name = f"{v.name}__s{self.smart_count}"
+        nv.box_ref = kind in ("nonnull", "union")
         nv.orig = getattr(v, "orig", None) or v
         nv.reassign_ok = reassign_ok
         if not hasattr(self, "smart_binding"):
@@ -1790,6 +1798,7 @@ class Checker:
             tys.append(pt)
             lv = self.scope.define(VarInfo(p.name, pt, False, "param"))
             lv.decl_loc = p.loc
+            lv.box_ref = isinstance(pt, RefTy)
         body_t = self.check_block(lam.body, value_needed=(ret is not UNIT), expected=ret)
         self.pop_scope()
         self.ctx = saved_ctx

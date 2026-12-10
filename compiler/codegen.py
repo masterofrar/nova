@@ -109,7 +109,12 @@ class Gen:
         if t is None:
             return "()"
         if isinstance(t, RefTy):
-            inner = self.rty(t.inner, "storage")
+            it = t.inner
+            if isinstance(it, ClassTy) and (it.info.polymorphic or it.info.boxed):
+                # borrow the object itself, not its box: &dyn Trait / &Name
+                inner = f"dyn {self.trait_name(it.info)}" if it.info.polymorphic else self.rty_unboxed(it)
+            else:
+                inner = self.rty(it, "storage")
             return f"&mut {inner}" if t.mut else f"&{inner}"
         if t is INT:
             return "i64"
@@ -179,6 +184,7 @@ class Gen:
             self.gen_enum(e)
         for u in c.unions.values():
             self.gen_union(u)
+        self.gen_novaobj()
         for info in c.classes.values():
             if info.is_interface:
                 self.gen_interface(info)
@@ -243,8 +249,30 @@ class Gen:
         g = f"<{generic}>" if generic else ""
         return g, ", ".join(params), r
 
+    def downcast_targets(self):
+        """Open/abstract classes and interfaces that `is` / `as?` can test for at runtime."""
+        return [q for q in self.c.classes.values() if q.polymorphic and not q.tparams]
+
+    def gen_novaobj(self):
+        self.emit("/// Runtime type checks (`is`, `as?`) for every Nova object.")
+        self.emit("pub trait NovaObj {")
+        self.emit("    fn __any(&self) -> &dyn std::any::Any;")
+        for q in self.downcast_targets():
+            self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ None }}")
+        self.emit("}")
+        self.emit()
+
+    def gen_novaobj_impl(self, k):
+        self.emit(f"impl{self.gparams(k)} NovaObj for {k.name}{self.gparams(k, False)} {{")
+        self.emit("    fn __any(&self) -> &dyn std::any::Any { self }")
+        if not k.is_abstract:
+            for q in self.downcast_targets():
+                if k.is_subclass_of(q):
+                    self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ Some(self) }}")
+        self.emit("}")
+
     def gen_interface(self, info):
-        supers = [self.trait_name(i) for i in info.interfaces] + ["Show", "Send", "Sync"]
+        supers = [self.trait_name(i) for i in info.interfaces] + ["Show", "NovaObj", "Send", "Sync"]
         tn = info.name
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}>;")
@@ -319,8 +347,9 @@ class Gen:
                 self.emit(f"pub fn {name}__{m.name}{g}({ps}){r} {{")
                 self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=1)
                 self.emit("}")
-        # Show
+        # Show and runtime type checks
         self.gen_show(info)
+        self.gen_novaobj_impl(info)
         # trait impls for every polymorphic class in the chain
         for a in info.chain():
             if a.polymorphic:
@@ -336,15 +365,11 @@ class Gen:
         if info.base:
             supers.append(self.trait_name(info.base))
         supers += [self.trait_name(i) for i in info.interfaces]
-        supers += ["Show", "Send", "Sync"]
+        supers += ["Show", "NovaObj", "Send", "Sync"]
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __{info.name}(&self) -> &{info.name};")
         self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name};")
         self.emit(f"    fn __clone_{info.name}(&self) -> ::std::boxed::Box<dyn {tn}>;")
-        if info.base is None:
-            for q in [info] + info.descendants():
-                qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
-                self.emit(f"    fn __as_{q.name}(&self) -> Option<&{qref}> {{ None }}")
         for m in info.methods.values():
             if m.is_override or m.name == "toString":
                 continue
@@ -404,10 +429,6 @@ class Gen:
             self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ unreachable!() }}")
         else:
             self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ ::std::boxed::Box::new(self.clone()) }}")
-        if a.base is None:
-            for q in k.chain():
-                qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
-                self.emit(f"    fn __as_{q.name}(&self) -> Option<&{qref}> {{ Some(self as &{qref}) }}")
         for m in a.methods.values():
             if m.is_override or m.name == "toString":
                 continue
@@ -631,8 +652,9 @@ class Gen:
                 return
             if isinstance(t, FnTy) or isinstance(strip_ref(s.init.ty), FnTy):
                 self.emit(f"{pad}let mut {name} = {code};")
-            elif isinstance(t, RefTy):
-                self.emit(f"{pad}let mut {name}: {self.rty(t)} = {code};")
+            elif self.has_ref(t):
+                s.var.box_ref = self.rep_box(s.init) if isinstance(s.init.ty, RefTy) else False
+                self.emit(f"{pad}let mut {name} = {code};")
             else:
                 self.emit(f"{pad}let mut {name}: {self.rty(t)} = {self.coerce(code, s.init.ty, t)};")
         elif isinstance(s, A.ExprStmt):
@@ -1142,13 +1164,58 @@ class Gen:
             return f"({obj_code}).as_ref().and_then(|__dv| {inner})"
         ti = target.info
         si = st.info
-        if si.polymorphic:
+        if not si.polymorphic and not si.is_interface:
+            # the static type is a final class: the answer is known at compile time
+            if si.is_subclass_of(ti):
+                if ti.polymorphic:
+                    return f"Some(&*({obj_code}) as &dyn {self.trait_name(ti)})" if si.boxed else \
+                        f"Some(&({obj_code}) as &dyn {self.trait_name(ti)})"
+                return f"Some(&*({obj_code}))" if si.boxed else f"Some(&({obj_code}))"
+            return "None"
+        if ti.polymorphic:
             return f"({obj_code}).__as_{ti.name}()"
-        if si.is_subclass_of(ti):
-            if ti.polymorphic:
-                return f"Some(&({obj_code}) as &dyn {self.trait_name(ti)})"
-            return f"Some(&({obj_code}))"
-        return "None"
+        return f"({obj_code}).__any().downcast_ref::<{self.rty_unboxed(target)}>()"
+
+    def is_obj(self, t):
+        """A class type stored in a Box (open/abstract/interface, or self-referencing)."""
+        t = strip_ref(t)
+        return isinstance(t, ClassTy) and (t.info.polymorphic or t.info.boxed)
+
+    def rep_box(self, e):
+        """For an expression of borrowed object type: does the Rust value point at the Box?"""
+        if isinstance(e, A.Name) and getattr(e, "kind", None) == "var":
+            return getattr(e.var, "box_ref", False)
+        if isinstance(e, A.Name) and getattr(e, "kind", None) == "field":
+            return True
+        if isinstance(e, (A.Index, A.Member)):
+            return True
+        if isinstance(e, A.NotNull):
+            return self.rep_box(e.expr)
+        if isinstance(e, A.AsExpr):
+            return False
+        if isinstance(e, A.Call) and getattr(e, "kind", None) == "builtin_method":
+            return True
+        return True
+
+    def obj_ref(self, e):
+        """Code of type &dyn Trait (or &Name for a boxed final class) for an object expression."""
+        if isinstance(e.ty, RefTy):
+            code = self.gen(e)
+            return f"&**({code})" if self.rep_box(e) else code
+        return f"&*({self.place(e)})"
+
+    def has_ref(self, t):
+        if isinstance(t, RefTy):
+            return True
+        if isinstance(t, NullableTy):
+            return self.has_ref(t.inner)
+        return False
+
+    def rty_unboxed(self, t):
+        name = t.info.name
+        if t.args:
+            name += "<" + ", ".join(self.rty(a) for a in t.args) + ">"
+        return name
 
     def smart_source(self, v, kind, target):
         """The expression to pattern-match `Some(name)` against for a smart cast."""
@@ -1309,7 +1376,7 @@ class Gen:
             name = rid(p.name)
             if by_ref and by_ref[i]:
                 if isinstance(t, RefTy):
-                    ps.append(f"{name}: {self.rty(t)}")
+                    ps.append(f"{name}: &{self.rty(t.inner)}")
                 else:
                     ps.append(f"__p{i}: &{self.rty(t)}")
                     binds.append(f"let mut {name}: {self.rty(t)} = (*__p{i}).clone();")
@@ -1345,6 +1412,8 @@ class Gen:
 
     def arg_code(self, a: A.Arg, pt, dyn_fn=False):
         v = a.value
+        if isinstance(pt, RefTy) and self.is_obj(pt.inner) and not pt.mut:
+            return self.obj_ref(v)
         if isinstance(pt, RefTy):
             if isinstance(v.ty, RefTy):
                 code = self.gen(v)
