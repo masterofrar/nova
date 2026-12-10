@@ -1666,6 +1666,17 @@ class Gen:
             return f"(|{', '.join(ps)}| ({self.var_code(fv)})({', '.join(args)}))"
         return f"{{ let __f = {self.gen(v)}; move |{', '.join(ps)}| (__f)({', '.join(args)}) }}"
 
+    def g_ObjectExpr(self, e, mode):
+        vals = []
+        for n, v, t in e.caps:
+            code = self.var_code(v)
+            if isinstance(v.ty, RefTy):
+                code = f"(*{code})" if is_copy(v.ty.inner) else f"({code}).clone()"
+            elif not is_copy(t):
+                code = f"{code}.clone()"
+            vals.append(code)
+        return f"{e.info.name}::__make({', '.join(vals)})"
+
     def g_FunRef(self, e, mode):
         f = e.fun
         ps = ", ".join(f"__a{i}: {self.rty(p.ty)}" for i, p in enumerate(f.params))

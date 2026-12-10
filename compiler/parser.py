@@ -18,6 +18,7 @@ class Parser:
         self.toks = tokens
         self.i = 0
         self.nl_depth = [0]   # >0 => newlines are insignificant
+        self.anon = []        # anonymous object classes, hoisted to the top level
 
     # ------------------------------------------------------------ token helpers
     @property
@@ -149,7 +150,7 @@ class Parser:
                 continue
             decls.append(self.parse_decl(top=True))
             self.skip_nl()
-        return A.Program(loc, hoist_nested(decls), imports)
+        return A.Program(loc, hoist_nested(decls) + self.anon, imports)
 
     def parse_annotations(self):
         anns = []
@@ -1093,6 +1094,18 @@ class Parser:
             if v == "this":
                 self.next()
                 return A.This(t.loc)
+            if v == "object" and self.peek(1).is_sym(":"):
+                # anonymous object:  object : Greeter { override fun greet() = ... }
+                self.next()
+                name_tok = Token("IDENT", f"__Anon{len(self.anon) + 1}", t.loc)
+                saved_depth = self.nl_depth
+                self.nl_depth = [0]
+                cd = self.parse_class_rest(t, "class", name_tok, {"anon"})
+                self.nl_depth = saved_depth
+                cd.display = "<anonymous object>"
+                cd.short = "object"
+                self.anon.append(cd)
+                return A.ObjectExpr(t.loc, cd)
             if v == "super":
                 self.next()
                 sup = A.Super(t.loc)

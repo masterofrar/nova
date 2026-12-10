@@ -2499,6 +2499,57 @@ class Checker:
     def x_BlockExpr(self, e, expected, stmt):
         return self.check_block(e.block, value_needed=True, expected=expected)
 
+    def x_ObjectExpr(self, e, expected, stmt):
+        info = self.classes.get(e.decl.name)
+        if info is None:
+            return ERROR
+        e.info = info
+        if getattr(info, "anon_done", False):
+            e.caps = info.anon_caps
+            return ClassTy(info)
+        names = []
+
+        def go(n):
+            if isinstance(n, list):
+                for x in n:
+                    go(x)
+                return
+            if isinstance(n, A.Name):
+                if n.name not in names:
+                    names.append(n.name)
+                return
+            if isinstance(n, (A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                for k, v in vars(n).items():
+                    if k != "loc" and isinstance(v, (list, A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                        go(v)
+        go(e.decl.members)
+        go(e.decl.base_args)
+        caps = []
+        for n in names:
+            if info.find_field(n) is not None or info.find_method(n) is not None:
+                continue
+            v = self.scope.lookup(n)
+            if v is None or v.kind in ("global", "localfun"):
+                continue
+            if getattr(v, "fn_closure", None):
+                self.err(f"an object can't keep '{n}', a function that is only borrowed here", e.loc)
+                continue
+            t = v.ty
+            if isinstance(t, RefTy):
+                if is_cheap(t.inner):
+                    t = t.inner
+                else:
+                    self.err(f"'{n}' is borrowed, so an object can't keep it; make a copy first: val {n}2 = {n}.copy()", e.loc)
+                    continue
+            caps.append((n, v, t))
+        info.anon_done = True
+        info.anon_caps = caps
+        for n, v, t in caps:
+            info.ctor_params.append(ParamInfo(n, t, None))
+            info.fields[n] = FieldInfo(n, t, False, info, None, True, "private", e.loc)
+        e.caps = caps
+        return ClassTy(info)
+
     def x_FunRef(self, e, expected, stmt):
         v = self.scope.lookup(e.name)
         f = v.fun if (v is not None and v.kind == "localfun") else self.funs.get(e.name)

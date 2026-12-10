@@ -375,3 +375,8 @@ class Destructure(Stmt):
 class TypeAlias(Node):
     name: str
     target: "TypeRef"
+
+
+@dataclass(eq=False)
+class ObjectExpr(Expr):
+    decl: "ClassDecl"
