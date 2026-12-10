@@ -362,3 +362,10 @@ class Program(Node):
 @dataclass(eq=False)
 class LocalFun(Stmt):
     decl: "FunDecl"
+
+
+@dataclass(eq=False)
+class Destructure(Stmt):
+    names: list                     # list[str]; "_" skips a component
+    init: "Expr"
+    mutable: bool

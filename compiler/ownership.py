@@ -76,6 +76,9 @@ class Ownership:
                     self.loop_vars[-1].add(v)
                 if self.in_lambda:
                     self.lambda_vars[-1].add(v)
+        elif isinstance(s, A.Destructure):
+            for part in getattr(s, "parts", []):
+                self.stmt(part, st)
         elif isinstance(s, A.ExprStmt):
             self.expr(s.expr, st, move=False)
         elif isinstance(s, A.Assign):

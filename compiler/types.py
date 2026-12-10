@@ -91,6 +91,16 @@ class ListTy(Ty):
         return f"List<{self.elem}>"
 
 
+class SetTy(ListTy):
+    """Set<T>: unique elements in insertion order. Reads like a List (map, filter, for, in ...)."""
+
+    def key(self):
+        return ("set", self.elem.key())
+
+    def __str__(self):
+        return f"Set<{self.elem}>"
+
+
 class MapTy(Ty):
     def __init__(self, k, v):
         self.k = k

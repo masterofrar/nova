@@ -1,0 +1,28 @@
+// Pair/Triple, `to`, destructuring declarations and loops, map iteration
+data class Point(val x: Int, val y: Int)
+data class Person(val name: String, val tags: List<String>)
+fun divmod(a: Int, b: Int): Pair<Int, Int> = Pair(a / b, a % b)
+fun main() {
+    val p = 3 to "three"
+    println(p)
+    println("${p.first} ${p.second}")
+    val (q, r) = divmod(17, 5)
+    println("$q $r")
+    val (x, y) = Point(4, 7)
+    println(x + y)
+    val (name, tags) = Person("Ada", ["math", "code"])
+    println("$name ${tags.size}")
+    val (a, _, c) = [10, 20, 30]
+    println(a + c)
+    val pts = [Point(1, 2), Point(3, 4)]
+    for ((px, py) in pts) println("$px,$py")
+    val ages = Map<String, Int>()
+    ages.put("ann", 31)
+    ages.put("bob", 27)
+    for ((k, v) in ages) println("$k is $v")
+    val pairs = ["a" to 1, "b" to 2]
+    for ((s, n) in pairs) println("$s$n")
+    val t = Triple(1, "x", true)
+    println(t)
+    println(Pair(1, 2) == Pair(1, 2))
+}

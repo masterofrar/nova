@@ -272,6 +272,7 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
     pub fn keys(&self) -> Vec<K> { self.keys.clone() }
     pub fn values(&self) -> Vec<V> { self.vals.clone() }
     pub fn get_or_default(&self, k: &K, d: V) -> V { self.get(k).cloned().unwrap_or(d) }
+    pub fn iter_pairs(&self) -> impl Iterator<Item = (&K, &V)> { self.keys.iter().zip(self.vals.iter()) }
 }
 impl<K: Show, V: Show> Show for NMap<K, V> {
     fn show(&self) -> String {
@@ -281,6 +282,59 @@ impl<K: Show, V: Show> Show for NMap<K, V> {
 }
 impl<K: PartialEq, V: PartialEq> PartialEq for NMap<K, V> {
     fn eq(&self, o: &Self) -> bool { self.keys == o.keys && self.vals == o.vals }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
+    pub fn from_pairs(v: Vec<(K, V)>) -> Self { let mut m = NMap::new(); for (k, x) in v { m.put(k, x); } m }
+}
+
+/// Nova `Set<T>`: unique elements, kept in insertion order (like Kotlin's setOf).
+#[derive(Clone)]
+pub struct NSet<T> { items: Vec<T>, idx: std::collections::HashMap<T, usize> }
+
+impl<T: Clone + Eq + std::hash::Hash> NSet<T> {
+    pub fn new() -> Self { NSet { items: Vec::new(), idx: std::collections::HashMap::new() } }
+    pub fn from_vec(v: Vec<T>) -> Self { let mut s = NSet::new(); for x in v { s.add(x); } s }
+    pub fn add(&mut self, x: T) -> bool {
+        if self.idx.contains_key(&x) { return false; }
+        self.idx.insert(x.clone(), self.items.len());
+        self.items.push(x);
+        true
+    }
+    pub fn add_all(&mut self, v: &[T]) { for x in v { self.add(x.clone()); } }
+    pub fn contains(&self, x: &T) -> bool { self.idx.contains_key(x) }
+    pub fn remove(&mut self, x: &T) -> bool {
+        match self.idx.remove(x) {
+            Some(i) => {
+                self.items.remove(i);
+                for j in self.idx.values_mut() { if *j > i { *j -= 1 } }
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn clear(&mut self) { self.items.clear(); self.idx.clear(); }
+    pub fn size(&self) -> i64 { self.items.len() as i64 }
+    pub fn to_vec(&self) -> Vec<T> { self.items.clone() }
+    pub fn union(&self, o: &[T]) -> NSet<T> { let mut s = self.clone(); s.add_all(o); s }
+    pub fn intersect(&self, o: &[T]) -> NSet<T> {
+        let other: std::collections::HashSet<&T> = o.iter().collect();
+        NSet::from_vec(self.items.iter().filter(|x| other.contains(x)).cloned().collect())
+    }
+    pub fn subtract(&self, o: &[T]) -> NSet<T> {
+        let other: std::collections::HashSet<&T> = o.iter().collect();
+        NSet::from_vec(self.items.iter().filter(|x| !other.contains(x)).cloned().collect())
+    }
+}
+impl<T> std::ops::Deref for NSet<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.items } }
+impl<T: Show> Show for NSet<T> {
+    fn show(&self) -> String {
+        let parts: Vec<String> = self.items.iter().map(|x| x.show()).collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+impl<T: Eq + std::hash::Hash> PartialEq for NSet<T> {
+    fn eq(&self, o: &Self) -> bool { self.items.len() == o.items.len() && self.items.iter().all(|x| o.idx.contains_key(x)) }
 }
 
 // ---------------------------------------------------------------- list helpers (closures take &T)

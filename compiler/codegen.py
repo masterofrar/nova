@@ -188,6 +188,8 @@ class Gen:
             return f"::std::boxed::Box<{name}>" if info.boxed else name
         if isinstance(t, (EnumTy, UnionTy)):
             return t.info.name
+        if isinstance(t, SetTy):
+            return f"NSet<{self.rty(t.elem)}>"
         if isinstance(t, ListTy):
             return f"Vec<{self.rty(t.elem)}>"
         if isinstance(t, MapTy):
@@ -413,6 +415,8 @@ class Gen:
             derives += ", PartialEq"
         if getattr(info, "value_copy", False):
             derives += ", Copy"
+        if (info.is_data or "value" in info.modifiers) and self.c.class_hashable(info):
+            derives += ", Eq, Hash"
         # struct
         self.emit(f"#[derive({derives})]")
         self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
@@ -780,6 +784,10 @@ class Gen:
         self.emit(pad + self.marker(s.loc))
         if isinstance(s, A.LocalFun):
             return      # hoisted to the top level
+        if isinstance(s, A.Destructure):
+            for part in getattr(s, "parts", []):
+                self.gen_stmt(part, indent)
+            return
         if isinstance(s, A.VarDecl):
             t = s.decl_ty
             name = rid(s.name)
@@ -843,6 +851,16 @@ class Gen:
 
     def gen_for(self, s, pad, indent):
         lbl = f"'{s.label}: " if s.label else ""
+        if s.iter_kind == "map":
+            self.emit(f"{pad}{lbl}for (__k, __v) in ({self.place(s.iterable)}).iter_pairs() {{")
+            if s.key_info is not None:
+                self.emit(f"{pad}    let {self.var_code(s.key_info)} = __k.clone();")
+            if s.val_info is not None:
+                vt = s.val_info.ty
+                self.emit(f"{pad}    let {self.var_code(s.val_info)} = " + ("__v;" if isinstance(vt, RefTy) else "__v.clone();"))
+            self.gen_block_stmts(s.body, indent + 1)
+            self.emit(f"{pad}}}")
+            return
         var = rid(s.var)
         if s.iter_kind == "range":
             it = f"({self.gen(s.iterable)})"
@@ -1828,6 +1846,26 @@ class Gen:
                 return f"Vec::<{self.rty(elem)}>::new()"
             items = [self.coerce(self.gen(a.value), a.value.ty, elem) for a in args]
             return f"vec![{', '.join(items)}]"
+        if name in ("setOf", "mutableSetOf", "hashSetOf", "emptySet", "Set"):
+            elem = e.elem_ty
+            if not args:
+                return f"NSet::<{self.rty(elem)}>::new()"
+            items = [self.coerce(self.gen(a.value), a.value.ty, elem) for a in args]
+            return f"NSet::from_vec(vec![{', '.join(items)}])"
+        if name in ("mapOf", "mutableMapOf", "hashMapOf", "emptyMap"):
+            kt, vt = e.key_ty, e.val_ty
+            if not args:
+                return f"NMap::<{self.rty(kt)}, {self.rty(vt)}>::new()"
+            items = []
+            for a in args:
+                v = a.value
+                if isinstance(v, A.Call) and isinstance(v.callee, A.Name) and v.callee.name == "Pair" \
+                        and len(v.args) == 2 and getattr(v, "kind", None) == "ctor":
+                    k0, v0 = v.args[0].value, v.args[1].value
+                    items.append(f"({self.coerce(self.gen(k0), k0.ty, kt)}, {self.coerce(self.gen(v0), v0.ty, vt)})")
+                else:
+                    items.append(f"{{ let __p = {self.gen(v)}; (__p.first, __p.second) }}")
+            return f"NMap::from_pairs(vec![{', '.join(items)}])"
         if name in ("emptyList", "List"):
             return f"Vec::<{self.rty(e.elem_ty)}>::new()"
         if name == "Map":
@@ -1913,6 +1951,27 @@ class Gen:
             return f"{{ let __x = {arg}; let mut __f = {lam}; if __f(__x.clone()) {{ Some(__x) }} else {{ None }} }}"
         if name == "toString":
             return f"Str::from(show(&{r}))"
+        if name.startswith("set_") or name == "list_toSet":
+            el = bt.elem
+            op = name[4:]
+            if name == "list_toSet":
+                return f"NSet::from_vec({r}.to_vec())"
+            if op == "add":
+                return f"{self.place_mut(e.recv)}.add({self.coerce(a(0), args[0].value.ty, el)})"
+            if op == "remove":
+                return f"{self.place_mut(e.recv)}.remove({aref(0)})"
+            if op == "contains":
+                return f"{r}.contains({aref(0)})"
+            if op == "addAll":
+                return f"{self.place_mut(e.recv)}.add_all(&{self.place(args[0].value)})"
+            if op in ("union", "intersect", "subtract"):
+                return f"{r}.{op}(&{self.place(args[0].value)})"
+            if op == "toList":
+                return f"{r}.to_vec()"
+            if op == "copy":
+                return f"{r}.clone()"
+            if op == "clear":
+                return f"{self.place_mut(e.recv)}.clear()"
         if name == "copy":
             return f"{r}.clone()"
         if name == "ordinal":

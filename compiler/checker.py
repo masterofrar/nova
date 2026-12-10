@@ -53,10 +53,11 @@ class FunCtx:
 BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
-                "Shared", "Channel", "AtomicInt", "select"}
+                "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
+                "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set"}
 
 
-RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Shared", "Channel", "Task", "Thread",
+RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
                   "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any",
                   # names the generated Rust relies on
                   "Show", "Str", "NMap", "Vec", "Option", "Some", "None", "Ok", "Err", "Rc", "Arc", "Self",
@@ -250,6 +251,13 @@ class Checker:
                 t = ListTy(ERROR)
             else:
                 t = ListTy(self.resolve_type(tr.args[0], tvars))
+        elif tr.name in ("Set", "MutableSet", "HashSet", "LinkedHashSet"):
+            if len(tr.args) != 1:
+                self.err("Set needs one type argument, e.g. Set<String>", tr.loc)
+                t = SetTy(ERROR)
+            else:
+                t = SetTy(self.resolve_type(tr.args[0], tvars))
+                self.check_key_type(t.elem, tr.loc, "set elements")
         elif tr.name in ("Map", "MutableMap", "HashMap"):
             if len(tr.args) != 2:
                 self.err("Map needs two type arguments, e.g. Map<String, Int>", tr.loc)
@@ -1057,6 +1065,8 @@ class Checker:
             self.check_assign(s)
         elif isinstance(s, A.LocalFun):
             self.check_local_fun(s)
+        elif isinstance(s, A.Destructure):
+            self.check_destructure(s)
         elif isinstance(s, A.Return):
             ctx = self.ctx
             if ctx.is_lambda:
@@ -1284,12 +1294,84 @@ class Checker:
             if v is not None and isinstance(v.ty, RefTy) and not v.ty.mut:
                 self.err(f"'{v.name}' is borrowed read-only; take it as `mut ref` to change it", loc)
 
+    def component_names(self, t, n, loc):
+        """Accessors for destructuring a value of type t into n parts, or None."""
+        t = strip_ref(t)
+        if t is ERROR:
+            return None
+        if isinstance(t, ClassTy) and t.info.is_data:
+            comps = [p.name for p in t.info.ctor_params]
+            if n > len(comps):
+                self.err(f"{t.info.name} has only {len(comps)} properties to destructure, not {n}", loc)
+                return None
+            return comps
+        if isinstance(t, ListTy):
+            return list(range(n))
+        self.err(f"can't destructure a {t}; destructuring works on data classes, Pair, Triple and lists", loc)
+        return None
+
+    def hashable(self, t, seen=None):
+        t = strip_ref(t)
+        if t in (INT, STRING, CHAR, BOOL, ERROR) or isinstance(t, (EnumTy, TVar)):
+            return True
+        if isinstance(t, NullableTy):
+            return self.hashable(t.inner)
+        if isinstance(t, ListTy) and not isinstance(t, SetTy):
+            return self.hashable(t.elem)
+        if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers):
+            return self.class_hashable(t.info) and all(self.hashable(a) for a in t.args)
+        return False
+
+    def class_hashable(self, info):
+        if getattr(info, "hash_ok", None) is None:
+            info.hash_ok = True     # assume while checking (recursive types)
+            info.hash_ok = (info.is_data or "value" in info.modifiers) and not info.polymorphic and \
+                all(f.ty is not None and self.hashable(f.ty) for f in info.fields.values() if f.stored)
+        return info.hash_ok
+
+    def check_key_type(self, t, loc, what):
+        if not self.hashable(t):
+            self.err(f"{what} must be Int, String, Char, Bool, an enum, or a data/value class made of those (not {t})", loc)
+
+    def check_destructure(self, s):
+        self.destructures = getattr(self, "destructures", 0) + 1
+        tmp = f"__d{self.destructures}"
+        tdecl = A.VarDecl(s.loc, tmp, None, s.init, False)
+        self.check_var_decl(tdecl)
+        parts = [tdecl]
+        comps = self.component_names(tdecl.decl_ty, len(s.names), s.loc)
+        seen = set()
+        for i, name in enumerate(s.names):
+            if name == "_" or comps is None:
+                continue
+            if name in seen:
+                self.err(f"'{name}' appears twice", s.loc)
+            seen.add(name)
+            src = A.Name(s.loc, tmp)
+            if isinstance(comps[i], int):
+                init = A.Index(s.loc, src, A.IntLit(s.loc, comps[i]))
+            else:
+                init = A.Member(s.loc, src, comps[i])
+            vd = A.VarDecl(s.loc, name, None, init, s.mutable)
+            self.check_var_decl(vd)
+            parts.append(vd)
+        s.parts = parts
+
     def check_for(self, s: A.For):
-        if s.index_var and isinstance(s.iterable, A.Call) and isinstance(s.iterable.callee, A.Member) \
+        names = getattr(s, "names", None)
+        if names and len(names) == 2 and isinstance(s.iterable, A.Call) and isinstance(s.iterable.callee, A.Member) \
                 and s.iterable.callee.name == "withIndex" and not s.iterable.args:
             s.iterable = s.iterable.callee.obj
-        elif s.index_var:
-            self.err("write `for ((i, x) in list.withIndex())` to get indexes", s.iterable.loc)
+        elif names:
+            # for ((a, b) in xs) == for (__e in xs) { val (a, b) = __e ... }
+            itt = strip_ref(self.check_expr(s.iterable))
+            if isinstance(itt, MapTy) and len(names) == 2:
+                return self.check_map_for(s, itt, names)
+            self.destructures = getattr(self, "destructures", 0) + 1
+            ev = f"__e{self.destructures}"
+            s.var, s.index_var = ev, None
+            s.body.stmts.insert(0, A.Destructure(s.loc, names, A.Name(s.loc, ev), False))
+            s.names = None
         it = strip_ref(self.check_expr(s.iterable))
         if it is RANGE:
             elem = INT
@@ -1298,7 +1380,8 @@ class Checker:
             elem = it.elem if is_cheap(it.elem) else RefTy(it.elem)
             s.iter_kind = "list"
         elif isinstance(it, MapTy):
-            self.err("iterate a map with `for (k in m.keys)` or `for (v in m.values)`", s.iterable.loc)
+            self.err("iterate a map with `for ((k, v) in m)`, `for (k in m.keys)` or `for (v in m.values)`",
+                     s.iterable.loc)
             elem = ERROR
             s.iter_kind = "list"
         elif it is STRING:
@@ -1321,6 +1404,23 @@ class Checker:
         s.var_info.decl_loc = s.loc
         s.var_info.box_ref = isinstance(elem, RefTy)
         s.elem_ty = elem
+        self.ctx.loops += 1
+        self.ctx.labels.append(s.label)
+        self.check_block(s.body)
+        self.ctx.labels.pop()
+        self.ctx.loops -= 1
+        self.pop_scope()
+
+    def check_map_for(self, s, mt, names):
+        s.iter_kind = "map"
+        self.push_scope()
+        kt = mt.k
+        vt = mt.v if is_cheap(mt.v) else RefTy(mt.v)
+        s.key_info = self.scope.define(VarInfo(names[0], kt, False)) if names[0] != "_" else None
+        s.val_info = self.scope.define(VarInfo(names[1], vt, False)) if names[1] != "_" else None
+        if s.val_info is not None:
+            s.val_info.box_ref = isinstance(vt, RefTy)
+        s.var_info = None
         self.ctx.loops += 1
         self.ctx.labels.append(s.label)
         self.check_block(s.body)
@@ -1363,6 +1463,8 @@ class Checker:
             if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
                 return True
         if isinstance(src, ListTy) and isinstance(dst, ListTy):
+            if isinstance(src, SetTy) != isinstance(dst, SetTy):
+                return False
             return src.elem == dst.elem or src.elem is NOTHING
         if isinstance(src, FnTy) and isinstance(dst, FnTy):
             return len(src.params) == len(dst.params) and self.assignable(src.ret, dst.ret)
@@ -2360,6 +2462,10 @@ class Checker:
                 return ERROR
             e.kind = "operator"
             return self.operator_call(e, m, e.obj, [A.Arg(e.index)], e.loc)
+        if isinstance(ot, SetTy):
+            self.err("a Set has no positions; use `x in set`, or set.toList()[i]", e.loc)
+            self.check_expr(e.index)
+            return ERROR
         if isinstance(ot, ListTy):
             self.check_expr(e.index, INT)
             self.expect_type(e.index, INT)
@@ -2503,6 +2609,14 @@ class Checker:
         return ERROR
 
     def check_method_call(self, e, c: A.Member, expected):
+        r = self.check_method_call_inner(e, c, expected)
+        if getattr(e, "infix", False):
+            f = getattr(e, "fun", None)
+            if isinstance(f, FunInfo) and f.decl is not None and "infix" not in f.modifiers:
+                self.err(f"'{c.name}' is used as an infix operator; declare it `infix fun {c.name}`", e.loc)
+        return r
+
+    def check_method_call_inner(self, e, c: A.Member, expected):
         if isinstance(c.obj, A.Super):
             cls = self.ctx.cls
             if cls is None or cls.base is None:
@@ -2712,7 +2826,7 @@ class Checker:
         if isinstance(t, TVar):
             return s.get(t.name, t)
         if isinstance(t, ListTy):
-            return ListTy(self.subst(t.elem, s))
+            return type(t)(self.subst(t.elem, s))
         if isinstance(t, MapTy):
             return MapTy(self.subst(t.k, s), self.subst(t.v, s))
         if isinstance(t, NullableTy):
@@ -3029,8 +3143,54 @@ class Checker:
                 return ERROR
             k = self.rt(e.type_args[0])
             v = self.rt(e.type_args[1])
-            if not is_cheap(k):
-                self.err("map keys must be simple values (Int, String, Char, Bool or an enum)", e.loc)
+            self.check_key_type(k, e.loc, "map keys")
+            return MapTy(k, v)
+        if name in ("setOf", "mutableSetOf", "hashSetOf", "emptySet", "Set"):
+            et = strip_ref(expected)
+            exp_elem = et.elem if isinstance(et, SetTy) else None
+            if e.type_args:
+                exp_elem = self.rt(e.type_args[0])
+            if name in ("emptySet", "Set") and args:
+                self.err(f"{name}() takes no arguments; use setOf(a, b, ...)", e.loc)
+            t = None
+            for a in args:
+                at = self.check_expr(a.value, exp_elem)
+                if exp_elem is not None:
+                    self.expect_assignable(a.value, exp_elem)
+                else:
+                    t = at if t is None else self.join(t, at, a.value.loc)
+            elem = exp_elem if exp_elem is not None else (strip_ref(t) if t is not None else None)
+            if elem is None:
+                self.err(f"can't infer the element type; write {name}<Int>()", e.loc)
+                elem = ERROR
+            self.check_key_type(elem, e.loc, "set elements")
+            e.elem_ty = elem
+            return SetTy(elem)
+        if name in ("mapOf", "mutableMapOf", "hashMapOf", "emptyMap"):
+            et = strip_ref(expected)
+            k = et.k if isinstance(et, MapTy) else None
+            v = et.v if isinstance(et, MapTy) else None
+            if len(e.type_args) == 2:
+                k, v = self.rt(e.type_args[0]), self.rt(e.type_args[1])
+            if name == "emptyMap" and args:
+                self.err("emptyMap() takes no arguments; use mapOf(k to v, ...)", e.loc)
+            pair = self.classes.get("Pair")
+            for a in args:
+                exp = ClassTy(pair, [k, v]) if (k is not None and v is not None) else None
+                at = strip_ref(self.check_expr(a.value, exp))
+                if not (isinstance(at, ClassTy) and at.info is pair):
+                    if at is not ERROR:
+                        self.err(f"{name} takes pairs: {name}(\"a\" to 1, \"b\" to 2)", a.value.loc)
+                    continue
+                ak, av = at.args
+                k = ak if k is None else self.join(k, ak, a.value.loc)
+                v = av if v is None else self.join(v, av, a.value.loc)
+            if k is None or v is None:
+                self.err(f"can't infer the key and value types; write {name}<String, Int>()", e.loc)
+                k, v = k or ERROR, v or ERROR
+            k, v = strip_ref(k), strip_ref(v)
+            self.check_key_type(k, e.loc, "map keys")
+            e.key_ty, e.val_ty = k, v
             return MapTy(k, v)
         if name in ("panic", "TODO"):
             if name == "panic":
@@ -3397,6 +3557,52 @@ class Checker:
             if name == "orEmpty" and bt.inner is STRING:
                 want(0)
                 return STRING
+        if isinstance(bt, SetTy):
+            el = bt.elem
+            if name in ("add", "remove", "contains"):
+                if want(1):
+                    arg(0, el)
+                    if name != "contains":
+                        self.check_mutable_arg(e.recv)
+                e.builtin = "set_" + name
+                return BOOL
+            if name == "addAll":
+                if want(1):
+                    t = strip_ref(self.check_expr(args[0].value))
+                    if not (isinstance(t, ListTy) and self.assignable(t.elem, el)) and t is not ERROR:
+                        self.err(f"addAll needs a List or Set of {el}", args[0].value.loc)
+                    self.check_mutable_arg(e.recv)
+                e.builtin = "set_addAll"
+                return UNIT
+            if name in ("union", "intersect", "subtract"):
+                if want(1):
+                    t = strip_ref(self.check_expr(args[0].value))
+                    if not (isinstance(t, ListTy) and self.assignable(t.elem, el)) and t is not ERROR:
+                        self.err(f"{name} needs a List or Set of {el}", args[0].value.loc)
+                e.builtin = "set_" + name
+                return SetTy(el)
+            if name in ("toList", "toMutableList"):
+                want(0)
+                e.builtin = "set_toList"
+                return ListTy(el)
+            if name in ("toSet", "toMutableSet", "copy"):
+                want(0)
+                e.builtin = "set_copy"
+                return SetTy(el)
+            if name == "clear":
+                want(0)
+                self.check_mutable_arg(e.recv)
+                e.builtin = "set_clear"
+                return UNIT
+            if name in ("add", "addAll", "insert", "removeAt", "removeLast", "set", "sort", "sortBy",
+                        "reverse", "shuffle", "first", "last", "indexOf", "lastIndexOf", "removeIf", "subList"):
+                self.err(f"Set has no method '{name}'", e.loc)
+                return ERROR
+        if isinstance(bt, ListTy) and not isinstance(bt, SetTy) and name in ("toSet", "toMutableSet"):
+            want(0)
+            self.check_key_type(bt.elem, e.loc, "set elements")
+            e.builtin = "list_toSet"
+            return SetTy(bt.elem)
         if isinstance(bt, ListTy):
             el = bt.elem
             lp = el if is_cheap(el) else RefTy(el)

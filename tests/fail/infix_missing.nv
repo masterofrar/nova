@@ -1,0 +1,3 @@
+// expect: declare it `infix fun plusOne`
+class C { fun plusOne(x: Int): Int = x + 1 }
+fun main() { println(C() plusOne 2) }

@@ -91,6 +91,8 @@ def collect(checker):
             add(n.loc, 3, f"{'var' if v.mutable else 'val'} {v.name}: {v.ty}", n.loc)
 
     for d in checker.prog.decls:
+        if d.loc.file == "<prelude>":
+            continue
         checker.walk(d, visit)
         if isinstance(d, A.FunDecl) and getattr(d, "info", None) is not None:
             add(d.loc, 3, fun_sig(d.info), d.loc)
@@ -103,6 +105,8 @@ def outline(checker):
     """Top-level declarations and class members, for the editor's outline view."""
     items = []
     for d in checker.prog.decls:
+        if d.loc.file == "<prelude>":
+            continue
         if isinstance(d, A.FunDecl):
             items.append({"name": d.name, "kind": "function", "line": d.loc.line, "col": d.loc.col, "children": []})
         elif isinstance(d, A.ClassDecl):

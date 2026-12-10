@@ -107,8 +107,12 @@ class Parser:
             self.error(f"expected '{s}' but found {self.describe(t)}")
         return self.next()
 
+    SOFT_KEYWORDS = {"step", "until", "downTo", "union"}
+
     def expect_ident(self, what="a name"):
         t = self.peek()
+        if t.kind == "KEYWORD" and t.value in self.SOFT_KEYWORDS:
+            return self.next()     # soft keywords work as ordinary names
         if t.kind != "IDENT":
             self.error(f"expected {what} but found {self.describe(t)}")
         return self.next()
@@ -167,10 +171,10 @@ class Parser:
                 self.next()
                 mods.add("value")
                 continue
-            if t.kind == "IDENT" and t.value in ("async", "operator"):
+            if t.kind == "IDENT" and t.value in ("async", "operator", "infix"):
                 nxt = self.peek(1)
                 if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
-                        (nxt.kind == "IDENT" and nxt.value in ("async", "operator")):
+                        (nxt.kind == "IDENT" and nxt.value in ("async", "operator", "infix")):
                     self.next()
                     mods.add(t.value)
                     continue
@@ -523,6 +527,18 @@ class Parser:
 
     def parse_var_decl(self):
         kw = self.next()
+        if self.at_sym("("):
+            # val (a, b) = expr
+            self.next()
+            names = []
+            while True:
+                names.append(self.expect_ident("a name (or _)").value)
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym(")")
+            self.expect_sym("=")
+            self.skip_nl_if_ignoring()
+            return A.Destructure(kw.loc, names, self.parse_expr(), kw.value == "var")
         name = self.expect_ident("a variable name")
         ty = None
         if self.accept_sym(":"):
@@ -587,12 +603,16 @@ class Parser:
             self.expect_sym("(")
             self.push_nl(True)
             idx = None
+            names = None
             if self.at_sym("("):
                 self.next()
-                idx = self.expect_ident().value
-                self.expect_sym(",")
-                var = self.expect_ident().value
+                names = [self.expect_ident("a name (or _)").value]
+                while self.accept_sym(","):
+                    names.append(self.expect_ident("a name (or _)").value)
                 self.expect_sym(")")
+                if len(names) < 2:
+                    self.error("destructuring needs at least two names, e.g. for ((k, v) in map)", t)
+                idx, var = names[0], names[1]
             else:
                 var = self.expect_ident("a loop variable").value
             self.expect_kw("in")
@@ -600,7 +620,9 @@ class Parser:
             self.expect_sym(")")
             self.pop_nl()
             body = self.parse_body()
-            return A.For(t.loc, var, it, body, label, idx)
+            f = A.For(t.loc, var, it, body, label, idx)
+            f.names = names
+            return f
         e = self.parse_expr()
         nt = self.peek()
         if nt.kind == "SYM" and nt.value in ASSIGN_OPS:
@@ -704,6 +726,17 @@ class Parser:
             elif t.is_kw("step") and isinstance(left, A.RangeExpr):
                 self.take_infix()
                 left.step = self.parse_range()
+            elif t.kind == "IDENT" and self.raw() is t:
+                # infix call: `a to b`, `x shl 2`, `v dot w`  ==  a.to(b)
+                self.next()
+                self.skip_nl_if_ignoring()
+                right = self.parse_range()
+                if t.value == "to":
+                    left = A.Call(t.loc, A.Name(t.loc, "Pair"), [A.Arg(left), A.Arg(right)])
+                else:
+                    call = A.Call(t.loc, A.Member(t.loc, left, t.value), [A.Arg(right)])
+                    call.infix = True
+                    left = call
             else:
                 return left
 
@@ -790,7 +823,7 @@ class Parser:
                 self.take_infix()
                 self.skip_nl()
                 nt = self.peek()
-                if nt.kind == "IDENT" or (nt.kind == "KEYWORD" and nt.value in ("step", "until", "downTo", "data")):
+                if nt.kind in ("IDENT", "KEYWORD"):
                     name = self.next()
                 else:
                     self.error(f"expected a member name after '{t.value}'")
@@ -943,6 +976,9 @@ class Parser:
                         sub.error("unexpected text inside ${...}")
                     parts.append(e)
             return A.Template(t.loc, parts)
+        if k == "KEYWORD" and t.value in self.SOFT_KEYWORDS and t.value != "union":
+            self.next()
+            return A.Name(t.loc, t.value)
         if k == "IDENT":
             self.next()
             return A.Name(t.loc, t.value)
@@ -1054,6 +1090,26 @@ class Parser:
         return A.WhenExpr(t.loc, subject, branches)
 
 
-def parse(src: str, file: str = "<input>"):
+PRELUDE = """
+data class Pair<A, B>(val first: A, val second: B) {
+    override fun toString(): String = "($first, $second)"
+}
+data class Triple<A, B, C>(val first: A, val second: B, val third: C) {
+    override fun toString(): String = "($first, $second, $third)"
+}
+"""
+
+_prelude_cache = None
+
+
+def parse(src: str, file: str = "<input>", prelude=True):
+    global _prelude_cache
     p = Parser(tokenize(src, file))
-    return p.parse_program()
+    prog = p.parse_program()
+    if prelude:
+        if _prelude_cache is None:
+            _prelude_cache = Parser(tokenize(PRELUDE, "<prelude>")).parse_program().decls
+        import copy
+        mine = {getattr(d, "name", None) for d in prog.decls}
+        prog.decls = [d for d in copy.deepcopy(_prelude_cache) if d.name not in mine] + prog.decls
+    return prog
