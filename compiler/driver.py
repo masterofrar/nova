@@ -126,10 +126,31 @@ def friendly(msg):
     return msg, None
 
 
+def find_cargo():
+    """cargo on PATH, or in rustup's usual folder (PATH may not be refreshed yet after installing)."""
+    c = shutil.which("cargo")
+    if c:
+        return c
+    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    for name in ("cargo.exe", "cargo"):
+        cand = os.path.join(home, "bin", name)
+        if os.path.isfile(cand):
+            return cand
+    print("nova: Rust is not installed (Nova needs Rust's `cargo` tool to build programs).\n"
+          "  Install it from https://rustup.rs", file=sys.stderr)
+    if os.name == "nt":
+        print("  On Windows: download and run rustup-init.exe, press Enter to accept the defaults,\n"
+              "  and say yes when it offers to install the Visual Studio C++ Build Tools.\n"
+              "  Or double-click setup-windows.bat in the nova folder, which does all of this.", file=sys.stderr)
+    print("  Then close this window, open a new one, and try again.", file=sys.stderr)
+    sys.exit(1)
+
+
 def cargo_build(path, rust, release=False, quiet=True):
+    cargo = find_cargo()
     d, pkg = write_crate(path, rust, release)
     target = os.path.join(BUILD_ROOT, "target")
-    cmd = ["cargo", "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
+    cmd = [cargo, "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release:
         cmd.append("--release")
     env = dict(os.environ, CARGO_TARGET_DIR=target)
