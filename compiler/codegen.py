@@ -908,6 +908,8 @@ class Gen:
         if k == "var":
             v = e.var
             code = self.var_code(v)
+            if v.kind == "global" and mode == "value" and not is_cheap(v.ty) and not isinstance(v.ty, RefTy):
+                return f"({code}).clone()"      # constants are read-only: hand out a copy
             return self.read(code, v.ty, mode)
         if k == "field":
             f = e.field
@@ -919,6 +921,8 @@ class Gen:
                 return f"std::mem::take(&mut {self.place_mut(e)})"
             code = self.field_access("this", e.this_ty.info if isinstance(e.this_ty, ClassTy) else None, f, False,
                                      this_obj=True)
+            if getattr(e, "auto_copy", False):
+                return f"({code}).clone()"
             if isinstance(e.ty, RefTy) and not isinstance(f.ty, RefTy):
                 return code if mode == "place" else f"&({code})"
             return self.read(code, e.ty if e.ty is not None else f.ty, mode)
@@ -978,7 +982,10 @@ class Gen:
         if k == "await":
             return f"({self.gen(e.obj)}).await_()"
         if k == "static_val":
-            return self.read(self.var_code(e.static_var), e.static_var.ty, mode)
+            v = e.static_var
+            if mode == "value" and not is_cheap(v.ty) and not isinstance(v.ty, RefTy):
+                return f"({self.var_code(v)}).clone()"
+            return self.read(self.var_code(v), v.ty, mode)
         if k == "builtin_prop":
             obj = self.place(e.obj)
             bt = e.obj_ty

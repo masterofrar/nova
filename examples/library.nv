@@ -1,0 +1,78 @@
+// Object-oriented Nova: interfaces, abstract classes, inheritance, generic classes,
+// properties, operators, static members and overloading, all in one small program.
+
+interface Priced {
+    val price: Money
+}
+
+data class Money(val cents: Int) {
+    operator fun plus(o: Money): Money = Money(cents + o.cents)
+    operator fun times(n: Int): Money = Money(cents * n)
+    operator fun compareTo(o: Money): Int = cents - o.cents
+    override fun toString(): String = "$${cents / 100}.${(cents % 100).toString().padStart(2).replace(" ", "0")}"
+    companion {
+        val ZERO = Money(0)
+        fun of(dollars: Int): Money = Money(dollars * 100)
+        fun of(dollars: Int, cents: Int): Money = Money(dollars * 100 + cents)
+    }
+}
+
+abstract class Item(val title: String, override val price: Money) : Priced {
+    abstract val kind: String
+    open fun summary(): String = "$kind \"$title\" for $price"
+}
+
+class Book(title: String, price: Money, val author: String) : Item(title, price) {
+    override val kind: String get() = "Book"
+    override fun summary(): String = super.summary() + " by $author"
+}
+
+class Film(title: String, price: Money, val minutes: Int) : Item(title, price) {
+    override val kind = "Film"
+    val hours: Float get() = minutes.toFloat() / 60.0
+}
+
+// a generic container with a computed property
+class Shelf<T>(val name: String) {
+    val items: List<T> = []
+    mut fun add(item: T) { items.add(item) }
+    val count: Int get() = items.size
+}
+
+class Cart {
+    val lines: List<Item> = []
+    var discountPercent = 0
+        set(value) { field = value.coerceIn(0, 50) }
+
+    mut fun add(item: Item) { lines.add(item) }
+    mut fun add(item: Item, copies: Int) { repeat(copies) { lines.add(item.copy()) } }
+
+    val subtotal: Money get() = fold()
+    val total: Money get() = Money(subtotal.cents * (100 - discountPercent) / 100)
+
+    private fun fold(): Money {
+        var sum = Money.ZERO
+        for (i in lines) sum += i.price
+        return sum
+    }
+}
+
+fun main() {
+    val dune = Book("Dune", Money.of(9, 99), "Frank Herbert")
+    val matrix = Film("The Matrix", Money.of(12), 136)
+    println(dune.summary())
+    println("${matrix.summary()}, ${matrix.hours} hours")
+
+    var cart = Cart()
+    cart.add(dune)
+    cart.add(matrix, 2)
+    cart.discountPercent = 80          // the setter caps it at 50
+    println("subtotal ${cart.subtotal}, discount ${cart.discountPercent}%, total ${cart.total}")
+    println(cart.total < cart.subtotal)
+
+    var shelf = Shelf<String>("favourites")
+    shelf.add("Dune")
+    shelf.add("Neuromancer")
+    println("${shelf.name}: ${shelf.count} titles ${shelf.items}")
+    println(Money.of(3) * 4)
+}

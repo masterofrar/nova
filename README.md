@@ -139,6 +139,55 @@ sealed class Expr                                  // closed hierarchy
 `when` over an enum, a union or a sealed class must cover every case, or the code
 won't compile. `is` and `as?` work on class hierarchies, with smart casts.
 
+```kotlin
+// visibility: private (this class), protected (this class and subclasses), public (default)
+open class Base {
+    private var secret = 1
+    protected fun helper(): Int = secret
+}
+
+// properties with getters and setters
+class Thermometer {
+    var celsius: Float = 0.0
+        set(value) { field = if (value < -273.15) -273.15 else value }   // `field` is the stored value
+    val fahrenheit: Float get() = celsius * 9.0 / 5.0 + 32.0             // computed, no storage
+}
+
+// abstract, open and interface properties
+interface Named { val name: String }
+abstract class Animal(override val name: String) : Named {
+    abstract val legs: Int
+    open val sound: String = "..."
+}
+
+// operator overloading: + - * / % unary -, compareTo (< > <= >=), [] get/set, `in` (contains)
+data class Vec2(val x: Float, val y: Float) {
+    operator fun plus(o: Vec2): Vec2 = Vec2(x + o.x, y + o.y)
+    operator fun compareTo(o: Vec2): Int = (x - o.x).toInt()
+}
+
+// static members
+class Money(val cents: Int) {
+    companion {
+        val ZERO = Money(0)
+        fun of(dollars: Int): Money = Money(dollars * 100)
+    }
+}
+Money.of(5)
+
+// overloading: same name, different parameter types
+fun area(side: Float): Float = side * side
+fun area(w: Float, h: Float): Float = w * h
+
+// generic classes, including ones that refer to themselves
+class Stack<T> {
+    val items: List<T> = []
+    mut fun push(x: T) { items.add(x) }
+    mut fun pop(): T? = if (items.isEmpty()) null else items.removeLast()
+}
+class Node<T>(val value: T, var next: Node<T>?)     // stored indirectly, automatically
+```
+
 ### Ownership and borrowing
 
 Every object has one owner. Passing an object to a function moves it, and Nova
@@ -252,14 +301,14 @@ Inheritance is lowered to Rust in four steps:
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  codegen.py  driver.py
 runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers, concurrency (conc.rs)
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime errors)
-examples/   hello, shapes, bank, inventory, pipeline (concurrency)
+examples/   hello, shapes, bank, inventory, library (object-oriented features), pipeline (concurrency)
 ```
 
 ## Roadmap
 
 | Stage | Contents | Status |
 |---|---|---|
-| 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums, unions, sealed, lambdas, collections, generics (functions), extensions, Result | **done** |
+| 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums, unions, sealed, lambdas, collections, generic functions and classes, extensions, Result, properties, operators, static members, overloading, visibility | **done** |
 | 2. Safety | full ownership checker, `Rc`/`Weak`, `deinit`, `defer`, `unsafe`, C interop | started: moves, loop moves, borrow mutability |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
@@ -274,8 +323,11 @@ examples/   hello, shapes, bank, inventory, pipeline (concurrency)
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 
-- Generic classes (`class Box<T>`) are not supported yet. Generic functions are.
-- Overloaded functions (two functions with the same name) are not supported yet.
+- Generic classes are final: they can't be open or abstract or extend another class
+  (they can implement interfaces). Their type parameters can't have bounds yet.
+- Overloaded methods can't be open, abstract or override.
+- Open, abstract and overriding properties must be `val`. Overriding properties that hold
+  objects return a copy.
 - Local `fun` declarations are not supported; use a lambda (`val f = { x: Int -> x * 2 }`).
 - Inside a lambda, `return` is not allowed; the last expression is the lambda's result.
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.

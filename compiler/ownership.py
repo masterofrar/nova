@@ -112,9 +112,7 @@ class Ownership:
     # ------------------------------------------------------------ expressions
     def use(self, v, e, st, move):
         if v.kind == "global":
-            if move and not is_cheap(v.ty) and not isinstance(v.ty, RefTy):
-                self.err(f"top-level value '{v.name}' can't be moved; use `ref {v.name}` or `.copy()`", e.loc)
-            return
+            return      # constants are copied when read
         if v in st.moved:
             self.err(f"'{v.name}' was moved and can't be used again", e.loc,
                      hint=f"pass it with `ref {v.name}` to lend it instead, or make a copy with `.copy()`",

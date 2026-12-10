@@ -360,6 +360,12 @@ class Checker:
                 info.fields[m.name] = f
                 if vmods or m.getter is not None:
                     self.make_getter(info, f, vmods, m.getter, m.type, m.loc)
+                if m.setter is not None and m.type is None and m.init is not None:
+                    lit = {A.IntLit: "Int", A.FloatLit: "Float", A.StrLit: "String", A.BoolLit: "Bool",
+                           A.CharLit: "Char"}.get(type(m.init))
+                    if lit:
+                        m.type = A.TypeRef(m.loc, lit)
+                        f.ty = self.resolve_type(m.type)
                 if m.setter is not None:
                     pname, body = m.setter
                     fd = A.FunDecl(m.loc, "set_" + m.name, [A.Param(pname, m.type, None, m.loc)], None, body,
@@ -376,12 +382,15 @@ class Checker:
                     self.err("generic classes can't have a companion in this version", m.loc)
                 for sm in m.members:
                     if isinstance(sm, A.FunDecl):
-                        if sm.name in info.statics:
-                            self.err(f"'{sm.name}' is already defined in the companion", sm.loc)
                         sf = self.declare_fun(sm, None)
                         sf.static_of = info
                         sf.modifiers.add("static")
-                        info.statics[sm.name] = sf
+                        if not hasattr(info, "static_overloads"):
+                            info.static_overloads = {}
+                        if isinstance(info.statics.get(sm.name), A.VarDecl):
+                            self.err(f"'{sm.name}' is already defined in the companion", sm.loc)
+                        else:
+                            self.add_overload(info.statics, info.static_overloads, sf, sm, "function")
                     elif isinstance(sm, A.PropDecl):
                         if sm.mutable:
                             self.err("companion properties must be `val` (shared mutable state needs a Shared)", sm.loc)
@@ -530,10 +539,6 @@ class Checker:
         fd = A.FunDecl(loc, "get_" + f.name, [], type_ref, getter_body, modifiers=set(mods))
         fd.accessor_of = f.name
         g = self.declare_fun(fd, info)
-        if f.ty is not None and g.ret is not None and not is_cheap(f.ty) and getter_body is not None \
-                and isinstance(getter_body, A.Name) and getter_body.name == "field":
-            self.err(f"open or overriding properties must hold simple values (numbers, strings, enums); "
-                     f"'{f.name}' holds a {f.ty}", loc)
         f.getter = g
         info.methods[fd.name] = g
 
@@ -1201,8 +1206,14 @@ class Checker:
             e.kind = "field"
             e.field = af
             e.raw = True
-            e.this_ty = ClassTy(af.owner)
-            return af.ty or self.field_type(af, e.loc)
+            e.this_ty = af.owner.self_ty()
+            fty = af.ty or self.field_type(af, e.loc)
+            if not is_cheap(fty) and self.ctx.fun is not None and self.ctx.fun.decl.body is e:
+                e.auto_copy = True      # `get() = field` for an object: hand out a copy
+                return fty
+            if not is_cheap(fty):
+                return RefTy(fty)
+            return fty
         v = self.scope.lookup(e.name)
         if v:
             e.var = v
@@ -1941,6 +1952,8 @@ class Checker:
             if sc is not None:
                 for k in sc.chain():
                     sm = self.static_member(k, c.name, c.loc)
+                    if isinstance(sm, FunInfo) and c.name in getattr(k, "static_overloads", {}):
+                        sm = self.pick_overload(k.static_overloads[c.name], e.args, e.loc, f"'{c.name}'")
                     if isinstance(sm, FunInfo):
                         e.kind = "static_call"
                         e.fun = sm
@@ -2026,6 +2039,8 @@ class Checker:
         if isinstance(c.obj, A.Name) and c.obj.name in self.classes and not self.scope.lookup(c.obj.name):
             info = self.classes[c.obj.name]
             sm = self.static_member(info, c.name, c.loc)
+            if isinstance(sm, FunInfo) and c.name in getattr(info, "static_overloads", {}):
+                sm = self.pick_overload(info.static_overloads[c.name], e.args, e.loc, f"'{c.name}'")
             if isinstance(sm, FunInfo):
                 c.obj.ty = ClassTy(info)
                 e.kind = "static_call"
