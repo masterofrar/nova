@@ -224,8 +224,33 @@ class Gen:
         self.emit(f"pub enum {e.name} {{ {', '.join(e.cases)} }}")
         self.emit(f"impl Show for {e.name} {{ fn show(&self) -> String {{ match self {{ "
                   + " ".join(f'{e.name}::{c} => "{c}".to_string(),' for c in e.cases) + " } } }")
-        self.emit(f"impl {e.name} {{ pub fn name(&self) -> Str {{ Str::from(self.show()) }} "
-                  f"pub fn ordinal(&self) -> i64 {{ *self as i64 }} }}")
+        self.emit(f"impl {e.name} {{")
+        self.emit(f"    pub fn name(&self) -> Str {{ Str::from(self.show()) }}")
+        self.emit(f"    pub fn ordinal(&self) -> i64 {{ *self as i64 }}")
+        self.emit(f"    pub fn __entries() -> Vec<{e.name}> {{ vec![{', '.join(f'{e.name}::{c}' for c in e.cases)}] }}")
+        self.emit(f"    pub fn __value_of(s: &Str) -> Option<{e.name}> {{ match s.as_str() {{ "
+                  + " ".join(f'"{c}" => Some({e.name}::{c}),' for c in e.cases) + " _ => None } }")
+        resolved = getattr(e.decl, "case_resolved", {})
+        saved = self.ctx
+        self.ctx = Ctx()
+        for i, (fname, p) in enumerate(e.fields.items()):
+            arms = []
+            for c in e.cases:
+                kind, a, pt = resolved[c][i]
+                if kind == "default":
+                    code = self.coerce(self.gen(a), a.ty, pt)
+                else:
+                    code = self.coerce(self.gen(a.value), a.value.ty, pt)
+                arms.append(f"{e.name}::{c} => {code},")
+            self.emit(f"    pub fn {rid(fname)}(&self) -> {self.rty(p.ty)} {{ match self {{ {' '.join(arms)} }} }}")
+        self.ctx = saved
+        for m in e.methods.values():
+            g, ps, r = self.method_sig(m, "&self")
+            self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
+            self.emit("        let this = self;")
+            self.gen_body(m, Ctx(ret=m.ret), indent=2)
+            self.emit("    }")
+        self.emit("}")
         self.emit()
 
     def gen_union(self, u):
@@ -350,8 +375,10 @@ class Gen:
     def gen_class(self, info: ClassInfo):
         name = info.name
         derives = "Clone"
-        if info.is_data:
+        if info.is_data or "value" in info.modifiers:
             derives += ", PartialEq"
+        if getattr(info, "value_copy", False):
+            derives += ", Copy"
         # struct
         self.emit(f"#[derive({derives})]")
         self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
@@ -390,11 +417,9 @@ class Gen:
             self.gen_body(m, Ctx(cls=info, ret=STRING), indent=2)
             self.emit("    }")
         self.emit("}")
-        for name, sm in info.statics.items():
+        for sname, sm in info.statics.items():
             if isinstance(sm, A.VarDecl):
-                t = sm.decl_ty
-                code = self.coerce(self.gen(sm.init), sm.init.ty, t)
-                self.emit(f"static {info.name}__{name}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
+                self.gen_static(f"{info.name}__{sname}", sm)
         # free functions for methods of polymorphic classes
         if info.polymorphic:
             for m in info.methods.values():
@@ -547,7 +572,7 @@ class Gen:
                 body = f"{impl.name}__toString{self.turbofish(impl, info)}(self).as_str().to_string()"
             else:
                 body = "self.toString().as_str().to_string()"
-        elif info.is_data:
+        elif info.is_data or "value" in info.modifiers:
             parts = [f'"{f.name}=", self.{rid(f.name)}.show()' for f in info.fields.values() if f.ctor_param]
             fmt = ", ".join("{}{}" for _ in parts)
             args = ", ".join(parts)
@@ -619,9 +644,15 @@ class Gen:
         return False
 
     def gen_topval(self, d: A.VarDecl):
+        self.gen_static(rid(d.name), d)
+
+    def gen_static(self, rname, d):
         t = d.decl_ty
         code = self.coerce(self.gen(d.init), d.init.ty, t)
-        self.emit(f"static {rid(d.name)}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
+        if d.mutable:
+            self.emit(f"static {rname}: std::sync::LazyLock<Shared<{self.rty(t)}>> = std::sync::LazyLock::new(|| Shared::new({code}));")
+        else:
+            self.emit(f"static {rname}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
 
     # ------------------------------------------------------------ functions
     def gen_fun(self, f: FunInfo):
@@ -834,6 +865,23 @@ class Gen:
             else:
                 self.emit(f"{pad}*{lock} {op} {val};")
             return
+        gv = None
+        if isinstance(tgt, A.Name) and getattr(tgt, "kind", None) == "var" and tgt.var.kind == "global":
+            gv = tgt.var
+        elif isinstance(tgt, A.Member) and getattr(tgt, "kind", None) == "static_val":
+            gv = tgt.static_var
+        if gv is not None:
+            cell = self.var_code(gv)
+            if op == "=":
+                val = self.coerce(self.gen(s.value), s.value.ty, gv.ty)
+                self.emit(f"{pad}{{ let __v = {val}; *{cell}.lock() = __v; }}")
+            elif strip_ref(gv.ty) is STRING:
+                self.emit(f"{pad}{{ let __v = show(&({self.place(s.value)})); let mut __g = {cell}.lock(); "
+                          f"*__g = Str::from(format!(\"{{}}{{}}\", show(&*__g), __v)); }}")
+            else:
+                val = self.coerce(self.gen(s.value), s.value.ty, gv.ty)
+                self.emit(f"{pad}{{ let __v = {val}; *{cell}.lock() {op} __v; }}")
+            return
         setter = getattr(s, "setter", None)
         if setter is not None:
             if isinstance(tgt, A.Name):
@@ -1003,6 +1051,8 @@ class Gen:
         if k == "var":
             v = e.var
             code = self.var_code(v)
+            if v.kind == "global" and v.mutable:
+                return f"{code}.get()"
             if v.kind == "global" and mode == "value" and not is_cheap(v.ty) and not isinstance(v.ty, RefTy):
                 return f"({code}).clone()"      # constants are read-only: hand out a copy
             return self.read(code, v.ty, mode)
@@ -1047,6 +1097,8 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "enum_case":
             return f"{e.enum.name}::{e.name}"
+        if k == "enum_entries":
+            return f"{e.enum.name}::__entries()"
         if e.safe:
             inner = e.safe_inner
             obj = self.place(e.obj)
@@ -1061,6 +1113,8 @@ class Gen:
             sub.obj.ty = sub.obj.var.ty
             body = self.g_Member(sub, "value")
             return f"{self.opt_ref(e.obj)}.map(|{tmp}| {body})"
+        if k == "enum_field":
+            return f"({self.place(e.obj)}).{rid(e.name)}()"
         if k == "field":
             f = e.field
             st = e.obj_ty
@@ -1078,9 +1132,13 @@ class Gen:
             return f"({self.gen(e.obj)}).await_()"
         if k == "static_val":
             v = e.static_var
+            if v.mutable:
+                return f"{self.var_code(v)}.get()"
             if mode == "value" and not is_cheap(v.ty) and not isinstance(v.ty, RefTy):
                 return f"({self.var_code(v)}).clone()"
             return self.read(self.var_code(v), v.ty, mode)
+        if k == "builtin_prop" and isinstance(e.obj_ty, EnumTy):
+            return f"({self.place(e.obj)}).{e.name}()"
         if k == "builtin_prop":
             obj = self.place(e.obj)
             bt = e.obj_ty
@@ -1512,6 +1570,14 @@ class Gen:
             f = e.fun
             name = rid(f.name)
             return f"{name}({self.gen_args(e.resolved)})"
+        if k == "enum_method":
+            m = e.fun
+            recv = "this" if isinstance(e.recv, A.This) else f"({self.place(e.recv)})"
+            return f"{recv}.{rid(m.name)}({self.gen_args(e.resolved)})"
+        if k == "enum_valueof":
+            return f"{e.enum.name}::__value_of(&({self.place(e.args[0].value)}))"
+        if k == "enum_values":
+            return f"{e.enum.name}::__entries()"
         if k == "static_call":
             f = e.fun
             return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"

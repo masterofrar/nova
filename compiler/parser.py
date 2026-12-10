@@ -163,6 +163,10 @@ class Parser:
         mods = set()
         while True:
             t = self.peek()
+            if t.kind == "IDENT" and t.value == "value" and self.peek(1).is_kw("class"):
+                self.next()
+                mods.add("value")
+                continue
             if t.kind == "IDENT" and t.value in ("async", "operator"):
                 nxt = self.peek(1)
                 if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
@@ -194,6 +198,23 @@ class Parser:
             return c
         if t.is_kw("enum"):
             return self.parse_enum()
+        if t.is_kw("object") and top:
+            # object Name { ... }  ==  a class whose members are all static
+            self.next()
+            name_tok = self.expect_ident("an object name")
+            self.expect_sym("{")
+            self.push_nl(False)
+            self.skip_nl()
+            members = []
+            while not self.at_sym("}"):
+                if self.peek().kind == "EOF":
+                    self.error("missing '}' at end of object", name_tok)
+                members.append(self.parse_decl(in_class=True))
+                self.skip_nl()
+            self.pop_nl()
+            self.expect_sym("}")
+            return A.ClassDecl(t.loc, name_tok.value, "class", [], None, [], [],
+                               [A.Companion(t.loc, members)], {"object"} | mods)
         if t.is_kw("union"):
             return self.parse_union()
         if t.is_kw("val") or t.is_kw("var"):
@@ -379,17 +400,41 @@ class Parser:
         loc = self.expect_kw("enum").loc
         self.expect_kw("class")
         name = self.expect_ident("an enum name").value
+        params = self.parse_params(ctor=True) if self.at_sym("(") else []
+        ifaces = []
+        if self.accept_sym(":"):
+            while True:
+                ifaces.append(self.parse_type(allow_ref=False))
+                if not self.accept_sym(","):
+                    break
         self.expect_sym("{")
         self.push_nl(True)
-        cases = []
-        while not self.at_sym("}"):
-            cases.append(self.expect_ident("an enum case").value)
+        cases, case_args = [], {}
+        while self.peek().kind == "IDENT":
+            cname = self.next().value
+            cases.append(cname)
+            if self.at_sym("("):
+                case_args[cname] = self.parse_call_args()
             if not self.accept_sym(","):
                 break
-        self.accept_sym(";")
+        members = []
+        self.pop_nl()
+        while self.toks[self.i].kind == "NEWLINE":
+            self.i += 1
+        if self.toks[self.i].is_sym(";"):
+            self.i += 1
+            self.push_nl(False)
+            self.skip_nl()
+            while not self.at_sym("}"):
+                if self.peek().kind == "EOF":
+                    self.error("missing '}' at end of enum", self.peek())
+                members.append(self.parse_decl(in_class=True))
+                self.skip_nl()
+            self.pop_nl()
+        self.push_nl(True)
         self.expect_sym("}")
         self.pop_nl()
-        return A.EnumDecl(loc, name, cases)
+        return A.EnumDecl(loc, name, cases, params, case_args, members, ifaces)
 
     def parse_union(self):
         loc = self.expect_kw("union").loc

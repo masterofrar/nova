@@ -1,0 +1,13 @@
+Mercury #0, giant: false: g = 4
+Earth #1, giant: false: g = 10
+Jupiter #2, giant: true: g = 25
+5.976E24
+7.1492E7
+null
+16
+mid (5)
+== Nova Demo (launch 2) ==
+Meters(v=1500.0) + Meters(v=1500.0) = Meters(v=3000.0) (3.0 km)
+true
+3 counters created
+hits: 2

@@ -155,6 +155,8 @@ class Checker:
         # pass 3: members and functions
         for info in self.classes.values():
             self.declare_members(info)
+        for en in self.enums.values():
+            self.declare_enum(en)
         for d in decls:
             if isinstance(d, A.FunDecl):
                 f = self.declare_fun(d, None)
@@ -186,6 +188,8 @@ class Checker:
                     self.check_fun_body(f)
             elif isinstance(d, A.ClassDecl):
                 self.check_class_body(self.classes[d.name])
+            elif isinstance(d, A.EnumDecl):
+                self.check_enum_bodies(self.enums[d.name])
         if "main" not in self.funs:
             self.err("the program has no `fun main()`", self.prog.loc)
         if self.errors:
@@ -410,11 +414,9 @@ class Checker:
                         else:
                             self.add_overload(info.statics, info.static_overloads, sf, sm, "function")
                     elif isinstance(sm, A.PropDecl):
-                        if sm.mutable:
-                            self.err("companion properties must be `val` (shared mutable state needs a Shared)", sm.loc)
                         if sm.init is None:
                             self.err(f"companion property '{sm.name}' needs a value", sm.loc)
-                        info.statics[sm.name] = A.VarDecl(sm.loc, sm.name, sm.type, sm.init, False)
+                        info.statics[sm.name] = A.VarDecl(sm.loc, sm.name, sm.type, sm.init, sm.mutable)
                     else:
                         self.err("a companion can hold functions and `val` constants", sm.loc)
             elif isinstance(m, A.FunDecl):
@@ -432,6 +434,20 @@ class Checker:
                 info.methods[m.name] = f
         if info.is_data and not d.params:
             self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
+        if "value" in info.modifiers:
+            if info.polymorphic or info.base is not None:
+                self.err("a value class can't be open, abstract or inherit from a class", d.loc)
+            if not d.params:
+                self.err(f"value class '{info.name}' needs at least one property", d.loc)
+            for f in info.fields.values():
+                if f.mutable:
+                    self.err(f"value class properties must be `val` ('{f.name}')", f.loc or d.loc)
+                if f.ty is not None and not is_cheap(f.ty):
+                    self.err(f"value class properties must be simple values (numbers, strings, enums, other value classes); "
+                             f"'{f.name}' is a {f.ty}", f.loc or d.loc)
+            info.value_copy = all(f.ty is not None and is_copy(f.ty) for f in info.fields.values())
+        if "object" in info.modifiers and (d.interfaces or d.base):
+            self.err("objects can't extend classes or implement interfaces in this version", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
 
@@ -660,6 +676,43 @@ class Checker:
             self.err(f"the call to {what} with ({shown}) matches more than one version", loc)
         return best
 
+    def declare_enum(self, en):
+        d = en.decl
+        if d.interfaces:
+            self.err("enums can't implement interfaces in this version", d.loc)
+        for p in d.params:
+            if p.prop is None:
+                self.err(f"enum parameter '{p.name}' must be a property: `val {p.name}: ...`", p.loc)
+            elif p.prop == "var":
+                self.err(f"enum properties must be `val`", p.loc)
+            if p.name in ("name", "ordinal"):
+                self.err(f"'{p.name}' is already a built-in property of every enum", p.loc)
+            en.fields[p.name] = ParamInfo(p.name, self.resolve_type(p.type), p.default)
+        for m in d.members:
+            if isinstance(m, A.FunDecl):
+                f = self.declare_fun(m, None)
+                f.enum_of = en
+                if "mut" in m.modifiers:
+                    self.err("enum values can't change; enum methods can't be `mut`", m.loc)
+                if m.name in en.methods or m.name in en.fields:
+                    self.err(f"'{m.name}' is already defined in enum '{en.name}'", m.loc)
+                en.methods[m.name] = f
+            else:
+                self.err("enums can hold methods after the `;` (properties go in the parentheses)", m.loc)
+
+    def check_enum_bodies(self, en):
+        d = en.decl
+        params = list(en.fields.values())
+        self.ctx = FunCtx()
+        self.scope = Scope(self.global_scope)
+        for c in d.cases:
+            args = d.case_args.get(c, [])
+            if params or args:
+                self.check_args(args, params, d.loc, f"enum case {c}")
+                d.__dict__.setdefault("case_resolved", {})[c] = self.resolve_args(args, params, {})
+        for f in en.methods.values():
+            self.check_fun_body(f)
+
     def make_getter(self, info, f, mods, getter_body, type_ref, loc):
         """Virtual or computed property -> synthesized method get_<name>."""
         if getter_body is None and "abstract" not in mods:
@@ -744,6 +797,9 @@ class Checker:
                 self.check_var_decl(sm)
                 sm.var.kind = "global"
                 sm.var.rust_name = f"{info.name}__{name}"
+                if sm.mutable and not is_cheap(sm.decl_ty):
+                    self.err(f"a `var` in a companion or object must hold a simple value (number, string, ...); "
+                             f"for objects use `val {name} = Shared(...)`", sm.loc)
                 self.ctx, self.scope = saved
         for name, sm in info.statics.items():
             if isinstance(sm, FunInfo):
@@ -763,6 +819,7 @@ class Checker:
         this_ty = info.self_ty()
         # base constructor args, field initializers, init blocks: ctor params are in scope
         self.ctx = FunCtx(cls=info, this_ty=this_ty, mut_this=True)
+        self.ctx.static_cls = info
         self.scope = Scope(self.global_scope)
         for p in info.ctor_params:
             self.scope.define(VarInfo(p.name, p.ty, False, "param"))
@@ -797,10 +854,13 @@ class Checker:
         saved_ctx, saved_scope = self.ctx, self.scope
         cls = f.owner
         this_ty = cls.self_ty() if cls else None
+        if getattr(f, "enum_of", None) is not None:
+            this_ty = EnumTy(f.enum_of)
         if f.receiver is not None:
             this_ty = strip_ref(f.receiver)
         self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
         self.ctx.static_cls = getattr(f, "static_of", None) or cls
+        self.ctx.enum_info = getattr(f, "enum_of", None)
         if getattr(d, "accessor_of", None) and cls is not None:
             self.ctx.accessor_field = cls.fields.get(d.accessor_of)
         self.scope = Scope(self.global_scope)
@@ -1001,8 +1061,9 @@ class Checker:
         s.var.decl_loc = s.loc
         if top:
             s.var.kind = "global"
-            if s.mutable:
-                self.err("top-level `var` isn't supported; use a top-level `val` or keep state in a class", s.loc)
+            if s.mutable and not is_cheap(t):
+                self.err("a top-level `var` must hold a simple value (number, string, ...); "
+                         "for objects use `val x = Shared(...)`", s.loc)
             self.topvals[s.name] = s
 
     def borrows_temporary(self, e):
@@ -1080,6 +1141,10 @@ class Checker:
             elif isinstance(tgt, A.Call) and getattr(tgt, "builtin", None) == "lock":
                 tt = strip_ref(tt)
                 tgt.assign_lock = True
+            elif isinstance(tgt, A.Member) and getattr(tgt, "kind", None) == "static_val":
+                if not tgt.static_var.mutable:
+                    self.err(f"'{tgt.name}' is a `val` and can't be changed", s.loc,
+                             hint=f"declare it with `var {tgt.name}`")
             elif isinstance(tgt, A.Member):
                 f = getattr(tgt, "field", None)
                 if f is None:
@@ -1371,6 +1436,12 @@ class Checker:
                 e.this_ty = self.ctx.cls.self_ty()
                 fty = self.subst(f.ty or self.field_type(f, e.loc), self.inst(e.this_ty, f.owner))
                 return self.field_read_type(e, f, fty, self.ctx.fun is not None)
+        en = getattr(self.ctx, "enum_info", None)
+        if en is not None and (e.name in en.fields or e.name in ("name", "ordinal")):
+            mem = A.Member(e.loc, A.This(e.loc), e.name)
+            e.kind = "this_prop"
+            e.member = mem
+            return self.check_expr(mem)
         if self.ctx.ext_recv is not None:
             rt = strip_ref(self.ctx.ext_recv)
             if isinstance(rt, ClassTy):
@@ -1582,7 +1653,7 @@ class Checker:
                     if not self.satisfies(tt, EQUATABLE):
                         self.err(f"values of {tt} can't be compared with `==`; declare <{tt}: Equatable>", e.loc)
                     break
-                if isinstance(tt, ClassTy) and not tt.info.is_data:
+                if isinstance(tt, ClassTy) and not (tt.info.is_data or "value" in tt.info.modifiers or self.has_compare(tt.info)):
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
                     break
             return BOOL
@@ -1957,6 +2028,12 @@ class Checker:
     # ------------------------------------------------------------ members
     def x_Member(self, e, expected, stmt):
         obj = e.obj
+        if isinstance(obj, A.Name) and obj.name in self.enums and not self.scope.lookup(obj.name) and e.name == "entries":
+            info = self.enums[obj.name]
+            obj.ty = EnumTy(info)
+            e.kind = "enum_entries"
+            e.enum = info
+            return ListTy(EnumTy(info))
         if isinstance(obj, A.Name) and obj.name in self.enums and not self.scope.lookup(obj.name):
             info = self.enums[obj.name]
             if e.name not in info.cases:
@@ -2021,6 +2098,13 @@ class Checker:
         if bt is STRING and name == "length":
             e.kind = "builtin_prop"
             return INT
+        if isinstance(bt, EnumTy):
+            if name in bt.info.fields:
+                e.kind = "enum_field"
+                return bt.info.fields[name].ty
+            if name in ("name", "ordinal"):
+                e.kind = "builtin_prop"
+                return STRING if name == "name" else INT
         if isinstance(bt, ConcTy) and bt.kind == "Task" and name == "await":
             e.kind = "await"
             return bt.inner
@@ -2101,7 +2185,8 @@ class Checker:
                     e.recv = A.This(c.loc)
                     self.check_expr(e.recv)
                     return self.call_method(e, m, self.ctx.cls.self_ty(), implicit=True)
-            if self.ctx.ext_recv is not None:
+            en = getattr(self.ctx, "enum_info", None)
+            if (self.ctx.ext_recv is not None) or (en is not None and c.name in en.methods):
                 recv = A.This(c.loc)
                 self.check_expr(recv)
                 mem = A.Member(c.loc, recv, c.name)
@@ -2131,6 +2216,9 @@ class Checker:
                     return ERROR
                 if info.is_abstract:
                     self.err(f"'{c.name}' is abstract and can't be created; create a subclass", e.loc)
+                    return ERROR
+                if "object" in info.modifiers:
+                    self.err(f"'{c.name}' is an object: there is exactly one, so use {c.name}.member directly", e.loc)
                     return ERROR
                 e.kind = "ctor"
                 e.cls = info
@@ -2194,6 +2282,20 @@ class Checker:
             c.obj.ty = ClassTy(cls.base)
             return self.call_method(e, impl, ClassTy(cls), implicit=True)
         if isinstance(c.obj, A.Name) and c.obj.name in self.enums and not self.scope.lookup(c.obj.name):
+            info = self.enums[c.obj.name]
+            c.obj.ty = EnumTy(info)
+            e.enum = info
+            if c.name == "valueOf":
+                if len(e.args) != 1:
+                    self.err("valueOf takes one String", e.loc)
+                for a in e.args:
+                    self.check_expr(a.value, STRING)
+                    self.expect_type(a.value, STRING)
+                e.kind = "enum_valueof"
+                return NullableTy(EnumTy(info))
+            if c.name == "values" and not e.args:
+                e.kind = "enum_values"
+                return ListTy(EnumTy(info))
             self.err(f"enum cases are values, not functions: {c.obj.name}.{c.name}", c.loc)
             return ERROR
         if isinstance(c.obj, A.Name) and c.obj.name in self.classes and not self.scope.lookup(c.obj.name):
@@ -2273,6 +2375,9 @@ class Checker:
                 return STRING
         if isinstance(bt, TVar) and isinstance(bt.bound, ClassTy):
             return self.method_on(e, c, bt.bound, expected)
+        if isinstance(bt, EnumTy) and name in bt.info.methods:
+            e.kind = "enum_method"
+            return self.call_method(e, bt.info.methods[name], bt, implicit=True)
         key = self.type_key(bt)
         ext = self.exts.get((key, name))
         if ext is not None:

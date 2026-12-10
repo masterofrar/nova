@@ -1,0 +1,3 @@
+// expect: value class properties must be `val`
+value class Id(var raw: Int)
+fun main() { println(Id(1)) }

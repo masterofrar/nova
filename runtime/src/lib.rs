@@ -78,10 +78,17 @@ impl Show for String { fn show(&self) -> String { self.clone() } }
 impl Show for Str { fn show(&self) -> String { self.0.to_string() } }
 impl Show for f64 {
     fn show(&self) -> String {
-        if self.is_finite() && self.fract() == 0.0 && self.abs() < 1e16 { format!("{:.1}", self) }
-        else if self.is_nan() { "NaN".to_string() }
-        else if self.is_infinite() { if *self > 0.0 { "Infinity".into() } else { "-Infinity".into() } }
-        else { self.to_string() }
+        if self.is_nan() { return "NaN".to_string(); }
+        if self.is_infinite() { return if *self > 0.0 { "Infinity".into() } else { "-Infinity".into() }; }
+        let a = self.abs();
+        if a != 0.0 && (a >= 1e7 || a < 1e-3) {
+            // Java/Kotlin style: 5.976E24, 1.0E-4
+            let s = format!("{:e}", self);
+            let (m, e) = s.split_once('e').unwrap();
+            let m = if m.contains('.') { m.to_string() } else { format!("{}.0", m) };
+            return format!("{}E{}", m, e);
+        }
+        if self.fract() == 0.0 { format!("{:.1}", self) } else { self.to_string() }
     }
 }
 impl<T: Show + ?Sized> Show for &T { fn show(&self) -> String { (**self).show() } }

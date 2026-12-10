@@ -215,6 +215,8 @@ def is_copy(t):
         return True
     if isinstance(t, EnumTy):
         return True
+    if isinstance(t, ClassTy) and getattr(t.info, "value_copy", False):
+        return True
     if isinstance(t, NullableTy):
         return is_copy(t.inner)
     return False
@@ -226,6 +228,8 @@ def is_cheap(t):
     if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC:
         return True
     if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel"):
+        return True
+    if isinstance(t, ClassTy) and "value" in t.info.modifiers:
         return True
     if isinstance(t, NullableTy):
         return is_cheap(t.inner)
@@ -410,6 +414,8 @@ class EnumInfo:
     name: str
     cases: list
     decl: object
+    fields: dict = field(default_factory=dict)     # name -> ParamInfo (constant per case)
+    methods: dict = field(default_factory=dict)    # name -> FunInfo
 
 
 @dataclass(eq=False)

@@ -1,0 +1,67 @@
+// enums with properties and methods, object singletons, value classes, mutable statics
+enum class Planet(val mass: Float, val radius: Float) {
+    Mercury(3.303e23, 2.4397e6),
+    Earth(5.976e24, 6.37814e6),
+    Jupiter(1.9e27, 7.1492e7);
+
+    fun surfaceGravity(): Float = 6.67300e-11 * mass / (radius * radius)
+    fun isGiant(): Bool = radius > 2.0e7
+    fun describe(): String = "$name #$ordinal, giant: ${isGiant()}"
+}
+
+enum class Level(val weight: Int) { Low(1), Mid(5), High(10) }
+
+object Config {
+    val appName = "Nova Demo"
+    var launches = 0
+    fun banner(): String = "== $appName (launch $launches) =="
+    fun launch() { launches += 1 }
+}
+
+value class Meters(val v: Float) {
+    operator fun plus(o: Meters): Meters = Meters(v + o.v)
+    fun toKm(): Float = v / 1000.0
+}
+
+class Counter {
+    companion {
+        var created = 0
+        val label = "counter"
+    }
+    init { created += 1 }
+}
+
+var hits = 0
+fun hit() { hits += 1 }
+
+fun main() {
+    for (p in Planet.entries) println("${p.describe()}: g = ${p.surfaceGravity().roundToInt()}")
+    println(Planet.Earth.mass)
+    println(Planet.valueOf("Jupiter")?.radius)
+    println(Planet.valueOf("Pluto"))
+    println(Level.entries.map { it.weight }.sum())
+    val lvl = Level.Mid
+    println(when (lvl) {
+        Level.Low -> "low"
+        Level.Mid -> "mid (${lvl.weight})"
+        Level.High -> "high"
+    })
+
+    Config.launch()
+    Config.launch()
+    println(Config.banner())
+
+    val a = Meters(1500.0)
+    val b = a                      // value classes are copied, so `a` stays usable
+    val c = a + b
+    println("$a + $b = $c (${c.toKm()} km)")
+    println(a == b)
+
+    Counter()
+    Counter()
+    Counter()
+    println("${Counter.created} ${Counter.label}s created")
+    hit()
+    hit()
+    println("hits: $hits")
+}

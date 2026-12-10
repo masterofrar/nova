@@ -1,0 +1,3 @@
+// expect: is a `val`
+object Cfg { val limit = 10 }
+fun main() { Cfg.limit = 5 }

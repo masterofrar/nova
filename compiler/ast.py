@@ -330,6 +330,10 @@ class InitBlock(Node):
 class EnumDecl(Node):
     name: str
     cases: list                     # list[str]
+    params: list = field(default_factory=list)      # enum class Planet(val mass: Float)
+    case_args: dict = field(default_factory=dict)   # case name -> list[Arg]
+    members: list = field(default_factory=list)     # methods
+    interfaces: list = field(default_factory=list)
 
 
 @dataclass(eq=False)
