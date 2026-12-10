@@ -238,12 +238,24 @@ class Gen:
         self.emit()
 
     # ------------------------------------------------------------ classes
+    def bound_of(self, tv):
+        """Rust bounds for a Nova type parameter."""
+        extra = ""
+        b = tv.bound
+        if b is COMPARABLE:
+            extra = " + PartialOrd"
+        elif b is EQUATABLE:
+            extra = " + PartialEq"
+        elif isinstance(b, ClassTy):
+            extra = " + " + self.trait_ref(b)
+        return BOUNDS + extra
+
     def gparams(self, info, bounds=True):
         """`<T: bounds, U: bounds>` for a generic class, or ''."""
         if not info.tparams:
             return ""
         if bounds:
-            return "<" + ", ".join(f"{tv.name}: {BOUNDS}" for tv in info.tparams) + ">"
+            return "<" + ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in info.tparams) + ">"
         return "<" + ", ".join(tv.name for tv in info.tparams) + ">"
 
     def fields_in_order(self, info):
@@ -276,12 +288,33 @@ class Gen:
         """Open/abstract classes and interfaces that `is` / `as?` can test for at runtime."""
         return [q for q in self.c.classes.values() if q.polymorphic and not q.tparams]
 
+    def gen_box_forwarding(self, info):
+        """impl J for Box<dyn I> (J = I and its super-interfaces), forwarding every method."""
+        if info.tparams:
+            return
+        boxed = f"::std::boxed::Box<dyn {info.name}>"
+        for j in [info] + info.all_interfaces():
+            if j.tparams:
+                continue
+            self.emit(f"impl {j.name} for {boxed} {{")
+            self.emit(f"    fn __clone_{j.name}(&self) -> ::std::boxed::Box<dyn {j.name}> {{ ::std::boxed::Box::new(self.clone()) }}")
+            for m in j.methods.values():
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=True)
+                args = ", ".join(rid(p.name) for p in m.params)
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ (**self).{rid(m.name)}({args}) }}")
+            self.emit("}")
+
     def gen_novaobj(self):
         self.emit("/// Runtime type checks (`is`, `as?`) for every Nova object.")
         self.emit("pub trait NovaObj {")
         self.emit("    fn __any(&self) -> &dyn std::any::Any;")
         for q in self.downcast_targets():
             self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ None }}")
+        self.emit("}")
+        self.emit("impl<T: NovaObj + ?Sized + 'static> NovaObj for ::std::boxed::Box<T> {")
+        self.emit("    fn __any(&self) -> &dyn std::any::Any { (**self).__any() }")
+        for q in self.downcast_targets():
+            self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ (**self).__as_{q.name}() }}")
         self.emit("}")
         self.emit()
 
@@ -311,6 +344,7 @@ class Gen:
                 self.emit("    }")
         self.emit("}")
         self.emit(f"impl{self.gparams(info)} Clone for ::std::boxed::Box<dyn {tn}{ta}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
+        self.gen_box_forwarding(info)
         self.emit()
 
     def gen_class(self, info: ClassInfo):
@@ -337,7 +371,7 @@ class Gen:
                 continue
             if not info.polymorphic and not m.is_override:
                 own = [tv for tv in m.type_params if tv.name not in info.tvars]
-                gen = ", ".join(f"{tv.name}: {BOUNDS}" for tv in own) or None
+                gen = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in own) or None
                 g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", generic=gen)
                 self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
                 self.emit("        let this = self;")
@@ -367,7 +401,7 @@ class Gen:
                 if m.is_abstract:
                     continue
                 tp = f"this: &mut S" if m.is_mut else "this: &S"
-                gen = ", ".join([f"{tv.name}: {BOUNDS}" for tv in info.tparams] +
+                gen = ", ".join([f"{tv.name}: {self.bound_of(tv)}" for tv in info.tparams] +
                                 [f"S: {self.trait_name(info)}{self.own_targs(info)} + ?Sized"])
                 g, ps, r = self.method_sig(m, None, this_param=tp, generic=gen)
                 self.emit(f"pub fn {name}__{m.name}{g}({ps}){r} {{")
@@ -376,6 +410,12 @@ class Gen:
         # Show and runtime type checks
         self.gen_show(info)
         self.gen_novaobj_impl(info)
+        if self.c.has_compare(info) and not info.is_abstract:
+            gp, ta = self.gparams(info), self.own_targs(info)
+            if not info.is_data:
+                self.emit(f"impl{gp} PartialEq for {info.name}{ta} {{ fn eq(&self, o: &Self) -> bool {{ self.compareTo(o) == 0 }} }}")
+            self.emit(f"impl{gp} PartialOrd for {info.name}{ta} {{ fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> "
+                      f"{{ Some(self.compareTo(o).cmp(&0)) }} }}")
         # trait impls for every polymorphic class in the chain
         for a in info.chain():
             if a.polymorphic:
@@ -588,7 +628,7 @@ class Gen:
         d = f.decl
         generic = None
         if f.type_params:
-            generic = ", ".join(f"{tv.name}: Clone + Show + Send + Sync + 'static" for tv in f.type_params)
+            generic = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in f.type_params)
         if f.receiver is not None:
             rt = strip_ref(f.receiver)
             this_p = f"this: &mut {self.rty(rt)}" if f.is_mut else f"this: &{self.rty(rt)}"

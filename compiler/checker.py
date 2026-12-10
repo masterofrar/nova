@@ -74,6 +74,7 @@ class Checker:
         self.exts = {}       # (type key name, method name) -> FunInfo
         self.topvals = {}
         self.overloads = {}  # top-level name -> [FunInfo, ...]
+        self.pending_bounds = []
         self.global_scope = Scope()
         self.ctx = None
         self.scope = None
@@ -97,14 +98,17 @@ class Checker:
                     tv = TVar(tn)
                     ci.tparams.append(tv)
                     ci.tvars[tn] = tv
-                    if bound is not None:
-                        self.err("bounds on class type parameters aren't supported yet", d.loc)
+
                 self.classes[d.name] = ci
             elif isinstance(d, A.EnumDecl):
                 self.enums[d.name] = EnumInfo(d.name, d.cases, d)
             elif isinstance(d, A.UnionDecl):
                 self.unions[d.name] = UnionInfo(d.name, [], d)
         # pass 2: hierarchy
+        for info in self.classes.values():
+            for (tn, bound) in info.decl.type_params:
+                if bound is not None:
+                    info.tvars[tn].bound = self.resolve_type(bound, info.tvars)
         for info in self.classes.values():
             d = info.decl
             if d.base:
@@ -160,6 +164,10 @@ class Checker:
                 else:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
         self.mark_recursive()
+        for a, tv, info, loc in self.pending_bounds:
+            if not self.satisfies(a, tv.bound):
+                self.err(f"{a} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", loc)
+        self.pending_bounds = None
         # pass 4: override checks
         for info in self.classes.values():
             self.check_overrides(info)
@@ -247,6 +255,8 @@ class Checker:
             t = RANGE
         elif tr.name == "AtomicInt":
             t = ATOMIC
+        elif tr.name in ("Comparable", "Equatable") and tr.name not in self.classes:
+            t = COMPARABLE if tr.name == "Comparable" else EQUATABLE
         elif tr.name in ("Shared", "Channel", "Task", "Thread"):
             if len(tr.args) != 1:
                 self.err(f"{tr.name} needs one type argument, e.g. {tr.name}<Int>", tr.loc)
@@ -264,6 +274,13 @@ class Checker:
                 t = ClassTy(info, [ERROR] * len(info.tparams))
             else:
                 t = ClassTy(info, [self.resolve_type(a, tvars) for a in tr.args])
+                for tv, a in zip(info.tparams, t.args):
+                    if tv.bound is not None:
+                        # checked after all members are declared (a class may get compareTo later)
+                        if self.pending_bounds is not None:
+                            self.pending_bounds.append((a, tv, info, tr.loc))
+                        elif not self.satisfies(a, tv.bound):
+                            self.err(f"{a} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", tr.loc)
         elif tr.name in self.enums:
             t = EnumTy(self.enums[tr.name])
         elif tr.name in self.unions:
@@ -416,6 +433,40 @@ class Checker:
             self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
+
+    def satisfies(self, t, bound):
+        t = strip_ref(t)
+        if bound is None or t is ERROR or bound is ERROR:
+            return True
+        if isinstance(t, TVar):
+            b = t.bound
+            if b is bound or b == bound:
+                return True
+            if bound is EQUATABLE and b is COMPARABLE:
+                return True
+            if isinstance(bound, ClassTy) and isinstance(b, ClassTy):
+                return self.assignable(b, bound)
+            return False
+        if bound is COMPARABLE:
+            if t in (INT, FLOAT, STRING, CHAR) or isinstance(t, EnumTy):
+                return True
+            return isinstance(t, ClassTy) and self.has_compare(t.info)
+        if bound is EQUATABLE:
+            if is_cheap(t) or isinstance(t, EnumTy):
+                return True
+            if isinstance(t, ClassTy):
+                return t.info.is_data or "value" in t.info.modifiers or self.has_compare(t.info)
+            if isinstance(t, (ListTy, NullableTy)):
+                return self.satisfies(t.elem if isinstance(t, ListTy) else t.inner, EQUATABLE)
+            return False
+        return self.assignable(t, bound)
+
+    def has_compare(self, info):
+        m = info.find_method("compareTo")
+        return m is not None and "operator" in m.modifiers
+
+    def bound_name(self, b):
+        return str(b)
 
     def inst(self, t, owner):
         """For instance type t (class C) and an ancestor `owner` of C: {owner's type param: type}."""
@@ -1479,13 +1530,18 @@ class Checker:
             for t in (lt, rt):
                 tt = t.inner if isinstance(t, NullableTy) else t
                 if isinstance(tt, TVar):
-                    self.err(f"comparing values of type parameter {tt} with `==` isn't supported yet", e.loc)
+                    if not self.satisfies(tt, EQUATABLE):
+                        self.err(f"values of {tt} can't be compared with `==`; declare <{tt}: Equatable>", e.loc)
                     break
                 if isinstance(tt, ClassTy) and not tt.info.is_data:
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
                     break
             return BOOL
         if op in ("<", ">", "<=", ">="):
+            if isinstance(lt, TVar) and lt == rt:
+                if not self.satisfies(lt, COMPARABLE):
+                    self.err(f"values of {lt} can't be ordered with '{op}'; declare <{lt}: Comparable>", e.loc)
+                return BOOL
             if lt != rt or lt not in (INT, FLOAT, STRING, CHAR):
                 self.err(f"can't compare {lt} and {rt} with '{op}'", e.loc)
             return BOOL
@@ -2046,6 +2102,8 @@ class Checker:
                         args.append(ERROR)
                     else:
                         args.append(subst[tv.name])
+                        if tv.bound is not None and not self.satisfies(subst[tv.name], tv.bound):
+                            self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", e.loc)
                 return ClassTy(info, args)
             if c.name in ("List", "Map") and e.type_args:
                 return self.builtin_call(e, c.name, expected)
@@ -2159,6 +2217,8 @@ class Checker:
                 e.kind = "builtin_method"
                 e.builtin = "toString"
                 return STRING
+        if isinstance(bt, TVar) and isinstance(bt.bound, ClassTy):
+            return self.method_on(e, c, bt.bound, expected)
         key = self.type_key(bt)
         ext = self.exts.get((key, name))
         if ext is not None:
@@ -2230,8 +2290,8 @@ class Checker:
                 self.err(f"can't infer type parameter {tv.name} of '{f.name}'; pass it: {f.name}<Int>(...)", e.loc)
                 subst[tv.name] = ERROR
             elif tv.bound is not None:
-                if not self.assignable(subst[tv.name], tv.bound):
-                    self.err(f"{subst[tv.name]} doesn't satisfy the bound {tv.name}: {tv.bound}", e.loc)
+                if not self.satisfies(subst[tv.name], tv.bound):
+                    self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{f.name}' requires of {tv.name}", e.loc)
         r = self.subst(self.fun_ret(f, e.loc), subst)
         if "async" in f.modifiers and f.name != "main":
             return ConcTy("Task", r)
@@ -2371,7 +2431,8 @@ class Checker:
             if isinstance(exp, FnTy) and self.has_tvar(exp):
                 exp = FnTy([self.subst(x, subst) for x in exp.params], None if self.has_tvar(exp.ret) else exp.ret)
             if isinstance(pt, RefTy):
-                at = self.check_expr(a.value, pt.inner)
+                exp_inner = self.subst(pt.inner, subst)
+                at = self.check_expr(a.value, None if self.has_tvar(exp_inner) else exp_inner)
                 if a.ref is None:
                     if isinstance(at, RefTy):
                         pass   # passing along a borrow
@@ -2955,8 +3016,8 @@ class Checker:
             if name in ("contains", "indexOf"):
                 if want(1):
                     arg(0, el)
-                    if isinstance(el, ClassTy) and not el.info.is_data:
-                        self.err(f"'{name}' compares with ==, which needs a data class", e.loc)
+                    if not self.satisfies(el, EQUATABLE):
+                        self.err(f"'{name}' compares with ==, which {el} doesn't support", e.loc)
                 return BOOL if name == "contains" else INT
             if name in ("first", "last"):
                 if n == 0:
@@ -3026,7 +3087,7 @@ class Checker:
                 return r
             if name in ("max", "min", "maxOrNull", "minOrNull"):
                 want(0)
-                if el not in (INT, FLOAT, STRING, CHAR):
+                if not self.satisfies(el, COMPARABLE):
                     self.err(f"{name}() needs a list of numbers or strings", e.loc)
                     return ERROR
                 return nullable(el) if name.endswith("OrNull") else el
@@ -3038,7 +3099,7 @@ class Checker:
                 return nullable(lp) if name.endswith("OrNull") else lp
             if name in ("sorted", "sortedDescending"):
                 want(0)
-                if el not in (INT, FLOAT, STRING, CHAR):
+                if not self.satisfies(el, COMPARABLE):
                     self.err(f"{name}() needs numbers or strings; use sortedBy {{ }}", e.loc)
                 return ListTy(el)
             if name in ("sortedBy", "sortedByDescending"):

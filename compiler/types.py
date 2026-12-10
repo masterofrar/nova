@@ -166,6 +166,8 @@ class ConcTy(Ty):
 
 
 ATOMIC = Prim("AtomicInt")
+COMPARABLE = Prim("Comparable")   # bound only: values can be ordered with < > and sorted
+EQUATABLE = Prim("Equatable")     # bound only: values can be compared with ==
 
 
 class TVar(Ty):

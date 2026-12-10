@@ -1,0 +1,4 @@
+// expect: isn't Comparable
+class P(val x: Int)
+fun <T: Comparable> top(a: T, b: T): T = if (a > b) a else b
+fun main() { println(top(P(1), P(2)).x) }

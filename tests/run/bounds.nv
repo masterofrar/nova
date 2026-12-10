@@ -1,0 +1,57 @@
+// bounds on type parameters: Comparable, Equatable and interfaces
+interface Named { fun name(): String }
+
+data class City(val title: String) : Named {
+    override fun name(): String = title
+}
+class Person(val first: String, val last: String) : Named {
+    override fun name(): String = "$first $last"
+}
+
+data class Version(val major: Int, val minor: Int) {
+    operator fun compareTo(o: Version): Int = if (major != o.major) major - o.major else minor - o.minor
+}
+
+fun <T: Comparable> largest(xs: ref List<T>): T {
+    var best = xs[0].copy()
+    for (x in xs) if (x > best) best = x.copy()
+    return best
+}
+
+fun <T: Equatable> countOf(xs: ref List<T>, target: T): Int {
+    var n = 0
+    for (x in xs) if (x == target) n += 1
+    return n
+}
+
+fun <T: Named> greetAll(xs: ref List<T>): String = xs.map { "Hi ${it.name()}" }.joinToString(", ")
+
+class SortedList<T: Comparable> {
+    val items: List<T> = []
+    mut fun add(x: T) {
+        var i = 0
+        while (i < items.size && items[i] < x) i += 1
+        items.insert(i, x)
+    }
+    fun min(): T? = items.firstOrNull()?.copy()
+}
+
+fun main() {
+    println(largest(ref [3, 9, 4]))
+    println(largest(ref ["pear", "apple", "zucchini"]))
+    println(largest(ref [Version(1, 2), Version(2, 0), Version(1, 9)]))
+    println(countOf(ref ["a", "b", "a"], "a"))
+    println(countOf(ref [City("Basra"), City("Mosul"), City("Basra")], City("Basra")))
+    println(greetAll(ref [City("Erbil"), City("Najaf")]))
+    val people: List<Named> = [Person("Ada", "Lovelace"), City("Kufa")]
+    println(greetAll(ref people))
+
+    var s = SortedList<Int>()
+    for (x in [5, 1, 4, 2]) s.add(x)
+    println("${s.items}, min ${s.min()}")
+    var v = SortedList<Version>()
+    v.add(Version(2, 1))
+    v.add(Version(1, 5))
+    println(v.min())
+    println([Version(3, 0), Version(1, 0)].sorted())
+}
