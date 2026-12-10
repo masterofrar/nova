@@ -1,0 +1,44 @@
+// overloaded methods that are open, abstract and overridden
+abstract class Shape {
+    abstract fun scale(factor: Float): String
+    abstract fun scale(x: Float, y: Float): String
+    open fun describe(): String = "shape"
+    open fun describe(verbose: Bool): String = if (verbose) "a shape, verbosely" else describe()
+}
+
+class Rect(val w: Float, val h: Float) : Shape() {
+    override fun scale(factor: Float): String = "rect ${w * factor}x${h * factor}"
+    override fun scale(x: Float, y: Float): String = "rect ${w * x}x${h * y}"
+    override fun describe(): String = "rect"
+}
+
+class Square(val side: Float) : Shape() {
+    override fun scale(factor: Float): String = "square ${side * factor}"
+    override fun scale(x: Float, y: Float): String = if (x == y) scale(x) else "no longer a square"
+    override fun describe(verbose: Bool): String = "square" + (if (verbose) " with side $side" else "")
+    fun describe(prefix: String): String = "$prefix ${describe()}"     // a new overload
+}
+
+interface Printer {
+    fun print(s: String): String
+    fun print(n: Int): String
+}
+class Console : Printer {
+    override fun print(s: String): String = "str:$s"
+    override fun print(n: Int): String = "int:$n"
+}
+
+fun main() {
+    val shapes: List<Shape> = [Rect(2.0, 3.0), Square(2.0)]
+    for (s in shapes) {
+        println(s.scale(2.0))
+        println(s.scale(2.0, 3.0))
+        println(s.describe())
+        println(s.describe(true))
+    }
+    val sq = Square(1.5)
+    println(sq.describe("this is a"))
+    println(sq.scale(3.0, 3.0))
+    val p: Printer = Console()
+    println(p.print("hi") + " " + p.print(7))
+}

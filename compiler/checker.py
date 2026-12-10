@@ -163,6 +163,7 @@ class Checker:
                     self.exts[(key, d.name)] = f
                 else:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
+        self.link_overloads()
         self.mark_recursive()
         for a, tv, info, loc in self.pending_bounds:
             if not self.satisfies(a, tv.bound):
@@ -545,16 +546,64 @@ class Checker:
             if [str(p.ty) for p in g.params] == sig:
                 self.err(f"{what} '{name}' is already defined with the same parameter types", d.loc)
                 return
-        for g in group + [f]:
-            if g.owner is not None and ({"open", "abstract", "override"} & g.modifiers or g.owner.is_interface):
-                self.err(f"overloaded methods can't be open, abstract or override in this version ('{name}')", d.loc)
-                return
         if name == "main":
             self.err("`main` can't be overloaded", d.loc)
             return
-        f.name = f"{name}__o{len(group)}"
+        self.overload_n = getattr(self, "overload_n", 0) + 1
+        f.name = f"{name}__o{self.overload_n}"
         group.append(f)
         table[f.name] = f
+
+    def sig_of(self, f, info, owner=None):
+        sub = self.inst(info.self_ty(), owner) if owner is not None else {}
+        return [str(self.subst(p.ty, sub)) for p in f.params]
+
+    def inherited_group(self, info, display):
+        """Methods named `display` declared in info's ancestors and interfaces (nearest first)."""
+        out = []
+        for c in info.ancestors() + info.all_interfaces():
+            for f in c.methods.values():
+                if getattr(f, "display", f.name) == display:
+                    out.append(f)
+        return out
+
+    def link_overloads(self):
+        """A method whose name is overloaded in a base class: give an override the name of the version it
+        overrides (matched by parameter types); a new version becomes one more overload."""
+        order = sorted(self.classes.values(), key=lambda c: len(c.ancestors()))
+        for info in order:
+            for key, f in list(info.methods.items()):
+                display = getattr(f, "display", f.name)
+                parents = self.inherited_group(info, display)
+                if not parents or (len(parents) == 1 and parents[0].name == display and key == display):
+                    continue
+                sig = self.sig_of(f, info)
+                match = next((p for p in parents if self.sig_of(p, info, p.owner) == sig), None)
+                del info.methods[key]
+                if match is not None:
+                    f.name = match.name
+                elif f.name == display:
+                    self.overload_n = getattr(self, "overload_n", 0) + 1
+                    f.name = f"{display}__o{self.overload_n}"
+                info.methods[f.name] = f
+                if match is None and "override" not in f.modifiers:
+                    info.overloads.setdefault(display, [x for x in info.methods.values()
+                                                        if getattr(x, "display", x.name) == display and x is not f])
+                    if f not in info.overloads[display]:
+                        info.overloads[display].append(f)
+
+    def overload_candidates(self, info, display):
+        """All callable versions of a method: most-derived first, one per parameter signature."""
+        seen, out = set(), []
+        for c in info.chain() + info.all_interfaces():
+            for f in c.methods.values():
+                if getattr(f, "display", f.name) != display:
+                    continue
+                sig = tuple(self.sig_of(f, info, c))
+                if sig not in seen:
+                    seen.add(sig)
+                    out.append(f)
+        return out
 
     def pick_overload(self, group, args, loc, what):
         """Choose the overload whose parameter types fit the arguments best."""
@@ -2040,8 +2089,11 @@ class Checker:
             # implicit this method
             if self.ctx.cls is not None:
                 m = self.ctx.cls.find_method(c.name)
-                if m is not None and m.owner is not None and c.name in m.owner.overloads:
-                    m = self.pick_overload(m.owner.overloads[c.name], e.args, e.loc, f"'{c.name}'")
+                cands = self.overload_candidates(self.ctx.cls, c.name)
+                if len(cands) > 1:
+                    m = self.pick_overload(cands, e.args, e.loc, f"'{c.name}'")
+                elif cands:
+                    m = cands[0]
                 if m is not None:
                     if m.owner is not None:
                         self.check_visible(m.owner, self.fun_visibility(m), c.name, c.loc)
@@ -2129,12 +2181,11 @@ class Checker:
                 self.err("`super` needs a base class", c.loc)
                 return ERROR
             impl = None
-            for k in cls.base.chain():
-                if c.name in k.methods:
-                    impl = k.methods[c.name]
-                    break
-            if impl is None:
-                impl = self.find_impl(cls.base, c.name)
+            cands = [f for f in self.overload_candidates(cls.base, c.name) if not f.is_abstract]
+            if len(cands) > 1:
+                impl = self.pick_overload(cands, e.args, e.loc, f"'{c.name}'")
+            elif cands:
+                impl = cands[0]
             if impl is None or impl.is_abstract:
                 self.err(f"'{cls.base.name}' has no implementation of '{c.name}' to call", c.loc)
                 return ERROR
@@ -2197,8 +2248,11 @@ class Checker:
             return STRING
         if isinstance(bt, ClassTy):
             m = bt.info.find_method(name)
-            if m is not None and m.owner is not None and name in m.owner.overloads:
-                m = self.pick_overload(m.owner.overloads[name], e.args, e.loc, f"'{name}'")
+            cands = self.overload_candidates(bt.info, name)
+            if len(cands) > 1:
+                m = self.pick_overload(cands, e.args, e.loc, f"'{name}'")
+            elif cands:
+                m = cands[0]
             if m is not None:
                 e.kind = "method"
                 if m.decl and m.owner is not None:

@@ -1,0 +1,11 @@
+rect 4.0x6.0
+rect 4.0x9.0
+rect
+a shape, verbosely
+square 4.0
+no longer a square
+shape
+square with side 2.0
+this is a shape
+square 4.5
+str:hi int:7
