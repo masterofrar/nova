@@ -1,0 +1,46 @@
+// fold/reduce/partition/zip/chunked/windowed/flatten/flatMap/sort..., map helpers and entries
+data class Emp(val name: String, val dept: String, val salary: Int)
+fun main() {
+    val xs = [5, 3, 8, 1, 9, 2]
+    println(xs.fold(0) { acc, x -> acc + x })
+    println(xs.reduce { a, b -> if (a > b) a else b })
+    val (small, big) = xs.partition { it < 5 }
+    println("$small $big")
+    println(xs.zip(["a", "b", "c"]))
+    println(xs.chunked(4))
+    println(xs.windowed(3))
+    println([[1, 2], [3], []].flatten())
+    println(xs.flatMap { [it, it * 10] })
+    println(["1", "x", "3"].mapNotNull { it.toIntOrNull() })
+    println([1, null, 3].filterNotNull())
+    println(xs.indexOfFirst { it > 7 })
+    println(xs.takeWhile { it > 2 })
+    println(xs.dropWhile { it > 2 })
+    println(xs.average())
+    var ys = [4, 1, 3]
+    ys.sort()
+    println(ys)
+    ys.sortDescending()
+    println(ys)
+    val emps = [Emp("ann", "eng", 120), Emp("bob", "ops", 90), Emp("cy", "eng", 100)]
+    var sorted = emps.toMutableList()
+    sorted.sortBy { it.salary }
+    println(sorted.map { it.name })
+    println(emps.distinctBy { it.dept }.map { it.name })
+    println(["a", "bb"].associateWith { it.length })
+    println(["x" to 1, "y" to 2].toMap())
+    println(xs.subList(1, 3))
+    val m = mapOf("a" to 1, "b" to 2, "c" to 3)
+    println(m.getOrElse("z") { -1 })
+    println(m.containsValue(2))
+    m.forEach { k, v -> print("$k:$v ") }
+    println()
+    println(m.filterKeys { it != "b" })
+    println(m.filterValues { it > 1 })
+    println(m.mapValues { it.value * 100 })
+    println(m.entries)
+    for ((k, v) in m.entries) print("$k$v ")
+    println()
+    println(m.toList())
+    println(emps.groupBy { it.dept }.mapValues { e -> e.value.sumOf { it.salary } })
+}

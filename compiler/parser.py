@@ -236,6 +236,10 @@ class Parser:
             return A.TypeAlias(t.loc, name_tok.value, self.parse_type(allow_ref=False))
         if t.is_kw("val") or t.is_kw("var"):
             v = self.parse_var_decl()
+            if isinstance(v, A.FunDecl):
+                if not top:
+                    self.error("extension properties must be declared at the top level", t)
+                return v
             if in_class:
                 pd = A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
                 self.parse_accessors(pd)
@@ -376,6 +380,34 @@ class Parser:
         self.pop_nl()
         return params
 
+    def parse_secondary_ctor(self, cls_name, n, members):
+        """constructor(p) : this(args) { body }  ==>
+           companion fun __ctorN(p): C { var __o = C(args); __o.__secN(p); return __o }"""
+        loc = self.next().loc
+        params = self.parse_params()
+        dargs = []
+        if self.accept_sym(":"):
+            t = self.peek()
+            if not t.is_kw("this"):
+                self.error("a secondary constructor must call the primary one: constructor(...) : this(...)", t)
+            self.next()
+            dargs = self.parse_call_args()
+        body = None
+        if self.at_sym("{"):
+            body = self.parse_block()
+        ret = A.TypeRef(loc, cls_name)
+        stmts = [A.VarDecl(loc, "__o", None, A.Call(loc, A.Name(loc, cls_name), dargs), True)]
+        if body is not None and body.stmts:
+            sec = A.FunDecl(loc, f"__sec{n}", [A.Param(p.name, p.type, None, p.loc) for p in params], None, body,
+                            modifiers={"mut", "private"})
+            members.append(sec)
+            stmts.append(A.ExprStmt(loc, A.Call(loc, A.Member(loc, A.Name(loc, "__o"), f"__sec{n}"),
+                                                [A.Arg(A.Name(loc, p.name)) for p in params])))
+        stmts.append(A.Return(loc, A.Name(loc, "__o")))
+        f = A.FunDecl(loc, f"__ctor{n}", params, ret, A.Block(loc, stmts))
+        f.secondary_ctor = True
+        return f
+
     def parse_class(self, mods):
         kw = self.next()
         kind = kw.value
@@ -401,6 +433,7 @@ class Parser:
                 if not self.accept_sym(","):
                     break
         members = []
+        secondary = []
         if self.raw().is_sym("{") or (self.peek().is_sym("{")):
             self.expect_sym("{")
             self.push_nl(False)
@@ -408,8 +441,17 @@ class Parser:
             while not self.at_sym("}"):
                 if self.peek().kind == "EOF":
                     self.error("missing '}' at end of class", kw)
-                members.append(self.parse_decl(in_class=True))
+                if self.peek().kind == "IDENT" and self.peek().value == "constructor" and self.peek(1).is_sym("("):
+                    secondary.append(self.parse_secondary_ctor(name_tok.value, len(secondary) + 1, members))
+                else:
+                    members.append(self.parse_decl(in_class=True))
                 self.skip_nl()
+            if secondary:
+                comp = next((m for m in members if isinstance(m, A.Companion)), None)
+                if comp is None:
+                    comp = A.Companion(kw.loc, [])
+                    members.append(comp)
+                comp.members.extend(secondary)
             self.pop_nl()
             self.expect_sym("}")
         if kind == "interface":
@@ -548,6 +590,39 @@ class Parser:
 
     def parse_var_decl(self):
         kw = self.next()
+        if self.peek().kind == "IDENT" and kw.value == "val":
+            # extension property:  val Type.name: T get() = ...
+            save = self.i
+            try:
+                rt = self.parse_type(allow_ref=False)
+                is_ext = self.at_sym(".") and self.peek(1).kind == "IDENT"
+            except NovaError:
+                is_ext = False
+            if is_ext:
+                self.next()
+                name = self.expect_ident("a property name")
+                self.expect_sym(":")
+                ty = self.parse_type(allow_ref=False)
+                self.skip_nl_if_ignoring()
+                g = self.peek()
+                if not (g.kind == "IDENT" and g.value == "get"):
+                    while self.raw().kind == "NEWLINE":
+                        self.i += 1
+                    g = self.peek()
+                if not (g.kind == "IDENT" and g.value == "get"):
+                    self.error("an extension property needs a getter: val Type.name: T get() = ...", g)
+                self.next()
+                self.expect_sym("(")
+                self.expect_sym(")")
+                if self.accept_sym("="):
+                    self.skip_nl_if_ignoring()
+                    body = self.parse_expr()
+                else:
+                    body = self.parse_block()
+                f = A.FunDecl(kw.loc, name.value, [], ty, body, receiver=rt)
+                f.ext_prop = True
+                return f
+            self.i = save
         if self.at_sym("("):
             # val (a, b) = expr
             self.next()
@@ -1141,6 +1216,9 @@ data class Pair<A, B>(val first: A, val second: B) {
 }
 data class Triple<A, B, C>(val first: A, val second: B, val third: C) {
     override fun toString(): String = "($first, $second, $third)"
+}
+data class MapEntry<K, V>(val key: K, val value: V) {
+    override fun toString(): String = "$key=$value"
 }
 """
 

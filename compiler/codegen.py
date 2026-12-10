@@ -1176,6 +1176,11 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "object_value_member":
             return self.gen(e.as_object)
+        if k == "ext_prop":
+            f = e.fun
+            key = self.c.type_key(strip_ref(f.receiver))
+            rc = self.place(e.obj) if isinstance(e.obj.ty, RefTy) else f"&({self.place(e.obj)})"
+            return f"ext_{key}_{f.name}({rc})"
         if k == "enum_case":
             return f"{e.enum.name}::{e.name}"
         if k == "enum_entries":
@@ -1239,6 +1244,8 @@ class Gen:
                     return f"({obj}).keys()"
                 if e.name == "values":
                     return f"({obj}).values()"
+                if e.name == "entries":
+                    return f"({obj}).iter_pairs().map(|(__k, __v)| MapEntry::__make(__k.clone(), __v.clone())).collect::<Vec<_>>()"
         return f"/* member {e.name} */"
 
     def g_Index(self, e, mode):
@@ -1950,8 +1957,114 @@ class Gen:
         parts.append("}")
         return "{ " + " ".join(parts) + " }"
 
+    def pair_make(self, a, b):
+        return f"Pair::__make({a}, {b})"
+
+    def more_list_code(self, e, name, r, el, by_ref, a):
+        if name == "flatMap":
+            ext = "__o.extend(__f(__x).iter().cloned());" if getattr(e, "ret_borrowed", False) else "__o.extend(__f(__x));"
+            return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; let mut __o = Vec::new(); for __x in {r}.iter() {{ {ext} }} __o }}"
+        if name == "mapNotNull":
+            return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {r}.iter().filter_map(|__x| __f(__x)).collect::<Vec<_>>() }}"
+        if name == "filterNotNull":
+            return f"{r}.iter().filter_map(|__x| __x.clone()).collect::<Vec<_>>()"
+        if name == "fold":
+            init = self.gen(e.args[0].value)
+            return (f"{{ let mut __f = {self.lam(e, 1, [False, True])}; let mut __acc = {init}; "
+                    f"for __x in {r}.iter() {{ __acc = __f(__acc, __x); }} __acc }}")
+        if name == "reduce":
+            return (f"{{ let mut __f = {self.lam(e, 0, [False, True])}; let mut __it = {r}.iter(); "
+                    f"let mut __acc = __it.next().expect(\"reduce on an empty list\").clone(); "
+                    f"for __x in __it {{ __acc = __f(__acc, __x); }} __acc }}")
+        if name == "partition":
+            return (f"{{ let mut __f = {self.lam(e, 0, by_ref)}; let (__a, __b): (Vec<_>, Vec<_>) = "
+                    f"{r}.iter().cloned().partition(|__x| __f(__x)); {self.pair_make('__a', '__b')} }}")
+        if name == "zip":
+            o = self.place(e.args[0].value)
+            return (f"{r}.iter().cloned().zip(({o}).iter().cloned())"
+                    f".map(|(__a, __b)| {self.pair_make('__a', '__b')}).collect::<Vec<_>>()")
+        if name == "chunked":
+            return f"{r}.chunks(({a(0)}).max(1) as usize).map(|__c| __c.to_vec()).collect::<Vec<_>>()"
+        if name == "windowed":
+            return f"{r}.windows(({a(0)}).max(1) as usize).map(|__c| __c.to_vec()).collect::<Vec<_>>()"
+        if name == "flatten":
+            return f"{r}.iter().flat_map(|__v| __v.iter().cloned()).collect::<Vec<_>>()"
+        if name == "indexOfFirst":
+            return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {r}.iter().position(|__x| __f(__x)).map(|__i| __i as i64).unwrap_or(-1) }}"
+        if name == "takeWhile":
+            return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {r}.iter().take_while(|__x| __f(*__x)).cloned().collect::<Vec<_>>() }}"
+        if name == "dropWhile":
+            return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {r}.iter().skip_while(|__x| __f(*__x)).cloned().collect::<Vec<_>>() }}"
+        if name == "distinctBy":
+            return (f"{{ let mut __f = {self.lam(e, 0, by_ref)}; let mut __seen = ::std::collections::HashSet::new(); "
+                    f"{r}.iter().filter(|__x| __seen.insert(__f(*__x))).cloned().collect::<Vec<_>>() }}")
+        if name == "average":
+            return (f"{{ let __v = &{r}; if __v.is_empty() {{ f64::NAN }} else "
+                    f"{{ __v.iter().map(|__x| *__x as f64).sum::<f64>() / __v.len() as f64 }} }}")
+        if name in ("sort", "sortDescending"):
+            cmp = "__a.partial_cmp(__b)" if name == "sort" else "__b.partial_cmp(__a)"
+            return f"{self.place_mut(e.recv)}.sort_by(|__a, __b| {cmp}.unwrap_or(::std::cmp::Ordering::Equal))"
+        if name in ("sortBy", "sortByDescending"):
+            x, y = ("__a", "__b") if name == "sortBy" else ("__b", "__a")
+            return (f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {self.place_mut(e.recv)}.sort_by(|__a, __b| "
+                    f"{{ let __ka = __f({x}); let __kb = __f({y}); __ka.partial_cmp(&__kb).unwrap_or(::std::cmp::Ordering::Equal) }}) }}")
+        if name == "associateWith":
+            return (f"{{ let mut __f = {self.lam(e, 0, by_ref)}; let mut __m = NMap::new(); "
+                    f"for __x in {r}.iter() {{ let __v = __f(__x); __m.put(__x.clone(), __v); }} __m }}")
+        if name == "toMap":
+            return f"NMap::from_pairs({r}.iter().map(|__p| (__p.first.clone(), __p.second.clone())).collect())"
+        if name == "subList":
+            return f"{r}[({a(0)} as usize)..({a(1)} as usize)].to_vec()"
+        return None
+
+    def more_map_code(self, e, name, r, bt, a, aref):
+        if name == "getOrElse":
+            return (f"{{ let __k = {a(0)}; match {r}.get(&__k) {{ Some(__v) => __v.clone(), "
+                    f"None => {{ let mut __f = {self.lam(e, 1, None)}; __f() }} }} }}")
+        if name == "containsValue":
+            return f"{r}.values().contains({aref(0)})"
+        if e.builtin == "map_forEach":
+            return f"{{ let mut __f = {self.lam(e, 0, [False, True])}; for (__k, __v) in {r}.iter_pairs() {{ __f(__k.clone(), __v); }} }}"
+        if name == "filterKeys":
+            return (f"{{ let mut __f = {self.lam(e, 0, None)}; NMap::from_pairs({r}.iter_pairs()"
+                    f".filter(|(__k, _)| __f((*__k).clone())).map(|(__k, __v)| (__k.clone(), __v.clone())).collect()) }}")
+        if name == "filterValues":
+            return (f"{{ let mut __f = {self.lam(e, 0, [True])}; NMap::from_pairs({r}.iter_pairs()"
+                    f".filter(|(_, __v)| __f(*__v)).map(|(__k, __v)| (__k.clone(), __v.clone())).collect()) }}")
+        if name == "mapValues":
+            return (f"{{ let mut __f = {self.lam(e, 0, None)}; NMap::from_pairs({r}.iter_pairs()"
+                    f".map(|(__k, __v)| (__k.clone(), __f(MapEntry::__make(__k.clone(), __v.clone())))).collect()) }}")
+        if e.builtin == "map_toList":
+            return f"{r}.iter_pairs().map(|(__k, __v)| {self.pair_make('__k.clone()', '__v.clone()')}).collect::<Vec<_>>()"
+        return None
+
+    def scope_fn(self, e):
+        lam, recv = e.scope_lam, e.scope_recv
+        apply = e.builtin == "scope_apply"
+        saved = self.ctx
+        rt = strip_ref(recv.ty)
+        self.ctx = Ctx(cls=rt.info if isinstance(rt, ClassTy) else None, ret=saved.ret)
+        self.ctx.locals = getattr(saved, "locals", None)
+        body = self.block_expr(lam.body, None if apply else e.scope_ret)
+        self.ctx = saved
+        if not apply and getattr(e, "scope_copy", False):
+            body = f"({body}).clone()"
+        if e.scope_place:
+            ref = f"&mut {self.place_mut(recv)}" if e.scope_mut else f"&{self.place(recv)}"
+            if apply:
+                if getattr(e, "is_stmt", False):
+                    return f"{{ let this = {ref}; {body}; }}"
+                return f"{{ {{ let this = {ref}; {body}; }} ({self.place(recv)}).clone() }}"
+            return f"{{ let this = {ref}; {body} }}"
+        val = self.gen(recv)
+        if apply:
+            return f"{{ let mut __r = {val}; {{ let this = &mut __r; {body}; }} __r }}"
+        return f"{{ let mut __r = {val}; let this = &mut __r; {body} }}"
+
     def builtin_method(self, e, recv_override, bt):
         name = e.builtin
+        if name in ("scope_apply", "scope_run"):
+            return self.scope_fn(e)
         args = e.args
         recv = recv_override if recv_override is not None else self.place(e.recv)
         r = f"({recv})"
@@ -2178,11 +2291,17 @@ class Gen:
                     sep = self.place(args[0].value)
                     return f"ljoin_map(&{r}, ({sep}).as_str(), {self.lam(e, 1, by_ref)})"
                 return f"ljoin_map(&{r}, \", \", {self.lam(e, 0, by_ref)})"
+            more = self.more_list_code(e, name, r, el, by_ref, a)
+            if more is not None:
+                return more
             if name == "groupBy":
                 return f"lgroup_by(&{r}, {self.lam(e, 0, by_ref)})"
             if name == "associateBy":
                 return f"lassociate_by(&{r}, {self.lam(e, 0, by_ref)})"
         if isinstance(bt, MapTy):
+            more = self.more_map_code(e, name, r, bt, a, aref)
+            if more is not None:
+                return more
             if name == "containsKey":
                 return f"{r}.contains_key({aref(0)})"
             if name == "get":

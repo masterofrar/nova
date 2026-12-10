@@ -54,7 +54,7 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
-                "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set"}
+                "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with"}
 
 
 RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
@@ -173,7 +173,7 @@ class Checker:
                 f = self.declare_fun(d, None)
                 if d.receiver:
                     key = self.type_key(f.receiver)
-                    self.exts[(key, d.name)] = f
+                    self.exts[(key, ("__prop_" if getattr(d, "ext_prop", False) else "") + d.name)] = f
                 else:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
         self.link_overloads()
@@ -1082,6 +1082,7 @@ class Checker:
         if isinstance(s, A.VarDecl):
             self.check_var_decl(s)
         elif isinstance(s, A.ExprStmt):
+            s.expr.is_stmt = True
             t = self.check_expr(s.expr, None, stmt=True)
             if isinstance(strip_ref(t), ResultTy) and not isinstance(s.expr, (A.IfExpr, A.WhenExpr)):
                 self.err("this Result is ignored; handle the error or propagate it with `?`", s.expr.loc,
@@ -1311,6 +1312,9 @@ class Checker:
         while isinstance(e, (A.Member, A.Index)):
             e = e.obj
         if isinstance(e, A.This) or (isinstance(e, A.Name) and getattr(e, "field", None) is not None):
+            if getattr(self.ctx, "scope_block", False) and not self.ctx.mut_this:
+                self.err("this value can't be changed here: call apply/run on a `var` (or a new value)", loc)
+                return
             if not self.ctx.mut_this and self.ctx.cls is not None and not getattr(self.ctx, "in_ctor", False):
                 if self.ctx.fun is not None:
                     self.err(f"method '{self.ctx.fun.name}' changes the object; declare it `mut fun {self.ctx.fun.name}`", loc)
@@ -1608,6 +1612,216 @@ class Checker:
         self.err("`super` must be followed by a method call, e.g. super.describe()", e.loc)
         return ERROR
 
+    def pair_of(self, a, b):
+        return ClassTy(self.classes["Pair"], [a, b])
+
+    def owned_ret(self, ft, e, what):
+        r = ft.ret
+        if isinstance(r, RefTy):
+            if is_cheap(r.inner):
+                return r.inner
+            e.ret_borrowed = True
+            return r.inner
+        return r
+
+    def more_list_methods(self, e, bt, name, n, want, arg):
+        el = bt.elem
+        lp = el if is_cheap(el) else RefTy(el)
+        if name == "flatMap":
+            ft = self.lam_arg(e, 0, [lp], None)
+            r = self.owned_ret(ft, e, name)
+            if not isinstance(strip_ref(r), ListTy):
+                if r is not ERROR:
+                    self.err("flatMap { } must return a list", e.loc)
+                return ERROR
+            return ListTy(strip_ref(r).elem)
+        if name == "mapNotNull":
+            ft = self.lam_arg(e, 0, [lp], None)
+            r = self.owned_ret(ft, e, name)
+            if getattr(e, "ret_borrowed", False):
+                self.err("mapNotNull { } must return new values; use .copy()", e.loc)
+            return ListTy(r.inner if isinstance(r, NullableTy) else r)
+        if name == "filterNotNull":
+            want(0)
+            if not isinstance(el, NullableTy):
+                self.err("filterNotNull() is for lists of nullable values", e.loc)
+                return ListTy(el)
+            return ListTy(el.inner)
+        if name == "fold":
+            if want(2):
+                a0 = e.args[0].value
+                t0r = self.check_expr(a0)
+                t0 = strip_ref(t0r)
+                if isinstance(t0r, RefTy) and not is_cheap(t0):
+                    self.err("fold's start value must be owned; use .copy()", a0.loc)
+                self.lam_arg(e, 1, [t0, lp], t0)
+                return t0
+            return ERROR
+        if name == "reduce":
+            self.lam_arg(e, 0, [el, lp], el)
+            return el
+        if name == "partition":
+            self.lam_arg(e, 0, [lp], BOOL)
+            return self.pair_of(ListTy(el), ListTy(el))
+        if name == "zip":
+            if want(1):
+                ot = strip_ref(self.check_expr(e.args[0].value))
+                if not isinstance(ot, ListTy):
+                    if ot is not ERROR:
+                        self.err("zip needs another list", e.args[0].value.loc)
+                    return ERROR
+                return ListTy(self.pair_of(el, ot.elem))
+            return ERROR
+        if name in ("chunked", "windowed"):
+            if want(1):
+                arg(0, INT)
+            return ListTy(ListTy(el))
+        if name == "flatten":
+            want(0)
+            if not isinstance(el, ListTy):
+                self.err("flatten() is for a list of lists", e.loc)
+                return ERROR
+            return ListTy(el.elem)
+        if name == "indexOfFirst":
+            self.lam_arg(e, 0, [lp], BOOL)
+            return INT
+        if name in ("takeWhile", "dropWhile", "distinctBy"):
+            if name == "distinctBy":
+                ft = self.lam_arg(e, 0, [lp], None)
+                k = self.owned_ret(ft, e, name)
+                self.check_key_type(k, e.loc, "distinctBy keys")
+            else:
+                self.lam_arg(e, 0, [lp], BOOL)
+            return ListTy(el)
+        if name == "average":
+            want(0)
+            if el not in (INT, FLOAT):
+                self.err("average() needs a list of numbers", e.loc)
+            return FLOAT
+        if name in ("sort", "sortDescending"):
+            want(0)
+            if not self.satisfies(el, COMPARABLE):
+                self.err(f"{name}() needs numbers or strings; use sortBy {{ }}", e.loc)
+            self.check_mutable_arg(e.recv)
+            return UNIT
+        if name in ("sortBy", "sortByDescending"):
+            ft = self.lam_arg(e, 0, [lp], None)
+            k = strip_ref(ft.ret)
+            if k not in (INT, FLOAT, STRING, CHAR, ERROR):
+                self.err(f"{name} {{ }} must return a number or string", e.loc)
+            self.check_mutable_arg(e.recv)
+            return UNIT
+        if name == "toMutableList":
+            want(0)
+            e.builtin = "toList"
+            return ListTy(el)
+        if name == "associateWith":
+            ft = self.lam_arg(e, 0, [lp], None)
+            v = self.owned_ret(ft, e, name)
+            self.check_key_type(el, e.loc, "map keys")
+            return MapTy(el, v)
+        if name == "toMap":
+            want(0)
+            if not (isinstance(el, ClassTy) and el.info is self.classes.get("Pair")):
+                self.err("toMap() needs a list of pairs (a to b)", e.loc)
+                return ERROR
+            self.check_key_type(el.args[0], e.loc, "map keys")
+            return MapTy(el.args[0], el.args[1])
+        if name == "subList":
+            if want(2):
+                arg(0, INT)
+                arg(1, INT)
+            return ListTy(el)
+        return None
+
+    def more_map_methods(self, e, bt, name, n, want, arg):
+        k, v = bt.k, bt.v
+        vp = v if is_cheap(v) else RefTy(v)
+        if name == "getOrElse":
+            if n != 2:
+                self.err("write map.getOrElse(key) { default }", e.loc)
+                return ERROR
+            arg(0, k)
+            self.lam_arg(e, 1, [], v)
+            return v
+        if name == "containsValue":
+            if want(1):
+                arg(0, v)
+            return BOOL
+        if name == "forEach" and n == 1 and isinstance(e.args[0].value, A.Lambda) and len(e.args[0].value.params) == 2:
+            self.lam_arg(e, 0, [k, vp], UNIT)
+            e.builtin = "map_forEach"
+            return UNIT
+        if name in ("filterKeys", "filterValues"):
+            self.lam_arg(e, 0, [k] if name == "filterKeys" else [vp], BOOL)
+            return MapTy(k, v)
+        if name == "mapValues":
+            ent = ClassTy(self.classes["MapEntry"], [k, v])
+            ft = self.lam_arg(e, 0, [ent], None)
+            r = self.owned_ret(ft, e, name)
+            if getattr(e, "ret_borrowed", False):
+                self.err("mapValues { } must return new values; use .copy()", e.loc)
+            return MapTy(k, r)
+        if name == "toList":
+            want(0)
+            e.builtin = "map_toList"
+            return ListTy(self.pair_of(k, v))
+        return None
+
+    def writable_recv(self, r):
+        """Can a scope function change this receiver? (a temporary, or a `var` / mutable borrow)"""
+        root = r
+        while isinstance(root, (A.Member, A.Index)):
+            root = root.obj
+        if isinstance(root, A.Name) and getattr(root, "kind", None) == "var":
+            v = root.var
+            return v.mutable or (isinstance(v.ty, RefTy) and v.ty.mut)
+        if isinstance(root, A.This) or (isinstance(root, A.Name) and getattr(root, "kind", None) == "field"):
+            return bool(self.ctx.mut_this)
+        return not isinstance(r, (A.Name, A.Member, A.Index, A.This))
+
+    def check_scope_fn(self, e, name, recv, bt, lam):
+        """x.apply { ... } / x.run { ... } / with(x) { ... }: the block sees x as `this`."""
+        if lam.params:
+            self.err(f"`{name}` blocks take no parameters; the value is `this` inside", lam.loc)
+        is_place = isinstance(recv, (A.Name, A.Member, A.Index, A.This))
+        e.scope_mut = self.writable_recv(recv)
+        e.scope_place = is_place
+        saved_ctx = self.ctx
+        ctx = FunCtx(ret=None, cls=None, this_ty=bt, mut_this=e.scope_mut, is_lambda=True, ext_recv=bt)
+        ctx.fun = saved_ctx.fun if saved_ctx else None
+        ctx.scope_block = True
+        self.ctx = ctx
+        value_needed = name in ("run", "with")
+        body_t = self.check_block(lam.body, value_needed=value_needed)
+        self.ctx = saved_ctx
+        lam.scope_recv = True
+        e.kind = "builtin_method"
+        e.recv = recv
+        e.builtin = "scope_" + ("apply" if name == "apply" else "run")
+        e.scope_lam = lam
+        e.scope_recv = recv
+        if name == "apply":
+            if is_place and not e.scope_mut:
+                pass        # read-only look at the value
+            return bt if not isinstance(bt, RefTy) else bt
+        r = body_t
+        if isinstance(r, RefTy):
+            if is_cheap(r.inner):
+                r = r.inner
+            else:
+                e.scope_copy = True
+                r = r.inner
+        e.scope_ret = r
+        return r
+
+    def static_funs(self, info):
+        out = []
+        for name, sm in info.statics.items():
+            if isinstance(sm, FunInfo):
+                out.extend(getattr(info, "static_overloads", {}).get(name, [sm]))
+        return out
+
     def nested_name(self, name):
         """Resolve Outer.Inner, or a bare Inner (inside Outer, or when unique) to its internal name."""
         if "." in name:
@@ -1710,7 +1924,10 @@ class Checker:
                     e.field = f
                     e.kind = "field"
                     e.this_ty = rt
-                    return f.ty
+                    fty = self.subst(f.ty or self.field_type(f, e.loc), self.inst(rt, f.owner))
+                    if getattr(self.ctx, "scope_block", False):
+                        return self.field_read_type(e, f, fty, True)
+                    return fty
             if e.name in ("length", "size"):
                 mem = A.Member(e.loc, A.This(e.loc), e.name)
                 e.kind = "this_prop"
@@ -1819,7 +2036,10 @@ class Checker:
             return ListTy(exp_elem)
         t = None
         for it in e.items:
-            it_t = self.check_expr(it, exp_elem)
+            hint = exp_elem
+            if hint is None and t is not None and isinstance(it, A.ListLit) and not it.items:
+                hint = strip_ref(t)     # [[1, 2], []]: the empty list takes its type from the others
+            it_t = self.check_expr(it, hint)
             if isinstance(it_t, RefTy) and not is_cheap(it_t.inner):
                 self.err("a borrowed value can't be stored in a list; use `.copy()`", it.loc)
             if exp_elem is not None:
@@ -2531,6 +2751,9 @@ class Checker:
         if isinstance(bt, ListTy) and name in ("size", "lastIndex", "indices"):
             e.kind = "builtin_prop"
             return RANGE if name == "indices" else INT
+        if isinstance(bt, MapTy) and name == "entries":
+            e.kind = "builtin_prop"
+            return ListTy(ClassTy(self.classes["MapEntry"], [bt.k, bt.v]))
         if isinstance(bt, MapTy) and name in ("size", "keys", "values"):
             e.kind = "builtin_prop"
             if name == "keys":
@@ -2540,6 +2763,13 @@ class Checker:
             return INT
         if bt is ERROR:
             return ERROR
+        ext = self.exts.get((self.type_key(bt), "__prop_" + name))
+        if ext is not None:
+            e.kind = "ext_prop"
+            e.fun = ext
+            if e.safe:
+                self.err("use ?.let { it.%s } for an extension property on a nullable value" % name, e.loc)
+            return self.fun_ret(ext, e.loc)
         self.err(f"{bt} has no property '{name}'", e.loc)
         return ERROR
 
@@ -2648,6 +2878,14 @@ class Checker:
                 if "object" in info.modifiers:
                     self.err(f"'{c.name}' is an object: there is exactly one, so use {c.name}.member directly", e.loc)
                     return ERROR
+                secs = [sf for sf in self.static_funs(info) if getattr(sf.decl, "secondary_ctor", False)]
+                if secs:
+                    primary = FunInfo(info.name, info.ctor_params, ClassTy(info), None, info, [], None, set())
+                    pick = self.pick_overload([primary] + secs, e.args, e.loc, f"constructor of {info.name}")
+                    if pick is not None and pick is not primary:
+                        e.kind = "static_call"
+                        e.fun = pick
+                        return self.call_fun(e, pick, expected)
                 e.kind = "ctor"
                 e.cls = info
                 subst = {}
@@ -3300,6 +3538,13 @@ class Checker:
             self.check_key_type(k, e.loc, "map keys")
             e.key_ty, e.val_ty = k, v
             return MapTy(k, v)
+        if name == "with":
+            if len(args) != 2 or not isinstance(args[1].value, A.Lambda):
+                self.err("write with(value) { ... }", e.loc)
+                return ERROR
+            t = self.check_expr(args[0].value)
+            bt = strip_ref(t)
+            return self.check_scope_fn(e, "with", args[0].value, bt, args[1].value)
         if name in ("panic", "TODO"):
             if name == "panic":
                 if nargs(1):
@@ -3578,6 +3823,8 @@ class Checker:
             return STRING
         if name == "copy" and n == 0 and not is_cheap(bt) and bt is not ERROR:
             return bt
+        if name in ("apply", "run") and n == 1 and isinstance(args[0].value, A.Lambda) and bt is not ERROR:
+            return self.check_scope_fn(e, name, e.recv, bt, args[0].value)
         if name in ("let", "also", "takeIf") and n == 1 and bt is not ERROR:
             lp = bt if is_cheap(bt) else RefTy(bt)
             if name == "let":
@@ -3784,6 +4031,9 @@ class Checker:
             if name in ("filter", "filterNot"):
                 self.lam_arg(e, 0, [lp], BOOL)
                 return ListTy(el)
+            r = self.more_list_methods(e, bt, name, n, want, arg)
+            if r is not None:
+                return r
             if name in ("forEach",):
                 self.lam_arg(e, 0, [lp], UNIT)
                 return UNIT
@@ -3870,6 +4120,9 @@ class Checker:
                     self.err("grouping keys must be simple values", e.loc)
                 return MapTy(k, ListTy(el)) if name == "groupBy" else MapTy(k, el)
         if isinstance(bt, MapTy):
+            r = self.more_map_methods(e, bt, name, n, want, arg)
+            if r is not None:
+                return r
             if name in ("containsKey",):
                 if want(1):
                     arg(0, bt.k)

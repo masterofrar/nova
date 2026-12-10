@@ -1,0 +1,59 @@
+// secondary constructors, apply/run/with, extension properties
+class Temp(val celsius: Float) {
+    var label = "plain"
+    constructor(f: Int) : this((f.toFloat() - 32.0) * 5.0 / 9.0)
+    constructor(c: Float, tag: String) : this(c) {
+        label = tag
+        println("made $tag")
+    }
+    override fun toString(): String = "$celsius°C ($label)"
+}
+fun main() {
+    println(Temp(100.0))
+    println(Temp(212))
+    println(Temp(21.5, "room"))
+    scopeDemo()
+    extDemo()
+}
+
+class Config {
+    var host = "localhost"
+    var port = 80
+    var tags: List<String> = []
+    fun url(): String = "http://$host:$port"
+}
+data class C(var n: Int)
+fun scopeDemo() {
+    val cfg = Config().apply {
+        host = "example.com"
+        port = 8080
+        tags.add("prod")
+    }
+    println(cfg.url())
+    println(cfg.tags)
+    var c = C(1)
+    c.apply { n = 5 }
+    println(c)
+    println(c.run { n * 2 })
+    println(with(cfg) { "$host has ${tags.size} tag(s)" })
+    val len = "hello".run { length + 1 }
+    println(len)
+    val copy = c.apply { n += 1 }
+    println("$c $copy")
+}
+
+data class Point(val x: Float, val y: Float)
+val Point.length: Float get() = sqrt(x * x + y * y)
+val String.shouty: String get() = uppercase() + "!"
+val List<Int>.total: Int get() {
+    var t = 0
+    for (v in this) t += v
+    return t
+}
+fun extDemo() {
+    println(Point(3.0, 4.0).length)
+    println("hey".shouty)
+    println([1, 2, 3].total)
+    val p = Point(6.0, 8.0)
+    println(p.length)
+}

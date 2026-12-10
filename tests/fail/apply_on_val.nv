@@ -1,0 +1,6 @@
+// expect: this value can't be changed here
+data class C(var n: Int)
+fun main() {
+    val c = C(1)
+    c.apply { n = 2 }
+}
