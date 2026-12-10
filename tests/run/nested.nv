@@ -1,0 +1,35 @@
+// nested classes and enums, sealed hierarchies with nested subclasses, objects extending a class
+sealed class Shape {
+    data class Circle(val r: Float) : Shape()
+    data class Rect(val w: Float, val h: Float) : Shape()
+    object Empty : Shape()
+}
+fun area(s: ref Shape): Float = when (s) {
+    is Shape.Circle -> 3.0 * s.r * s.r
+    is Shape.Rect -> s.w * s.h
+    else -> 0.0
+}
+class Garage {
+    enum class Size { Small, Large }
+    data class Car(val name: String, val size: Size)
+    var cars: List<Car> = []
+    mut fun park(name: String, size: Size) { cars.add(Car(name, size)) }
+    fun large(): Int = cars.count { it.size == Size.Large }
+}
+fun main() {
+    val shapes: List<Shape> = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)]
+    for (s in shapes) println("$s -> ${area(s)}")
+    var g = Garage()
+    g.park("mini", Garage.Size.Small)
+    g.park("truck", Garage.Size.Large)
+    println(g.large())
+    println(g.cars)
+    val c: Garage.Car = Garage.Car("van", Garage.Size.Large)
+    println(c)
+    extra()
+}
+fun extra() {
+    val e: Shape = Shape.Empty
+    println(area(ref e))
+    println(e is Shape.Empty)
+}

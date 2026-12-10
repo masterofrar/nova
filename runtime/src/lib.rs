@@ -36,6 +36,39 @@ impl Str {
     pub fn uppercase(&self) -> Str { Str::from(self.0.to_uppercase()) }
     pub fn lowercase(&self) -> Str { Str::from(self.0.to_lowercase()) }
     pub fn trim(&self) -> Str { Str::new(self.0.trim()) }
+    pub fn trim_start(&self) -> Str { Str::new(self.0.trim_start()) }
+    pub fn trim_end(&self) -> Str { Str::new(self.0.trim_end()) }
+    pub fn trim_indent(&self) -> Str {
+        let lines: Vec<&str> = self.0.lines().collect();
+        let mut start = 0;
+        let mut end = lines.len();
+        while start < end && lines[start].trim().is_empty() { start += 1; }
+        while end > start && lines[end - 1].trim().is_empty() { end -= 1; }
+        let body = &lines[start..end];
+        let indent = body.iter().filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+        let out: Vec<String> = body.iter().map(|l| if l.len() >= indent { l[indent..].to_string() } else { l.trim_start().to_string() }).collect();
+        Str::from(out.join("\n"))
+    }
+    pub fn trim_margin(&self) -> Str {
+        let lines: Vec<&str> = self.0.lines().collect();
+        let mut start = 0;
+        let mut end = lines.len();
+        while start < end && lines[start].trim().is_empty() { start += 1; }
+        while end > start && lines[end - 1].trim().is_empty() { end -= 1; }
+        let out: Vec<String> = lines[start..end].iter().map(|l| {
+            let t = l.trim_start();
+            if let Some(rest) = t.strip_prefix('|') { rest.to_string() } else { l.to_string() }
+        }).collect();
+        Str::from(out.join("\n"))
+    }
+    pub fn last_index_of(&self, s: &Str) -> i64 { self.0.rfind(&*s.0).map(|i| self.0[..i].chars().count() as i64).unwrap_or(-1) }
+    pub fn remove_prefix(&self, s: &Str) -> Str { Str::new(self.0.strip_prefix(&*s.0).unwrap_or(&self.0)) }
+    pub fn remove_suffix(&self, s: &Str) -> Str { Str::new(self.0.strip_suffix(&*s.0).unwrap_or(&self.0)) }
+    pub fn capitalize(&self) -> Str {
+        let mut c = self.0.chars();
+        match c.next() { Some(f) => Str::from(f.to_uppercase().collect::<String>() + c.as_str()), None => self.clone() }
+    }
     pub fn contains(&self, o: &Str) -> bool { self.0.contains(o.as_str()) }
     pub fn starts_with(&self, o: &Str) -> bool { self.0.starts_with(o.as_str()) }
     pub fn ends_with(&self, o: &Str) -> bool { self.0.ends_with(o.as_str()) }

@@ -1,0 +1,22 @@
+// typealias, const val, raw strings with trimMargin/trimIndent, string helpers
+typealias Name = String
+typealias Handler = (String) -> Unit
+typealias Scores = Map<Name, Int>
+const val MAX = 10
+fun main() {
+    val n: Name = "x"
+    val h: Handler = { s -> println("got $s") }
+    h(n)
+    val sc: Scores = mapOf("a" to MAX)
+    println(sc)
+    val t = """
+        |first
+        |  second
+    """.trimMargin()
+    println(t)
+    println("""
+        one
+          two
+    """.trimIndent())
+    println("main.nv".removeSuffix(".nv").capitalize())
+}

@@ -49,9 +49,10 @@ class ClassTy(Ty):
         return ("class", self.info.name, tuple(a.key() for a in self.args))
 
     def __str__(self):
+        name = getattr(self.info.decl, "display", None) or self.info.name
         if self.args:
-            return f"{self.info.name}<{', '.join(map(str, self.args))}>"
-        return self.info.name
+            return f"{name}<{', '.join(map(str, self.args))}>"
+        return name
 
     def subst_map(self):
         """{type parameter name: argument} for a generic class type."""
@@ -66,7 +67,7 @@ class EnumTy(Ty):
         return ("enum", self.info.name)
 
     def __str__(self):
-        return self.info.name
+        return getattr(self.info.decl, "display", None) or self.info.name
 
 
 class UnionTy(Ty):

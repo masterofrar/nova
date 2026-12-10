@@ -1,0 +1,7 @@
+Circle(r=1.0) -> 3.0
+Rect(w=2.0, h=3.0) -> 6.0
+1
+[Car(name=mini, size=Small), Car(name=truck, size=Large)]
+Car(name=van, size=Large)
+0.0
+true

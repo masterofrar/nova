@@ -369,3 +369,9 @@ class Destructure(Stmt):
     names: list                     # list[str]; "_" skips a component
     init: "Expr"
     mutable: bool
+
+
+@dataclass(eq=False)
+class TypeAlias(Node):
+    name: str
+    target: "TypeRef"

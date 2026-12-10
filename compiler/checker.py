@@ -80,6 +80,7 @@ class Checker:
         self.ctx = None
         self.scope = None
         self.expr_lambdas = []
+        self.aliases = {}
         self.local_fun_list = []
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
@@ -110,6 +111,10 @@ class Checker:
                 self.enums[d.name] = EnumInfo(d.name, d.cases, d)
             elif isinstance(d, A.UnionDecl):
                 self.unions[d.name] = UnionInfo(d.name, [], d)
+            elif isinstance(d, A.TypeAlias):
+                if d.name in self.aliases or d.name in PRIMS:
+                    self.err(f"'{d.name}' is already defined", d.loc)
+                self.aliases[d.name] = d.target
         # pass 2: hierarchy
         for info in self.classes.values():
             for (tn, bound) in info.decl.type_params:
@@ -239,6 +244,24 @@ class Checker:
         if tr is None:
             return None
         tvars = tvars or {}
+        if tr.name not in tvars and tr.name not in self.classes and tr.name not in self.enums:
+            nn = self.nested_name(tr.name)
+            if nn is not None:
+                tr.name = nn
+        if tr.name in getattr(self, "aliases", {}) and tr.name not in tvars:
+            target = self.aliases[tr.name]
+            depth = getattr(self, "_alias_depth", 0)
+            if depth > 20:
+                self.err(f"type alias '{tr.name}' refers to itself", tr.loc)
+                return ERROR
+            self._alias_depth = depth + 1
+            try:
+                t = self.resolve_type(target, tvars)
+            finally:
+                self._alias_depth = depth
+            if tr.nullable:
+                t = nullable(t)
+            return RefTy(t, tr.ref == "mut") if tr.ref and not isinstance(t, RefTy) else t
         if tr.name == "(fn)":
             t = FnTy([self.resolve_type(p, tvars) for p in tr.fn_params], self.resolve_type(tr.fn_ret, tvars))
         elif tr.name in tvars:
@@ -518,6 +541,8 @@ class Checker:
             info.value_copy = all(f.ty is not None and is_copy(f.ty) for f in info.fields.values())
         if "object" in info.modifiers and (d.interfaces or d.base):
             self.err("objects can't extend classes or implement interfaces in this version", d.loc)
+        if "object_value" in info.modifiers and d.params:
+            self.err("an object has no constructor parameters", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
 
@@ -1583,6 +1608,47 @@ class Checker:
         self.err("`super` must be followed by a method call, e.g. super.describe()", e.loc)
         return ERROR
 
+    def nested_name(self, name):
+        """Resolve Outer.Inner, or a bare Inner (inside Outer, or when unique) to its internal name."""
+        if "." in name:
+            q = name.replace(".", "__")
+            return q if (q in self.classes or q in self.enums) else None
+        if name in self.classes or name in self.enums:
+            return None
+        cands = [n for n in list(self.classes) + list(self.enums) if n.endswith("__" + name)]
+        if not cands:
+            return None
+        cls = self.ctx.cls if self.ctx is not None else None
+        while cls is not None:
+            q = cls.name + "__" + name
+            if q in cands:
+                return q
+            cls = cls.base
+        return cands[0] if len(cands) == 1 else None
+
+    def qualify(self, e):
+        """Turn `Outer.Inner` (an expression) into a Name of the nested type, or None."""
+        if isinstance(e, A.Member) and not e.safe:
+            if isinstance(e.obj, A.Name) and (e.obj.name in self.classes or e.obj.name in self.enums
+                                              or self.nested_name(e.obj.name)) and not self.scope.lookup(e.obj.name):
+                base = self.nested_name(e.obj.name) or e.obj.name
+            else:
+                inner = self.qualify(e.obj)
+                if inner is None:
+                    return None
+                base = inner.name
+            q = base + "__" + e.name
+            if q in self.classes or q in self.enums:
+                return A.Name(e.loc, q)
+        return None
+
+    def object_value_expr(self, e):
+        """`Shape.Empty` / `Empty` used as a value: an object that extends a class."""
+        n = self.qualify(e) if isinstance(e, A.Member) else None
+        if n is not None and n.name in self.classes and "object_value" in self.classes[n.name].modifiers:
+            return A.Call(e.loc, n, [])
+        return None
+
     def closure_ok(self, e):
         if isinstance(e, A.Name):
             self.fn_ok.add(id(e))
@@ -1661,6 +1727,14 @@ class Checker:
         if e.name in self.enums:
             e.kind = "enum_type"
             return EnumTy(self.enums[e.name])
+        if e.name not in self.classes:
+            nn = self.nested_name(e.name)
+            if nn is not None and "object_value" in self.classes[nn].modifiers if nn in self.classes else False:
+                e.name = nn
+        if e.name in self.classes and "object_value" in self.classes[e.name].modifiers:
+            e.kind = "object_value"
+            e.obj_info = self.classes[e.name]
+            return ClassTy(self.classes[e.name])
         if e.name in self.classes:
             e.kind = "class_type"
             return ClassTy(self.classes[e.name])
@@ -2355,6 +2429,22 @@ class Checker:
 
     # ------------------------------------------------------------ members
     def x_Member(self, e, expected, stmt):
+        ov = self.object_value_expr(e.obj)
+        if ov is not None:
+            e.obj = ov
+        ov = self.object_value_expr(e)
+        if ov is not None:
+            e.as_object = ov
+            t = self.check_expr(ov)
+            e.kind = "object_value_member"
+            return t
+        q = self.qualify(e.obj)
+        if q is not None:
+            e.obj = q
+        elif isinstance(e.obj, A.Name) and not self.scope.lookup(e.obj.name):
+            nn = self.nested_name(e.obj.name)
+            if nn is not None:
+                e.obj = A.Name(e.obj.loc, nn)
         obj = e.obj
         if isinstance(obj, A.Name) and obj.name in self.enums and not self.scope.lookup(obj.name) and e.name == "entries":
             info = self.enums[obj.name]
@@ -2585,6 +2675,10 @@ class Checker:
                 return ClassTy(info, args)
             if c.name in ("List", "Map") and e.type_args:
                 return self.builtin_call(e, c.name, expected)
+            nn = self.nested_name(c.name)
+            if nn is not None and nn in self.classes:
+                c.name = nn
+                return self.x_Call(e, expected, stmt)
             if self.ctx.cls is not None:
                 fld = self.ctx.cls.find_field(c.name)
                 if fld is not None and isinstance(fld.ty, FnTy):
@@ -2617,6 +2711,20 @@ class Checker:
         return r
 
     def check_method_call_inner(self, e, c: A.Member, expected):
+        ov = self.object_value_expr(c.obj)
+        if ov is not None:
+            c.obj = ov
+        q = self.qualify(c)
+        if q is not None and q.name in self.classes:
+            e.callee = q            # Outer.Inner(...) creates a nested class
+            return self.x_Call(e, expected, False)
+        q = self.qualify(c.obj)
+        if q is not None:
+            c.obj = q
+        elif isinstance(c.obj, A.Name) and not self.scope.lookup(c.obj.name):
+            nn = self.nested_name(c.obj.name)
+            if nn is not None:
+                c.obj = A.Name(c.obj.loc, nn)
         if isinstance(c.obj, A.Super):
             cls = self.ctx.cls
             if cls is None or cls.base is None:
@@ -3538,6 +3646,9 @@ class Checker:
                 "repeat": ([INT], STRING), "replace": ([STRING, STRING], STRING),
                 "reversed": ([], STRING), "lines": ([], ListTy(STRING)), "toList": ([], ListTy(CHAR)),
                 "indexOf": ([STRING], INT), "padStart": ([INT], STRING), "padEnd": ([INT], STRING),
+                "trimIndent": ([], STRING), "trimMargin": ([], STRING), "trimStart": ([], STRING),
+                "trimEnd": ([], STRING), "lastIndexOf": ([STRING], INT), "removePrefix": ([STRING], STRING),
+                "removeSuffix": ([STRING], STRING), "capitalize": ([], STRING),
             }
             if name in table:
                 ps, r = table[name]

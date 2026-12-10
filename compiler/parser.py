@@ -149,7 +149,7 @@ class Parser:
                 continue
             decls.append(self.parse_decl(top=True))
             self.skip_nl()
-        return A.Program(loc, decls, imports)
+        return A.Program(loc, hoist_nested(decls), imports)
 
     def parse_annotations(self):
         anns = []
@@ -170,6 +170,11 @@ class Parser:
             if t.kind == "IDENT" and t.value == "value" and self.peek(1).is_kw("class"):
                 self.next()
                 mods.add("value")
+                continue
+            if t.kind == "IDENT" and t.value in ("const", "lateinit") and self.peek(1).kind == "KEYWORD" \
+                    and self.peek(1).value in ("val", "var"):
+                self.next()
+                mods.add(t.value)
                 continue
             if t.kind == "IDENT" and t.value in ("async", "operator", "infix"):
                 nxt = self.peek(1)
@@ -202,10 +207,13 @@ class Parser:
             return c
         if t.is_kw("enum"):
             return self.parse_enum()
-        if t.is_kw("object") and top:
+        if t.is_kw("object") and (top or in_class):
             # object Name { ... }  ==  a class whose members are all static
             self.next()
             name_tok = self.expect_ident("an object name")
+            if self.at_sym(":"):
+                # object Empty : Shape()  ==  a stateless singleton value of a class
+                return self.parse_class_rest(t, "class", name_tok, mods | {"object_value"})
             self.expect_sym("{")
             self.push_nl(False)
             self.skip_nl()
@@ -221,6 +229,11 @@ class Parser:
                                [A.Companion(t.loc, members)], {"object"} | mods)
         if t.is_kw("union"):
             return self.parse_union()
+        if t.kind == "IDENT" and t.value == "typealias" and top:
+            self.next()
+            name_tok = self.expect_ident("an alias name")
+            self.expect_sym("=")
+            return A.TypeAlias(t.loc, name_tok.value, self.parse_type(allow_ref=False))
         if t.is_kw("val") or t.is_kw("var"):
             v = self.parse_var_decl()
             if in_class:
@@ -367,6 +380,9 @@ class Parser:
         kw = self.next()
         kind = kw.value
         name_tok = self.expect_ident("a class name")
+        return self.parse_class_rest(kw, kind, name_tok, mods)
+
+    def parse_class_rest(self, kw, kind, name_tok, mods):
         tparams = self.parse_type_params()
         params = []
         if kind == "class" and self.at_sym("(") :
@@ -485,6 +501,11 @@ class Parser:
             return tr
         name_tok = self.expect_ident("a type")
         name = name_tok.value
+        # Outer.Inner (nested types start with a capital letter; `fun String.foo` stays an extension)
+        while self.raw().is_sym(".") and self.toks[self.i + 1].kind == "IDENT" \
+                and self.toks[self.i + 1].value[:1].isupper() and not self.toks[self.i + 2].is_sym("("):
+            self.next()
+            name += "." + self.next().value
         args = []
         if self.at_sym("<") and not self.raw().space_before:
             self.next()
@@ -1088,6 +1109,30 @@ class Parser:
         self.pop_nl()
         self.expect_sym("}")
         return A.WhenExpr(t.loc, subject, branches)
+
+
+def hoist_nested(decls):
+    """Classes and enums declared inside a class become top-level types named Outer__Inner."""
+    out = []
+
+    def visit(d, prefix):
+        if isinstance(d, (A.ClassDecl, A.EnumDecl)) and prefix:
+            d.short = d.name
+            d.display = prefix.replace("__", ".") + "." + d.name
+            d.name = prefix + "__" + d.name
+        out.append(d)
+        if isinstance(d, A.ClassDecl):
+            kept = []
+            for m in d.members:
+                if isinstance(m, (A.ClassDecl, A.EnumDecl)):
+                    visit(m, d.name)
+                else:
+                    kept.append(m)
+            d.members = kept
+
+    for d in decls:
+        visit(d, "")
+    return out
 
 
 PRELUDE = """

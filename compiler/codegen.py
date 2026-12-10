@@ -106,6 +106,7 @@ class Gen:
         self.c = checker
         self.out = []
         self.ctx = Ctx()
+        self.after_class = []
         self.lambda_depth = 0
 
     # ------------------------------------------------------------ helpers
@@ -239,6 +240,8 @@ class Gen:
                 self.gen_fun(d.info)
         for f in c.local_fun_list:
             self.gen_fun(f)
+        for line in self.after_class:
+            self.emit(line)
         return "\n".join(self.out) + "\n"
 
     def gen_enum(self, e):
@@ -411,12 +414,24 @@ class Gen:
     def gen_class(self, info: ClassInfo):
         name = info.name
         derives = "Clone"
-        if info.is_data or "value" in info.modifiers:
+        eq_class = info.is_data or "value" in info.modifiers
+        manual_eq = eq_class and info.base is not None    # compare only its own properties (like Kotlin)
+        if eq_class and not manual_eq:
             derives += ", PartialEq"
         if getattr(info, "value_copy", False):
             derives += ", Copy"
-        if (info.is_data or "value" in info.modifiers) and self.c.class_hashable(info):
+        hashable = eq_class and self.c.class_hashable(info)
+        if hashable and not manual_eq:
             derives += ", Eq, Hash"
+        if manual_eq:
+            own = [rid(p.name) for p in info.ctor_params if p.name in info.fields]
+            gp, ga = self.gparams(info), self.gparams(info, False)
+            cmp = " && ".join(f"self.{f} == o.{f}" for f in own) or "true"
+            self.after_class.append(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ {cmp} }} }}")
+            if hashable:
+                hs = " ".join(f"self.{f}.hash(h);" for f in own)
+                self.after_class.append(f"impl{gp} Eq for {name}{ga} {{}}")
+                self.after_class.append(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) {{ {hs} }} }}")
         # struct
         self.emit(f"#[derive({derives})]")
         self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
@@ -614,9 +629,9 @@ class Gen:
             parts = [f'"{f.name}=", self.{rid(f.name)}.show()' for f in info.fields.values() if f.ctor_param]
             fmt = ", ".join("{}{}" for _ in parts)
             args = ", ".join(parts)
-            body = f'format!("{name}({fmt})", {args})'
+            body = f'format!("{getattr(info.decl, "short", name)}({fmt})", {args})'
         else:
-            body = f'"{name}".to_string()'
+            body = f'"{getattr(info.decl, "short", name)}".to_string()'
         self.emit(f"impl{self.gparams(info)} Show for {name}{self.gparams(info, False)} {{ fn show(&self) -> String {{ {body} }} }}")
 
     def gen_ctor(self, info: ClassInfo):
@@ -1102,6 +1117,8 @@ class Gen:
 
     def g_Name(self, e, mode):
         k = getattr(e, "kind", None)
+        if k == "object_value":
+            return self.obj_value(e.obj_info)
         if k == "var" and getattr(e.var, "fn_closure", None):
             return self.var_code(e.var)
         if k == "var":
@@ -1149,8 +1166,16 @@ class Gen:
             return f"({obj}).{acc}.{rid(f.name)}"
         return f"({obj}).{rid(f.name)}"
 
+    def obj_value(self, info):
+        code = f"{info.name}::__make()"
+        if info.polymorphic or info.base is not None:
+            return code
+        return code
+
     def g_Member(self, e, mode):
         k = getattr(e, "kind", None)
+        if k == "object_value_member":
+            return self.gen(e.as_object)
         if k == "enum_case":
             return f"{e.enum.name}::{e.name}"
         if k == "enum_entries":
@@ -2025,7 +2050,9 @@ class Gen:
                  "toInt": "to_int", "toIntOrNull": "to_int", "toFloat": "to_float", "toFloatOrNull": "to_float",
                  "repeat": "repeat", "replace": "replace", "reversed": "reversed", "lines": "lines",
                  "toList": "chars", "indexOf": "index_of", "padStart": "pad_start", "padEnd": "pad_end",
-                 "isBlank": "is_blank"}
+                 "isBlank": "is_blank", "trimIndent": "trim_indent", "trimMargin": "trim_margin",
+                 "trimStart": "trim_start", "trimEnd": "trim_end", "lastIndexOf": "last_index_of",
+                 "removePrefix": "remove_prefix", "removeSuffix": "remove_suffix", "capitalize": "capitalize"}
             if name == "isNotEmpty":
                 return f"!{r}.is_empty()"
             if name == "substring":
