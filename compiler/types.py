@@ -37,9 +37,10 @@ NOTHING = Prim("Nothing")
 NULL = Prim("Nothing?")   # type of the `null` literal
 ERROR = Prim("<error>")
 SBUILDER = Prim("StringBuilder")
+ANY = Prim("Any")
 PRIMS = {"Int": INT, "Float": FLOAT, "Bool": BOOL, "Boolean": BOOL, "Char": CHAR,
          "String": STRING, "Unit": UNIT, "Nothing": NOTHING, "Double": FLOAT, "Long": INT,
-         "StringBuilder": SBUILDER}
+         "StringBuilder": SBUILDER, "Any": ANY}
 
 
 class ClassTy(Ty):
@@ -240,7 +241,7 @@ def is_copy(t):
 def is_cheap(t):
     """Types that are copied (cloned) implicitly on read, so they never 'move'."""
     t = strip_ref(t)
-    if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC:
+    if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC or t is ANY:
         return True
     if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel"):
         return True

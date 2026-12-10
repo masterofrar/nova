@@ -321,6 +321,18 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
     pub fn from_pairs(v: Vec<(K, V)>) -> Self { let mut m = NMap::new(); for (k, x) in v { m.put(k, x); } m }
 }
 
+/// Nova `Any`: a shared, type-tagged value of any type.
+pub trait AnyVal: Show + Send + Sync { fn as_any(&self) -> &dyn std::any::Any; }
+impl<T: Show + Send + Sync + 'static> AnyVal for T { fn as_any(&self) -> &dyn std::any::Any { self } }
+#[derive(Clone)]
+pub struct NAny(pub Arc<dyn AnyVal>);
+impl NAny {
+    pub fn new<T: Show + Send + Sync + 'static>(v: T) -> NAny { NAny(Arc::new(v)) }
+    pub fn get<T: 'static>(&self) -> Option<&T> { self.0.as_any().downcast_ref::<T>() }
+    pub fn eq_val<T: PartialEq + 'static>(&self, v: &T) -> bool { self.get::<T>().map_or(false, |x| x == v) }
+}
+impl Show for NAny { fn show(&self) -> String { self.0.show() } }
+
 /// Kotlin-style StringBuilder.
 #[derive(Clone, Default)]
 pub struct NStrBuf(String);

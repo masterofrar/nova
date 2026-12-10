@@ -1466,6 +1466,8 @@ class Checker:
             return True
         if src is NOTHING:
             return True
+        if dst is ANY and src not in (UNIT, NULL) and not isinstance(strip_ref(src), (NullableTy, FnTy)):
+            return True
         if isinstance(dst, RefTy):
             if isinstance(src, RefTy):
                 return (src.mut or not dst.mut) and self.assignable(src.inner, dst.inner)
@@ -2166,6 +2168,15 @@ class Checker:
                     self.err(f"a {other} is never null; this comparison is always {'false' if op == '==' else 'true'}", e.loc)
                 e.null_cmp = True
                 return BOOL
+            if (lt is ANY) != (rt is ANY):
+                other = rt if lt is ANY else lt
+                if isinstance(other, ClassTy) and not (other.info.is_data or "value" in other.info.modifiers):
+                    self.err(f"`==` between Any and class '{other.info.name}' needs a data class", e.loc)
+                e.any_eq = True
+                return BOOL
+            if lt is ANY and rt is ANY:
+                self.err("two Any values can't be compared with `==`; check their types with `is` first", e.loc)
+                return BOOL
             if not (self.assignable(lt, rt) or self.assignable(rt, lt)):
                 self.err(f"comparing {lt} with {rt} is always {'false' if op == '==' else 'true'}", e.loc)
             for t in (lt, rt):
@@ -2292,6 +2303,12 @@ class Checker:
     def check_is_target(self, t, target, loc):
         if t is ERROR or target is ERROR:
             return
+        if t is ANY or (isinstance(t, NullableTy) and t.inner is ANY):
+            if isinstance(target, ClassTy) and target.info.tparams:
+                self.err(f"`is` checks against the generic type {target} aren't supported", loc)
+            if isinstance(target, (FnTy, NullableTy)) or target is ANY:
+                self.err(f"`is {target}` isn't supported on Any", loc)
+            return
         if isinstance(t, ClassTy) and isinstance(target, ClassTy):
             ti, si = target.info, t.info
             if ti.polymorphic and ti.tparams:
@@ -2320,6 +2337,15 @@ class Checker:
         if t in (INT, FLOAT) and target in (INT, FLOAT):
             self.err("use .toInt() / .toFloat() to convert numbers", e.loc)
             return target
+        if t is ANY:
+            self.check_is_target(t, target, e.loc)
+            e.kind = "anycast"
+            return NullableTy(target) if e.safe else target
+        if target is ANY:
+            e.kind = "upcast"
+            if not self.assignable(t, ANY):
+                self.err(f"a {t} can't be used as Any", e.loc)
+            return ANY
         if isinstance(t, ClassTy) and isinstance(target, ClassTy):
             if t.info.is_subclass_of(target.info):
                 e.kind = "upcast"
@@ -2372,6 +2398,8 @@ class Checker:
                 vt = vt.inner
             if isinstance(vt, UnionTy):
                 return (v, "union", target)
+            if vt is ANY and target is not ERROR:
+                return (v, "anycast", target)
             if isinstance(target, ClassTy):
                 return (v, "downcast", target)
         if isinstance(cond, A.Binary) and cond.op == "!=" and getattr(cond, "null_cmp", False):
@@ -2438,7 +2466,7 @@ class Checker:
                     if not c.negated:
                         covered.add(target.key())
                         if subj_var is not None and len(br.conds) == 1:
-                            kind = "union" if isinstance(bst, UnionTy) else "downcast"
+                            kind = "union" if isinstance(bst, UnionTy) else ("anycast" if bst is ANY else "downcast")
                             sc = (subj_var, kind, target)
                 elif isinstance(c, A.Binary) and c.op == "in" and c.left is None:
                     if bst is None:
@@ -3950,7 +3978,7 @@ class Checker:
         if name == "toString":
             want(0)
             return STRING
-        if name == "copy" and n == 0 and not is_cheap(bt) and bt is not ERROR:
+        if name == "copy" and n == 0 and bt is not ERROR:
             return bt
         if bt is SBUILDER:
             if name in ("append", "appendLine"):

@@ -1,0 +1,32 @@
+// Any: storing mixed values, is/as/as?, smart casts, equality with concrete values
+open class Animal(val name: String) { open fun sound(): String = "..." }
+class Dog(name: String) : Animal(name) { override fun sound(): String = "woof" }
+data class Point(val x: Int, val y: Int)
+enum class Color { Red, Green }
+fun describe(x: Any): String = when (x) {
+    is Int -> "int ${x + 1}"
+    is String -> "string of ${x.length}"
+    is Point -> "point ${x.x},${x.y}"
+    is Color -> "color $x"
+    is Dog -> "dog ${x.name} says ${x.sound()}"
+    is Animal -> "animal ${x.name}"
+    is List<Int> -> "ints ${x.sum()}"
+    else -> "something else: $x"
+}
+fun main() {
+    val things: List<Any> = [42, "hello", Point(1, 2), Color.Green, Dog("rex"), Animal("cat"), [1, 2, 3], 2.5, true]
+    for (t in things) println(describe(t))
+    println(things)
+    val a: Any = "text"
+    if (a is String) println(a.uppercase())
+    val n = (things[0] as? Int) ?: 0
+    println(n * 2)
+    println(things[1] as String)
+    println(things[0] == 42)
+    println(things[2] == Point(1, 2))
+    val pet: Animal = Dog("fido")
+    val boxed: Any = pet
+    println(describe(boxed))
+    val maybe: Any? = null
+    println(maybe == null)
+}

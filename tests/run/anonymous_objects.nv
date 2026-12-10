@@ -1,0 +1,25 @@
+// anonymous objects implementing interfaces and abstract classes, capturing local values
+interface Greeter { fun greet(n: String): String }
+interface Counter { fun next(): Int }
+abstract class Shape(val name: String) {
+    abstract fun area(): Float
+    fun describe(): String = "$name: ${area()}"
+}
+fun makeGreeter(prefix: String): Greeter = object : Greeter {
+    override fun greet(n: String): String = "$prefix, $n!"
+}
+fun main() {
+    val g = makeGreeter("Hello")
+    println(g.greet("Nova"))
+    val side = 3.0
+    val sq = object : Shape("square") {
+        override fun area(): Float = side * side
+    }
+    println(sq.describe())
+    val shapes: List<Shape> = [sq, object : Shape("unit") { override fun area(): Float = 1.0 }]
+    for (s in shapes) println(s.describe())
+    val c = AtomicInt(0)
+    val counter = object : Counter { override fun next(): Int = c.add(1) }
+    counter.next()
+    println(counter.next())
+}

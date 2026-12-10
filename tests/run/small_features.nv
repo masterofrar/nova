@@ -1,0 +1,36 @@
+// super<I>, copy() inside data classes, Int/Float constants, variance markers, StringBuilder, sortedWith
+interface A { fun hi(): String = "A" }
+interface B { fun hi(): String = "B"; fun twice(): String = hi() + hi() }
+class C : A, B { override fun hi(): String = super<A>.hi() + super<B>.hi() }
+class D : B
+data class P(val a: Int) { fun next() = copy(a = a + 1) }
+class Box<out T>(val v: T)
+data class E(val n: String, val age: Int, val score: Float)
+fun main() {
+    println(C().hi())
+    println(C().twice())
+    println(D().twice())
+    println(P(1).next())
+    println(Box("boxed").v)
+    println(Int.MAX_VALUE)
+    println(Int.MIN_VALUE)
+    println(Float.POSITIVE_INFINITY)
+    val s = buildString {
+        append("a")
+        append(1)
+        appendLine("!")
+        append(length)
+    }
+    println(s)
+    var sb = StringBuilder()
+    sb.append("x")
+    sb.append(2.5)
+    println(sb.toString())
+    val es = [E("b", 30, 1.0), E("a", 30, 2.0), E("c", 20, 3.0)]
+    println(es.sortedWith(compareBy({ it.age }, { it.n })).map { it.n })
+    println(es.sortedWith(compareByDescending { it.score }).map { it.n })
+    println(es.sortedWith { x, y -> y.age - x.age }.map { it.n })
+    var m = es.toMutableList()
+    m.sortWith(compareBy { it.n })
+    println(m.map { it.n })
+}

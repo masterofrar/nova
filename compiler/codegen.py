@@ -191,6 +191,8 @@ class Gen:
             return t.info.name
         if t is SBUILDER:
             return "NStrBuf"
+        if t is ANY:
+            return "NAny"
         if isinstance(t, SetTy):
             return f"NSet<{self.rty(t.elem)}>"
         if isinstance(t, ListTy):
@@ -1005,6 +1007,13 @@ class Gen:
             return code
         if src is NOTHING:
             return code
+        if dst is ANY and strip_ref(src) is not ANY:
+            if isinstance(src, RefTy):
+                code = f"(*{code})" if is_copy(src.inner) else f"({code}).clone()"
+            return f"NAny::new({code})"
+        if isinstance(dst, NullableTy) and dst.inner is ANY and strip_ref(src) is not ANY \
+                and not isinstance(strip_ref(src), NullableTy) and src is not NULL:
+            return f"Some({self.coerce(code, src, ANY)})"
         if isinstance(src, RefTy) and not isinstance(dst, RefTy):
             if is_copy(src.inner):
                 return self.coerce(f"(*{code})", src.inner, dst)
@@ -1328,6 +1337,10 @@ class Gen:
                 return f"({r}).contains({l})"
         if getattr(e, "string_concat", False):
             return f"Str::from(format!(\"{{}}{{}}\", show(&({self.place(e.left)})), show(&({self.place(e.right)}))))"
+        if op in ("==", "!=") and getattr(e, "any_eq", False):
+            a, o = (e.left, e.right) if strip_ref(e.left.ty) is ANY else (e.right, e.left)
+            code = f"({self.place(a)}).eq_val(&({self.gen(o)}))"
+            return code if op == "==" else f"(!{code})"
         if op in ("==", "!="):
             if getattr(e, "null_cmp", False):
                 side = e.left if isinstance(e.right, A.NullLit) else e.right
@@ -1394,8 +1407,43 @@ class Gen:
     def g_Try(self, e, mode):
         return f"({self.gen(e.expr)})?"
 
+    def any_cast(self, obj_code, target, owned):
+        """Option<&T> (or Option<T> when owned) from an Any value."""
+        if isinstance(target, ClassTy) and (target.info.polymorphic or target.info.is_interface):
+            q = target.info
+            alts = [f"({obj_code}).get::<::std::boxed::Box<dyn {self.trait_ref(target)}>>().map(|__b| &**__b)"]
+            for anc in self.any_storage_roots(q):
+                alts.append(f"({obj_code}).get::<::std::boxed::Box<dyn {self.trait_name(anc)}>>().and_then(|__b| __b.__as_{q.name}())")
+            for k in [q] + q.descendants():
+                if not k.polymorphic and not k.is_interface and not k.tparams:
+                    alts.append(f"({obj_code}).get::<{self.rty_unboxed(ClassTy(k))}>().map(|__x| __x as &dyn {self.trait_name(q)})")
+            code = alts[0] + "".join(f".or_else(|| {a})" for a in alts[1:])
+            return f"({code}).map(|__x| __x.__clone_{q.name}())" if owned else code
+        rt = self.rty_unboxed(target) if isinstance(target, ClassTy) else self.rty(target)
+        alts = [f"({obj_code}).get::<{rt}>()"]
+        if isinstance(target, ClassTy):
+            for anc in self.any_storage_roots(target.info):
+                alts.append(f"({obj_code}).get::<::std::boxed::Box<dyn {self.trait_name(anc)}>>()"
+                            f".and_then(|__b| __b.__any().downcast_ref::<{rt}>())")
+        code = alts[0] + "".join(f".or_else(|| {a})" for a in alts[1:])
+        return f"({code}).cloned()" if owned else code
+
+    def any_storage_roots(self, info):
+        """Polymorphic classes and interfaces whose boxed values may hold an `info` inside an Any."""
+        out = []
+        for c in self.c.classes.values():
+            if c is info or c.tparams or not (c.polymorphic or c.is_interface):
+                continue
+            if info.is_subclass_of(c):
+                out.append(c)
+        return out
+
     def downcast_code(self, obj_code, st, target):
         """Code of type Option<&Target> (or Option<&dyn I_Target>)."""
+        if st is ANY or (isinstance(st, NullableTy) and st.inner is ANY):
+            if isinstance(st, NullableTy):
+                return f"({obj_code}).as_ref().and_then(|__dv| {self.any_cast('__dv', target, False)})"
+            return self.any_cast(obj_code, target, False)
         if isinstance(st, NullableTy):
             inner = self.downcast_code("__dv", st.inner, target)
             return f"({obj_code}).as_ref().and_then(|__dv| {inner})"
@@ -1471,6 +1519,10 @@ class Gen:
             return f"(&{name})"
         if kind == "downcast":
             return self.downcast_code(name, strip_ref(vt), target)
+        if kind == "anycast":
+            st = strip_ref(vt)
+            code = self.downcast_code(name, st, target)
+            return f"({code}).cloned()" if is_cheap(target) else code
         return name
 
     def g_IsExpr(self, e, mode):
@@ -1488,6 +1540,9 @@ class Gen:
         return f"(!{code})" if e.negated else code
 
     def g_AsExpr(self, e, mode):
+        if e.kind == "anycast":
+            code = self.any_cast(self.place(e.expr), e.target, True)
+            return code if e.safe else f"({code}).expect(\"value is not a {e.target}\")"
         if e.kind == "upcast":
             return self.coerce(self.gen(e.expr), strip_ref(e.expr.ty), e.target)
         st = strip_ref(e.expr.ty)

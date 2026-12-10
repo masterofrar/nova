@@ -1,0 +1,17 @@
+int 43
+string of 5
+point 1,2
+color Green
+dog rex says woof
+animal cat
+ints 6
+something else: 2.5
+something else: true
+[42, hello, Point(x=1, y=2), Green, Dog, Animal, [1, 2, 3], 2.5, true]
+TEXT
+84
+hello
+true
+true
+dog fido says woof
+true
