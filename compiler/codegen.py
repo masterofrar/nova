@@ -5,7 +5,7 @@ Inheritance lowering (see design doc):
   * every open/abstract class X gets a trait `I_X` with accessors `__X()`/`__X_mut()`
     and all methods introduced in X as default methods calling free functions
     `X__m<S: I_X + ?Sized>(this: &S, ...)`, so base code dispatches to overrides
-  * a value whose static type is open/abstract/interface is `Box<dyn Trait>`
+  * a value whose static type is open/abstract/interface is `::std::boxed::Box<dyn Trait>`
   * the root of each hierarchy carries `__as_Q()` downcast methods
 """
 from . import ast as A
@@ -80,6 +80,9 @@ class Ctx:
         self.tmp = 0
 
 
+BOUNDS = "Clone + Show + Send + Sync + 'static"
+
+
 class Gen:
     def __init__(self, checker):
         self.c = checker
@@ -134,8 +137,11 @@ class Gen:
         if isinstance(t, ClassTy):
             info = t.info
             if info.polymorphic:
-                return f"Box<dyn {self.trait_name(info)}>"
-            return info.name
+                return f"::std::boxed::Box<dyn {self.trait_name(info)}>"
+            name = info.name
+            if t.args:
+                name += "<" + ", ".join(self.rty(a) for a in t.args) + ">"
+            return f"::std::boxed::Box<{name}>" if info.boxed else name
         if isinstance(t, (EnumTy, UnionTy)):
             return t.info.name
         if isinstance(t, ListTy):
@@ -157,7 +163,7 @@ class Gen:
                 return f"impl FnMut({ps}){r}"
             if pos == "dynparam":
                 return f"&mut dyn FnMut({ps}){r}"
-            return f"Box<dyn FnMut({ps}){r}>"
+            return f"::std::boxed::Box<dyn FnMut({ps}){r}>"
         return "()"
 
     # ------------------------------------------------------------ program
@@ -205,6 +211,14 @@ class Gen:
         self.emit()
 
     # ------------------------------------------------------------ classes
+    def gparams(self, info, bounds=True):
+        """`<T: bounds, U: bounds>` for a generic class, or ''."""
+        if not info.tparams:
+            return ""
+        if bounds:
+            return "<" + ", ".join(f"{tv.name}: {BOUNDS}" for tv in info.tparams) + ">"
+        return "<" + ", ".join(tv.name for tv in info.tparams) + ">"
+
     def fields_in_order(self, info):
         return [f for f in info.fields.values() if f.stored]
 
@@ -233,7 +247,7 @@ class Gen:
         supers = [self.trait_name(i) for i in info.interfaces] + ["Show", "Send", "Sync"]
         tn = info.name
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
-        self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}>;")
+        self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}>;")
         for m in info.methods.values():
             g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=m.is_abstract)
             if m.is_abstract:
@@ -244,7 +258,7 @@ class Gen:
                 self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=2)
                 self.emit("    }")
         self.emit("}")
-        self.emit(f"impl Clone for Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
+        self.emit(f"impl Clone for ::std::boxed::Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
         self.emit()
 
     def gen_class(self, info: ClassInfo):
@@ -254,7 +268,7 @@ class Gen:
             derives += ", PartialEq"
         # struct
         self.emit(f"#[derive({derives})]")
-        self.emit(f"pub struct {name} {{")
+        self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
         if info.base:
             self.emit(f"    pub __base: {info.base.name},")
         for f in self.fields_in_order(info):
@@ -264,13 +278,15 @@ class Gen:
         if info.polymorphic:
             self.gen_class_trait(info)
         # inherent impl: constructor + final introduced methods
-        self.emit(f"impl {name} {{")
+        self.emit(f"impl{self.gparams(info)} {name}{self.gparams(info, False)} {{")
         self.gen_ctor(info)
         for m in info.methods.values():
             if m.name == "toString":
                 continue
             if not info.polymorphic and not m.is_override:
-                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                own = [tv for tv in m.type_params if tv.name not in info.tvars]
+                gen = ", ".join(f"{tv.name}: {BOUNDS}" for tv in own) or None
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", generic=gen)
                 self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
                 self.emit("        let this = self;")
                 self.gen_body(m, Ctx(cls=info, ret=m.ret), indent=2)
@@ -324,7 +340,7 @@ class Gen:
         self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
         self.emit(f"    fn __{info.name}(&self) -> &{info.name};")
         self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name};")
-        self.emit(f"    fn __clone_{info.name}(&self) -> Box<dyn {tn}>;")
+        self.emit(f"    fn __clone_{info.name}(&self) -> ::std::boxed::Box<dyn {tn}>;")
         if info.base is None:
             for q in [info] + info.descendants():
                 qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
@@ -339,7 +355,7 @@ class Gen:
                 args = ", ".join(rid(p.name) for p in m.params)
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ {info.name}__{m.name}(self{', ' if args else ''}{args}) }}")
         self.emit("}")
-        self.emit(f"impl Clone for Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{info.name}() }} }}")
+        self.emit(f"impl Clone for ::std::boxed::Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{info.name}() }} }}")
 
     def path_to(self, k, a, mut):
         """Rust expression reaching ancestor a's data inside self (of class k)."""
@@ -385,9 +401,9 @@ class Gen:
         self.emit(f"    fn __{a.name}(&self) -> &{a.name} {{ {self.path_to(k, a, False)} }}")
         self.emit(f"    fn __{a.name}_mut(&mut self) -> &mut {a.name} {{ {self.path_to(k, a, True)} }}")
         if k.is_abstract:
-            self.emit(f"    fn __clone_{a.name}(&self) -> Box<dyn {tn}> {{ unreachable!() }}")
+            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ unreachable!() }}")
         else:
-            self.emit(f"    fn __clone_{a.name}(&self) -> Box<dyn {tn}> {{ Box::new(self.clone()) }}")
+            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ ::std::boxed::Box::new(self.clone()) }}")
         if a.base is None:
             for q in k.chain():
                 qref = f"dyn {self.trait_name(q)}" if q.polymorphic else q.name
@@ -407,11 +423,11 @@ class Gen:
 
     def gen_iface_impl(self, k: ClassInfo, itf: ClassInfo):
         tn = itf.name
-        self.emit(f"impl {tn} for {k.name} {{")
+        self.emit(f"impl{self.gparams(k)} {tn} for {k.name}{self.gparams(k, False)} {{")
         if k.is_abstract:
-            self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}> {{ unreachable!() }}")
+            self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}> {{ unreachable!() }}")
         else:
-            self.emit(f"    fn __clone_{tn}(&self) -> Box<dyn {tn}> {{ Box::new(self.clone()) }}")
+            self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}> {{ ::std::boxed::Box::new(self.clone()) }}")
         for m in itf.methods.values():
             owner = None
             for c in k.chain():
@@ -446,7 +462,7 @@ class Gen:
             body = f'format!("{name}({fmt})", {args})'
         else:
             body = f'"{name}".to_string()'
-        self.emit(f"impl Show for {name} {{ fn show(&self) -> String {{ {body} }} }}")
+        self.emit(f"impl{self.gparams(info)} Show for {name}{self.gparams(info, False)} {{ fn show(&self) -> String {{ {body} }} }}")
 
     def gen_ctor(self, info: ClassInfo):
         name = info.name
@@ -456,7 +472,7 @@ class Gen:
                 ps.append(f"mut {rid(p.name)}: {self.rty(p.ty, 'storage')}")
             else:
                 ps.append(f"mut {rid(p.name)}: {self.rty(p.ty)}")
-        self.emit(f"    pub fn __make({', '.join(ps)}) -> {name} {{")
+        self.emit(f"    pub fn __make({', '.join(ps)}) -> {name}{self.gparams(info, False)} {{")
         saved = self.ctx
         self.ctx = Ctx(cls=info, ctor=True)
         self.ctx.ctor_fields = {}
@@ -587,7 +603,7 @@ class Gen:
                 sc = getattr(s, "after_smart", None)
                 if sc:
                     v, kind, target = sc
-                    self.emit(f"{pad}let {rid(v.name)} = ({self.smart_source(v, kind, target)}).unwrap();")
+                    self.emit(f"{pad}let {self.smart_name(sc)} = ({self.smart_source(v, kind, target)}).unwrap();")
 
     def block_expr(self, b, value_ty, extra_bind=None):
         """Generate a block as a Rust expression `{ ... }` with value."""
@@ -648,6 +664,11 @@ class Gen:
                 self.emit(f"{pad}{lbl}loop {{")
                 self.gen_block_stmts(s.body, indent + 1)
                 self.emit(f"{pad}    if !({self.gen(s.cond)}) {{ break; }}")
+                self.emit(f"{pad}}}")
+            elif getattr(s, "smart", None):
+                v, kind, target = s.smart
+                self.emit(f"{pad}{lbl}while let Some({self.smart_name(s.smart)}) = {self.smart_source(v, kind, target)} {{")
+                self.gen_block_stmts(s.body, indent + 1)
                 self.emit(f"{pad}}}")
             else:
                 self.emit(f"{pad}{lbl}while {self.gen(s.cond)} {{")
@@ -736,7 +757,8 @@ class Gen:
         tt = s.target_ty
         if op == "=":
             val = self.coerce(self.gen(s.value), s.value.ty, tt)
-            if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy):
+            if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy) \
+                    and tgt.var.kind == "param":
                 self.emit(f"{pad}*{lhs} = {val};")
             else:
                 self.emit(f"{pad}{lhs} = {val};")
@@ -778,9 +800,9 @@ class Gen:
                 return code
             if di.polymorphic:
                 tn = self.trait_name(di)
-                if si.polymorphic:
-                    return f"({code} as Box<dyn {tn}>)"
-                return f"(Box::new({code}) as Box<dyn {tn}>)"
+                if si.polymorphic or si.boxed:
+                    return f"({code} as ::std::boxed::Box<dyn {tn}>)"
+                return f"(::std::boxed::Box::new({code}) as ::std::boxed::Box<dyn {tn}>)"
             return code
         if isinstance(dst, UnionTy) and not isinstance(src, UnionTy):
             for m in dst.info.members:
@@ -805,7 +827,7 @@ class Gen:
     def ref_of(self, e):
         """Code of type &T for expression e."""
         if isinstance(e.ty, RefTy):
-            return self.place(e)
+            return self.gen(e)
         return f"&({self.place(e)})"
 
     def read(self, code, t, mode):
@@ -875,7 +897,11 @@ class Gen:
     def var_code(self, v: VarInfo):
         if v.kind == "global":
             return f"(*{getattr(v, 'rust_name', None) or rid(v.name)})"
-        return rid(v.name)
+        return getattr(v, "rust_name", None) or rid(v.name)
+
+    def smart_name(self, sc):
+        nv = getattr(self.c, "smart_binding", {}).get(id(sc))
+        return nv.rust_name if nv is not None else rid(sc[0].name)
 
     def g_Name(self, e, mode):
         k = getattr(e, "kind", None)
@@ -889,9 +915,13 @@ class Gen:
                 return self.read(self.ctx.ctor_fields[f.name], f.ty, mode)
             if f.getter is not None and not getattr(e, "raw", False):
                 return f"this.{rid(f.getter.name)}()"
+            if getattr(e, "take_ok", False):
+                return f"std::mem::take(&mut {self.place_mut(e)})"
             code = self.field_access("this", e.this_ty.info if isinstance(e.this_ty, ClassTy) else None, f, False,
                                      this_obj=True)
-            return self.read(code, f.ty, mode)
+            if isinstance(e.ty, RefTy) and not isinstance(f.ty, RefTy):
+                return code if mode == "place" else f"&({code})"
+            return self.read(code, e.ty if e.ty is not None else f.ty, mode)
         if k == "this_prop":
             return getattr(self, "g_Member")(e.member, mode)
         return f"/* {e.name} */"
@@ -931,16 +961,20 @@ class Gen:
             sub.obj.var = VarInfo(tmp, RefTy(inner) if not is_cheap(inner) else RefTy(inner), False)
             sub.obj.ty = sub.obj.var.ty
             body = self.g_Member(sub, "value")
-            return f"({obj}).as_ref().map(|{tmp}| {body})"
+            return f"{self.opt_ref(e.obj)}.map(|{tmp}| {body})"
         if k == "field":
             f = e.field
             st = e.obj_ty
             obj = self.place(e.obj)
             if f.getter is not None:
                 return f"({obj}).{rid(f.getter.name)}()"
+            if getattr(e, "take_ok", False):
+                return f"std::mem::take(&mut {self.place_mut(e)})"
             code = self.field_access(obj, st.info if isinstance(st, ClassTy) else None, f, False,
                                      this_obj=isinstance(e.obj, A.This))
-            return self.read(code, f.ty, mode)
+            if isinstance(e.ty, RefTy) and not isinstance(f.ty, RefTy):
+                return code if mode == "place" else f"&({code})"
+            return self.read(code, e.ty if e.ty is not None else f.ty, mode)
         if k == "await":
             return f"({self.gen(e.obj)}).await_()"
         if k == "static_val":
@@ -1012,7 +1046,7 @@ class Gen:
             if sc:
                 v, kind, target = sc
                 pat_src = self.smart_source(v, kind, target)
-                return f"(match {pat_src} {{ Some({rid(v.name)}) => {self.gen(e.right)}, None => false }})"
+                return f"(match {pat_src} {{ Some({self.smart_name(sc)}) => {self.gen(e.right)}, None => false }})"
             return f"({left} {op} {self.gen(e.right)})"
         if op == "in":
             rt = strip_ref(e.right.ty)
@@ -1163,13 +1197,13 @@ class Gen:
         sc = e.smart
         if sc:
             v, kind, target = sc
-            head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+            head = f"if let Some({self.smart_name(sc)}) = {self.smart_source(v, kind, target)}"
         else:
-            neg = self.c.negative_smart_cast_of(e.cond) if e.els is not None else None
+            neg = getattr(e, "neg_smart", None) if e.els is not None else None
             if neg:
                 # if (x == null) A else B   ==>   if let Some(x) = .. { B } else { A }
                 v, kind, target = neg
-                head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+                head = f"if let Some({self.smart_name(neg)}) = {self.smart_source(v, kind, target)}"
                 then = self.branch_code(e.els, vt)
                 els = self.branch_code(e.then, vt)
                 return f"{head} {then} else {els}"
@@ -1213,11 +1247,11 @@ class Gen:
                     u = strip_ref(v.ty)
                     if isinstance(u, NullableTy):
                         u = u.inner
-                    head = f"if let {u.info.name}::{u.info.variant_name(target)}({rid(v.name)}) = &{self.var_code(v)}" \
+                    head = f"if let {u.info.name}::{u.info.variant_name(target)}({self.smart_name(sc)}) = &{self.var_code(v)}" \
                         if not isinstance(v.ty, RefTy) else \
-                        f"if let {u.info.name}::{u.info.variant_name(target)}({rid(v.name)}) = {self.var_code(v)}"
+                        f"if let {u.info.name}::{u.info.variant_name(target)}({self.smart_name(sc)}) = {self.var_code(v)}"
                 else:
-                    head = f"if let Some({rid(v.name)}) = {self.smart_source(v, kind, target)}"
+                    head = f"if let Some({self.smart_name(sc)}) = {self.smart_source(v, kind, target)}"
                 parts.append(f"{head} {body}")
                 continue
             conds = []
@@ -1306,7 +1340,7 @@ class Gen:
         v = a.value
         if isinstance(pt, RefTy):
             if isinstance(v.ty, RefTy):
-                code = self.place(v)
+                code = self.gen(v)
                 if pt.mut:
                     return f"&mut *{code}"
                 return code
@@ -1332,9 +1366,14 @@ class Gen:
             return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"
         if k == "ctor":
             info = e.cls
-            code = f"{info.name}::__make({self.gen_args(e.resolved)})"
+            targs = ""
+            if info.tparams and isinstance(e.ty, ClassTy):
+                targs = "::<" + ", ".join(self.rty(a) for a in e.ty.args) + ">"
+            code = f"{info.name}{targs}::__make({self.gen_args(e.resolved)})"
+            if info.boxed:
+                code = f"::std::boxed::Box::new({code})"
             if info.polymorphic:
-                code = f"(Box::new({code}) as Box<dyn {self.trait_name(info)}>)"
+                code = f"(::std::boxed::Box::new({code}) as ::std::boxed::Box<dyn {self.trait_name(info)}>)"
             return code
         if k == "lambda":
             callee = self.place(e.callee)
@@ -1387,15 +1426,19 @@ class Gen:
             return self.builtin_method(e, None, strip_ref(e.recv.ty))
         return "/* call */"
 
+    def opt_ref(self, recv):
+        """`x.as_ref()` for an Option<T> place; Option<&T> is used as it is."""
+        t = strip_ref(recv.ty)
+        if isinstance(t, NullableTy) and isinstance(t.inner, RefTy):
+            return f"({self.gen(recv)})"
+        return f"({self.place(recv)}).as_ref()"
+
     def safe_call(self, e, make, as_ref=False, raw=False):
-        obj = self.place(e.recv)
-        inner = e.safe_inner
-        r = make("__o" if not raw else "__o")
+        src = self.opt_ref(e.recv)
+        r = make("__o")
         if e.ty is UNIT:
-            return f"if let Some(__o) = ({obj}).as_ref() {{ {r}; }}"
-        ret = e.ty.inner if isinstance(e.ty, NullableTy) else e.ty
-        # method results that are cheap come back owned
-        return f"({obj}).as_ref().map(|__o| {r})"
+            return f"if let Some(__o) = {src} {{ {r}; }}"
+        return f"{src}.map(|__o| {r})"
 
     def recv_code(self, recv, mut):
         if isinstance(recv, A.This):

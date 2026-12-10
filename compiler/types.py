@@ -41,14 +41,21 @@ PRIMS = {"Int": INT, "Float": FLOAT, "Bool": BOOL, "Boolean": BOOL, "Char": CHAR
 
 
 class ClassTy(Ty):
-    def __init__(self, info):
+    def __init__(self, info, args=None):
         self.info = info
+        self.args = list(args) if args else []
 
     def key(self):
-        return ("class", self.info.name)
+        return ("class", self.info.name, tuple(a.key() for a in self.args))
 
     def __str__(self):
+        if self.args:
+            return f"{self.info.name}<{', '.join(map(str, self.args))}>"
         return self.info.name
+
+    def subst_map(self):
+        """{type parameter name: argument} for a generic class type."""
+        return {tv.name: a for tv, a in zip(self.info.tparams, self.args)}
 
 
 class EnumTy(Ty):
@@ -294,6 +301,12 @@ class ClassInfo:
     resolved: bool = False
     statics: dict = field(default_factory=dict)      # companion members: FunInfo | VarDecl
     overloads: dict = field(default_factory=dict)    # name -> [FunInfo, ...] when overloaded
+    tparams: list = field(default_factory=list)      # generic classes: [TVar]
+    tvars: dict = field(default_factory=dict)        # name -> TVar
+    boxed: bool = False                              # self-referencing: stored as Box<Self>
+
+    def self_ty(self):
+        return ClassTy(self, self.tparams)
 
     @property
     def is_interface(self):

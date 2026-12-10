@@ -57,7 +57,10 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
 
 
 RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Shared", "Channel", "Task", "Thread",
-                  "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any"}
+                  "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any",
+                  # names the generated Rust relies on
+                  "Show", "Str", "NMap", "Vec", "Option", "Some", "None", "Ok", "Err", "Rc", "Arc", "Self",
+                  "Fn", "FnMut", "Clone", "Send", "Sync", "Default", "Iterator", "ListExt"}
 
 
 class Checker:
@@ -85,14 +88,22 @@ class Checker:
         # pass 1: names
         for d in decls:
             if isinstance(d, A.ClassDecl):
-                if d.type_params:
-                    self.err(f"generic classes like '{d.name}<...>' are not supported yet; generic functions are",
-                             d.loc, hint="use a concrete type for now, e.g. a class holding List<Int>")
                 if d.name in RESERVED_TYPES:
                     self.err(f"'{d.name}' is a built-in type name; choose another name", d.loc)
                 if d.name in self.classes or d.name in PRIMS:
                     self.err(f"'{d.name}' is already defined", d.loc)
-                self.classes[d.name] = ClassInfo(d.name, d, d.kind, set(d.modifiers))
+                ci = ClassInfo(d.name, d, d.kind, set(d.modifiers))
+                for (tn, bound) in d.type_params:
+                    tv = TVar(tn)
+                    ci.tparams.append(tv)
+                    ci.tvars[tn] = tv
+                    if bound is not None:
+                        self.err("bounds on class type parameters aren't supported yet", d.loc)
+                if d.type_params and (d.kind == "interface" or {"open", "abstract", "sealed"} & d.modifiers):
+                    self.err("generic classes must be final in this version (not open, abstract, sealed or an interface)", d.loc)
+                if d.type_params and d.base is not None:
+                    self.err("generic classes can't extend another class in this version", d.loc)
+                self.classes[d.name] = ci
             elif isinstance(d, A.EnumDecl):
                 self.enums[d.name] = EnumInfo(d.name, d.cases, d)
             elif isinstance(d, A.UnionDecl):
@@ -148,6 +159,7 @@ class Checker:
                     self.exts[(key, d.name)] = f
                 else:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
+        self.mark_recursive()
         # pass 4: override checks
         for info in self.classes.values():
             self.check_overrides(info)
@@ -189,6 +201,20 @@ class Checker:
             return "Map"
         return str(t)
 
+    def cur_tvars(self):
+        tv = {}
+        ctx = self.ctx
+        if ctx is not None:
+            if ctx.cls is not None:
+                tv.update(ctx.cls.tvars)
+            if ctx.fun is not None:
+                tv.update(getattr(ctx.fun, "tvars", {}) or {})
+        return tv
+
+    def rt(self, tr):
+        """Resolve a type written inside a function body (type parameters in scope)."""
+        return self.resolve_type(tr, self.cur_tvars())
+
     def resolve_type(self, tr, tvars=None):
         if tr is None:
             return None
@@ -228,7 +254,16 @@ class Checker:
             else:
                 t = ConcTy(tr.name, self.resolve_type(tr.args[0], tvars))
         elif tr.name in self.classes:
-            t = ClassTy(self.classes[tr.name])
+            info = self.classes[tr.name]
+            if len(tr.args) != len(info.tparams):
+                if info.tparams:
+                    self.err(f"'{tr.name}' needs {len(info.tparams)} type argument(s), e.g. "
+                             f"{tr.name}<{', '.join('Int' for _ in info.tparams)}>", tr.loc)
+                else:
+                    self.err(f"'{tr.name}' is not generic", tr.loc)
+                t = ClassTy(info, [ERROR] * len(info.tparams))
+            else:
+                t = ClassTy(info, [self.resolve_type(a, tvars) for a in tr.args])
         elif tr.name in self.enums:
             t = EnumTy(self.enums[tr.name])
         elif tr.name in self.unions:
@@ -243,7 +278,7 @@ class Checker:
         return t
 
     def declare_fun(self, d: A.FunDecl, owner):
-        tvars = {}
+        tvars = dict(owner.tvars) if owner is not None else {}
         tlist = []
         for (name, bound) in d.type_params:
             tv = TVar(name)
@@ -286,7 +321,7 @@ class Checker:
     def declare_members(self, info: ClassInfo):
         d = info.decl
         for p in d.params:
-            pt = self.resolve_type(p.type)
+            pt = self.resolve_type(p.type, info.tvars)
             info.ctor_params.append(ParamInfo(p.name, pt, p.default))
             if p.prop:
                 f = FieldInfo(p.name, pt, p.prop == "var", info, None, True, p.visibility, p.loc)
@@ -300,7 +335,7 @@ class Checker:
             if isinstance(m, A.PropDecl):
                 if m.name in info.fields:
                     self.err(f"property '{m.name}' is already defined", m.loc)
-                pt = self.resolve_type(m.type) if m.type else None
+                pt = self.resolve_type(m.type, info.tvars) if m.type else None
                 vmods = m.modifiers & {"open", "abstract", "override"}
                 if info.is_interface and m.getter is None:
                     vmods = vmods | {"abstract"}
@@ -337,6 +372,8 @@ class Checker:
             elif isinstance(m, A.Companion):
                 if info.is_interface:
                     self.err("interfaces can't have a companion", m.loc)
+                if info.tparams:
+                    self.err("generic classes can't have a companion in this version", m.loc)
                 for sm in m.members:
                     if isinstance(sm, A.FunDecl):
                         if sm.name in info.statics:
@@ -368,6 +405,42 @@ class Checker:
             self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
+
+    def mark_recursive(self):
+        """A final class that contains itself (directly or through other values) is stored boxed."""
+        def inline(t, out):
+            t = strip_ref(t) if t is not None else None
+            if isinstance(t, NullableTy):
+                inline(t.inner, out)
+            elif isinstance(t, ClassTy) and not t.info.polymorphic:
+                out.add(t.info.name)
+                for a in t.args:
+                    inline(a, out)
+            elif isinstance(t, UnionTy):
+                if t.info.name not in out:
+                    out.add("union:" + t.info.name)
+                    for m in t.info.members:
+                        inline(m, out)
+        edges = {}
+        for info in self.classes.values():
+            out = set()
+            for f in info.fields.values():
+                if f.stored:
+                    inline(f.ty, out)
+            edges[info.name] = {n for n in out if not n.startswith("union:")}
+        for info in self.classes.values():
+            if info.polymorphic:
+                continue
+            seen, stack = set(), list(edges[info.name])
+            while stack:
+                n = stack.pop()
+                if n == info.name:
+                    info.boxed = True
+                    break
+                if n in seen:
+                    continue
+                seen.add(n)
+                stack.extend(edges.get(n, ()))
 
     def add_overload(self, table, sets, f, d, what):
         """Register f under its name; a second function with the same name becomes an overload."""
@@ -551,7 +624,7 @@ class Checker:
     def check_class_body(self, info: ClassInfo):
         self.check_statics(info)
         d = info.decl
-        this_ty = ClassTy(info)
+        this_ty = info.self_ty()
         # base constructor args, field initializers, init blocks: ctor params are in scope
         self.ctx = FunCtx(cls=info, this_ty=this_ty, mut_this=True)
         self.scope = Scope(self.global_scope)
@@ -586,7 +659,7 @@ class Checker:
         d.checked = True
         saved_ctx, saved_scope = self.ctx, self.scope
         cls = f.owner
-        this_ty = ClassTy(cls) if cls else None
+        this_ty = cls.self_ty() if cls else None
         if f.receiver is not None:
             this_ty = strip_ref(f.receiver)
         self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
@@ -746,9 +819,15 @@ class Checker:
         elif isinstance(s, A.While):
             t = self.check_expr(s.cond, BOOL)
             self.expect_type(s.cond, BOOL)
+            sc = self.smart_cast_of(s.cond) if not s.do_while else None
+            s.smart = sc
             self.ctx.loops += 1
             self.ctx.labels.append(s.label)
+            self.push_scope()
+            if sc:
+                self.apply_smart(sc, reassign_ok=True)
             self.check_block(s.body)
+            self.pop_scope()
             self.ctx.labels.pop()
             self.ctx.loops -= 1
         elif isinstance(s, A.For):
@@ -757,7 +836,7 @@ class Checker:
             self.err("unsupported statement", s.loc)
 
     def check_var_decl(self, s: A.VarDecl, top=False):
-        dt = self.resolve_type(s.type) if s.type else None
+        dt = self.rt(s.type) if s.type else None
         if s.init is None:
             if dt is None:
                 self.err(f"'{s.name}' needs a type or an initial value", s.loc)
@@ -807,6 +886,8 @@ class Checker:
 
     def check_assign(self, s: A.Assign):
         tgt = s.target
+        if s.op == "=" and isinstance(tgt, (A.Name, A.Member)):
+            self.mark_takes(tgt, s.value)
         if isinstance(tgt, A.Index):
             ot = strip_ref(self.check_expr(tgt.obj))
             if isinstance(ot, ListTy):
@@ -844,10 +925,13 @@ class Checker:
                 v = getattr(tgt, "var", None)
                 f = getattr(tgt, "field", None)
                 if v is not None:
+                    if v.smart and getattr(v, "reassign_ok", False) and v.orig.mutable:
+                        tgt.var = v = v.orig
+                        tt = v.ty
                     if not v.mutable:
                         self.err(f"'{v.name}' is a `val` and can't be reassigned", s.loc,
                                  hint=f"declare it with `var {v.name}`")
-                    if v.smart:
+                    elif v.smart:
                         self.err(f"'{v.name}' is smart-cast here and can't be reassigned inside this branch", s.loc)
                 elif f is not None:
                     self.check_field_assign(f, s.loc)
@@ -867,7 +951,11 @@ class Checker:
                     self.check_mutable_root(tgt.obj, s.loc)
             else:
                 self.err("can't assign to this expression", s.loc)
-        base = strip_ref(tt)
+        if isinstance(tt, RefTy) and isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None \
+                and tgt.var.kind != "param":
+            base = tt          # a local borrow is re-pointed, not written through
+        else:
+            base = strip_ref(tt)
         tf = getattr(tgt, "field", None)
         if tf is not None and tf.setter is not None and not getattr(tgt, "raw", False):
             s.setter = tf.setter
@@ -981,6 +1069,8 @@ class Checker:
                 return self.assignable(src.inner, dst.inner)
             return self.assignable(src, dst.inner)
         if isinstance(src, ClassTy) and isinstance(dst, ClassTy):
+            if src.info is dst.info:
+                return [a.key() for a in src.args] == [a.key() for a in dst.args] or ERROR in src.args or ERROR in dst.args
             return src.info.is_subclass_of(dst.info)
         if isinstance(dst, UnionTy):
             if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
@@ -1125,8 +1215,9 @@ class Checker:
                 self.check_visible(f.owner, f.visibility, e.name, e.loc)
                 e.field = f
                 e.kind = "field"
-                e.this_ty = ClassTy(self.ctx.cls)
-                return f.ty or self.field_type(f, e.loc)
+                e.this_ty = self.ctx.cls.self_ty()
+                fty = f.ty or self.field_type(f, e.loc)
+                return self.field_read_type(e, f, fty, self.ctx.fun is not None)
         if self.ctx.ext_recv is not None:
             rt = strip_ref(self.ctx.ext_recv)
             if isinstance(rt, ClassTy):
@@ -1161,6 +1252,37 @@ class Checker:
         self.err(f"unknown name '{e.name}'", e.loc)
         return ERROR
 
+    def field_read_type(self, e, f, fty, borrowed):
+        """Reading an object-valued field through a borrow borrows it (it can't be moved out)."""
+        if not borrowed or is_cheap(fty) or isinstance(fty, RefTy) or f.getter is not None:
+            return fty
+        if getattr(e, "take", False):
+            base = fty.inner if isinstance(fty, NullableTy) else fty
+            if isinstance(fty, NullableTy) or isinstance(base, (ListTy, MapTy)):
+                e.take_ok = True
+                return fty
+            self.err(f"'{f.name}' can't be moved out of the object here; use .copy()", e.loc)
+            return fty
+        return RefTy(fty)
+
+    def mark_takes(self, target, value):
+        """`x.f = make(x.f)`: the old value of the field moves into the new one."""
+        def same(a, b):
+            if isinstance(a, A.Name) and isinstance(b, A.Name):
+                return a.name == b.name
+            if isinstance(a, A.Member) and isinstance(b, A.Member):
+                return a.name == b.name and (isinstance(a.obj, A.This) and isinstance(b.obj, A.This) or same(a.obj, b.obj))
+            if isinstance(a, A.Name) and isinstance(b, A.Member) and isinstance(b.obj, A.This):
+                return a.name == b.name
+            if isinstance(b, A.Name) and isinstance(a, A.Member) and isinstance(a.obj, A.This):
+                return a.name == b.name
+            return False
+
+        def visit(n):
+            if isinstance(n, (A.Name, A.Member)) and same(target, n):
+                n.take = True
+        self.walk(value, visit)
+
     def fun_visibility(self, m):
         return next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
 
@@ -1180,7 +1302,7 @@ class Checker:
         if f.ty is None:
             # field declared later with an inferred type: check its initializer now
             saved = self.ctx, self.scope
-            self.ctx = FunCtx(cls=f.owner, this_ty=ClassTy(f.owner))
+            self.ctx = FunCtx(cls=f.owner, this_ty=f.owner.self_ty())
             self.scope = Scope(self.global_scope)
             for p in f.owner.ctor_params:
                 self.scope.define(VarInfo(p.name, p.ty, False, "param"))
@@ -1303,6 +1425,9 @@ class Checker:
                 self.err(f"comparing {lt} with {rt} is always {'false' if op == '==' else 'true'}", e.loc)
             for t in (lt, rt):
                 tt = t.inner if isinstance(t, NullableTy) else t
+                if isinstance(tt, TVar):
+                    self.err(f"comparing values of type parameter {tt} with `==` isn't supported yet", e.loc)
+                    break
                 if isinstance(tt, ClassTy) and not tt.info.is_data:
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
                     break
@@ -1409,7 +1534,7 @@ class Checker:
 
     def x_IsExpr(self, e, expected, stmt):
         t = strip_ref(self.check_expr(e.expr))
-        target = self.resolve_type(e.type)
+        target = self.rt(e.type)
         self.check_is_target(t, target, e.loc)
         e.target = target
         return BOOL
@@ -1434,7 +1559,7 @@ class Checker:
 
     def x_AsExpr(self, e, expected, stmt):
         t = strip_ref(self.check_expr(e.expr))
-        target = self.resolve_type(e.type)
+        target = self.rt(e.type)
         e.target = target
         if t in (INT, FLOAT) and target in (INT, FLOAT):
             self.err("use .toInt() / .toFloat() to convert numbers", e.loc)
@@ -1467,6 +1592,7 @@ class Checker:
         t2 = UNIT
         if e.els is not None:
             nsc = self.negative_smart_cast_of(e.cond)
+            e.neg_smart = nsc
             self.push_scope()
             if nsc:
                 self.apply_smart(nsc)
@@ -1511,13 +1637,21 @@ class Checker:
         b.null_cmp = True
         return b
 
-    def apply_smart(self, sc):
+    def apply_smart(self, sc, reassign_ok=False):
         v, kind, target = sc
         if kind == "nonnull":
             nt = target if is_cheap(target) else RefTy(target, isinstance(v.ty, RefTy) and v.ty.mut)
         else:
             nt = RefTy(target) if not is_cheap(target) else target
-        self.scope.define(VarInfo(v.name, nt, False, v.kind, smart=kind))
+        nv = self.scope.define(VarInfo(v.name, nt, False, v.kind if v.kind != "global" else "local", smart=kind))
+        self.smart_count = getattr(self, "smart_count", 0) + 1
+        nv.rust_name = f"{v.name}__s{self.smart_count}"
+        nv.orig = getattr(v, "orig", None) or v
+        nv.reassign_ok = reassign_ok
+        if not hasattr(self, "smart_binding"):
+            self.smart_binding = {}
+        self.smart_binding[id(sc)] = nv
+        return nv
 
     def x_WhenExpr(self, e, expected, stmt):
         e.is_expr = not stmt
@@ -1538,7 +1672,7 @@ class Checker:
             sc = None
             for c in br.conds:
                 if isinstance(c, A.IsPattern):
-                    target = self.resolve_type(c.type)
+                    target = self.rt(c.type)
                     c.target = target
                     if bst is None:
                         self.err("`is` branches need a `when (subject)`", c.loc)
@@ -1617,7 +1751,7 @@ class Checker:
                 return self.check_lambda(e, [], None)
             self.err("can't infer the lambda's parameter types; write them, e.g. { x: Int -> x * 2 }", e.loc)
             return ERROR
-        return self.check_lambda(e, [self.resolve_type(p.type) for p in e.params], None)
+        return self.check_lambda(e, [self.rt(p.type) for p in e.params], None)
 
     def check_lambda(self, lam: A.Lambda, param_tys, ret):
         if lam.implicit_it and not lam.params:
@@ -1638,7 +1772,7 @@ class Checker:
         tys = []
         for p, pt in zip(lam.params, param_tys):
             if p.type is not None:
-                pt = self.resolve_type(p.type)
+                pt = self.rt(p.type)
             tys.append(pt)
             self.scope.define(VarInfo(p.name, pt, False, "param"))
         body_t = self.check_block(lam.body, value_needed=(ret is not UNIT), expected=ret)
@@ -1707,7 +1841,8 @@ class Checker:
                 e.kind = "field"
                 e.field = f
                 self.check_visible(f.owner, f.visibility, name, e.loc)
-                return f.ty or self.field_type(f, e.loc)
+                fty = self.subst(f.ty or self.field_type(f, e.loc), bt.subst_map())
+                return self.field_read_type(e, f, fty, isinstance(ot, RefTy))
             if bt.info.find_method(name):
                 self.err(f"'{name}' is a method; call it with ()", e.loc)
                 return ERROR
@@ -1795,7 +1930,7 @@ class Checker:
                     e.kind = "method"
                     e.recv = A.This(c.loc)
                     self.check_expr(e.recv)
-                    return self.call_method(e, m, ClassTy(self.ctx.cls), implicit=True)
+                    return self.call_method(e, m, self.ctx.cls.self_ty(), implicit=True)
             if self.ctx.ext_recv is not None:
                 recv = A.This(c.loc)
                 self.check_expr(recv)
@@ -1827,9 +1962,27 @@ class Checker:
                     return ERROR
                 e.kind = "ctor"
                 e.cls = info
-                self.check_args(e.args, info.ctor_params, e.loc, f"constructor of {info.name}")
-                e.resolved = self.resolve_args(e.args, info.ctor_params, {})
-                return ClassTy(info)
+                subst = {}
+                if info.tparams:
+                    et = strip_ref(expected)
+                    if isinstance(et, NullableTy):
+                        et = et.inner
+                    if e.type_args:
+                        for tv, ta in zip(info.tparams, e.type_args):
+                            subst[tv.name] = self.rt(ta)
+                    elif isinstance(et, ClassTy) and et.info is info:
+                        subst.update(et.subst_map())
+                self.check_args(e.args, info.ctor_params, e.loc, f"constructor of {info.name}", subst)
+                e.resolved = self.resolve_args(e.args, info.ctor_params, subst)
+                args = []
+                for tv in info.tparams:
+                    if tv.name not in subst:
+                        self.err(f"can't infer {tv.name} for '{info.name}'; write {info.name}<Int>(...) "
+                                 f"or declare the variable's type", e.loc)
+                        args.append(ERROR)
+                    else:
+                        args.append(subst[tv.name])
+                return ClassTy(info, args)
             if c.name in ("List", "Map") and e.type_args:
                 return self.builtin_call(e, c.name, expected)
             self.err(f"unknown function '{c.name}'", c.loc)
@@ -1959,7 +2112,8 @@ class Checker:
     def data_copy(self, e, bt):
         e.kind = "data_copy"
         info = bt.info
-        params = {p.name: p for p in info.ctor_params}
+        cs = bt.subst_map()
+        params = {p.name: ParamInfo(p.name, self.subst(p.ty, cs), p.default) for p in info.ctor_params}
         for a in e.args:
             if a.name is None:
                 self.err("copy() takes named arguments, e.g. user.copy(name = \"Lina\")", a.value.loc)
@@ -1990,7 +2144,7 @@ class Checker:
         if m.is_mut and implicit and not self.ctx.mut_this and self.ctx.fun is not None:
             self.err(f"'{m.name}' changes the object; declare '{self.ctx.fun.name}' as `mut fun`", e.loc)
         e.fun = m
-        subst = {}
+        subst = dict(strip_ref(recv_ty).subst_map()) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
         self.check_args(e.args, m.params, e.loc, f"'{m.name}'", subst)
@@ -2001,7 +2155,7 @@ class Checker:
     def call_fun(self, e, f: FunInfo, expected):
         subst = {}
         for ta, tv in zip(e.type_args, f.type_params):
-            subst[tv.name] = self.resolve_type(ta)
+            subst[tv.name] = self.rt(ta)
         self.check_args(e.args, f.params, e.loc, f"'{f.name}'", subst)
         e.resolved = self.resolve_args(e.args, f.params, subst)
         e.subst = subst
@@ -2034,6 +2188,10 @@ class Checker:
             return ResultTy(self.subst(t.ok, s), self.subst(t.err, s))
         if isinstance(t, FnTy):
             return FnTy([self.subst(p, s) for p in t.params], self.subst(t.ret, s))
+        if isinstance(t, ClassTy) and t.args:
+            return ClassTy(t.info, [self.subst(a, s) for a in t.args])
+        if isinstance(t, ConcTy):
+            return ConcTy(t.kind, self.subst(t.inner, s))
         return t
 
     def unify(self, pt, at, s):
@@ -2063,6 +2221,11 @@ class Checker:
             for a, b in zip(pt.params, at.params):
                 self.unify(a, b, s)
             self.unify(pt.ret, at.ret, s)
+        elif isinstance(pt, ClassTy) and isinstance(at, ClassTy) and pt.info is at.info:
+            for a, b in zip(pt.args, at.args):
+                self.unify(a, b, s)
+        elif isinstance(pt, ConcTy) and isinstance(at, ConcTy) and pt.kind == at.kind:
+            self.unify(pt.inner, at.inner, s)
 
     def has_tvar(self, t):
         if isinstance(t, TVar):
@@ -2077,6 +2240,10 @@ class Checker:
             return self.has_tvar(t.ok) or self.has_tvar(t.err)
         if isinstance(t, FnTy):
             return any(self.has_tvar(p) for p in t.params) or self.has_tvar(t.ret)
+        if isinstance(t, ClassTy):
+            return any(self.has_tvar(a) for a in t.args)
+        if isinstance(t, ConcTy):
+            return self.has_tvar(t.inner)
         return False
 
     def match_args(self, args, params, loc, what):
@@ -2285,7 +2452,7 @@ class Checker:
         if name in ("listOf", "mutableListOf"):
             exp_elem = strip_ref(expected).elem if isinstance(strip_ref(expected), ListTy) else None
             if e.type_args:
-                exp_elem = self.resolve_type(e.type_args[0])
+                exp_elem = self.rt(e.type_args[0])
             if not args:
                 if exp_elem is None:
                     self.err(f"can't infer the element type; write {name}<Int>()", e.loc)
@@ -2305,7 +2472,7 @@ class Checker:
         if name == "emptyList" or name == "List":
             et = strip_ref(expected)
             if e.type_args:
-                elem = self.resolve_type(e.type_args[0])
+                elem = self.rt(e.type_args[0])
             elif isinstance(et, ListTy):
                 elem = et.elem
             else:
@@ -2317,8 +2484,8 @@ class Checker:
             if len(e.type_args) != 2:
                 self.err("write Map<K, V>() with two type arguments", e.loc)
                 return ERROR
-            k = self.resolve_type(e.type_args[0])
-            v = self.resolve_type(e.type_args[1])
+            k = self.rt(e.type_args[0])
+            v = self.rt(e.type_args[1])
             if not is_cheap(k):
                 self.err("map keys must be simple values (Int, String, Char, Bool or an enum)", e.loc)
             return MapTy(k, v)
@@ -2379,7 +2546,7 @@ class Checker:
         if name == "Shared":
             if not nargs(1):
                 return ERROR
-            exp = self.resolve_type(e.type_args[0]) if e.type_args else (
+            exp = self.rt(e.type_args[0]) if e.type_args else (
                 strip_ref(expected).inner if isinstance(strip_ref(expected), ConcTy) else None)
             t = arg(0, exp)
             if exp is not None:
@@ -2394,7 +2561,7 @@ class Checker:
         if name == "Channel":
             et = strip_ref(expected)
             if e.type_args:
-                inner = self.resolve_type(e.type_args[0])
+                inner = self.rt(e.type_args[0])
             elif isinstance(et, ConcTy) and et.kind == "Channel":
                 inner = et.inner
             else:

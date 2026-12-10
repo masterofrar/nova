@@ -1,0 +1,80 @@
+// generic classes and self-referencing classes
+class Box<T>(var value: T) {
+    fun get(): T = value.copy()
+    mut fun set(v: T) { value = v }
+    fun <U> map(f: (T) -> U): Box<U> = Box(f(value.copy()))
+}
+
+data class Pair<A, B>(val first: A, val second: B) {
+    fun swap(): Pair<B, A> = Pair(second.copy(), first.copy())
+}
+
+class Stack<T> {
+    val items: List<T> = []
+    mut fun push(x: T) { items.add(x) }
+    mut fun pop(): T? = if (items.isEmpty()) null else items.removeLast()
+    fun peek(): T? = items.lastOrNull()?.copy()
+    val size: Int get() = items.size
+    fun isEmpty(): Bool = items.isEmpty()
+}
+
+// a linked list: Node refers to itself
+class Node<T>(val value: T, var next: Node<T>?)
+
+class LinkedList<T> {
+    var head: Node<T>? = null
+    var count = 0
+    mut fun push(v: T) {
+        head = Node(v, head)
+        count += 1
+    }
+    fun toList(): List<T> {
+        val out: List<T> = []
+        var cur = head
+        while (cur != null) {
+            out.add(cur.value.copy())
+            cur = cur.next
+        }
+        return out
+    }
+}
+
+// a binary tree of Ints
+class Tree(val value: Int, var left: Tree?, var right: Tree?) {
+    fun sum(): Int = value + (left?.sum() ?: 0) + (right?.sum() ?: 0)
+    fun depth(): Int = 1 + maxOf(left?.depth() ?: 0, right?.depth() ?: 0)
+}
+
+fun <T> describe(b: ref Box<T>): String = "Box holding ${b.value}"
+
+fun main() {
+    var b = Box(41)
+    b.set(b.get() + 1)
+    println(b.get())
+    println(b.map { "#$it" }.value)
+    println(describe(ref b))
+
+    val p = Pair("age", 30)
+    println(p)
+    println(p.swap())
+    println(p == Pair("age", 30))
+
+    var s = Stack<String>()
+    s.push("a")
+    s.push("b")
+    s.push("c")
+    println("${s.size} items, top ${s.peek()}")
+    println(s.pop())
+    println(s.pop())
+    println("${s.size} left, empty ${s.isEmpty()}")
+
+    var list = LinkedList<Int>()
+    for (i in 1..5) list.push(i * 10)
+    println("${list.count} nodes: ${list.toList()}")
+
+    val t = Tree(1, Tree(2, Tree(4, null, null), null), Tree(3, null, null))
+    println("sum ${t.sum()}, depth ${t.depth()}")
+
+    val boxes: List<Box<String>> = [Box("x"), Box("y")]
+    println(boxes.map { it.value })
+}

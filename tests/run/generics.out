@@ -1,0 +1,13 @@
+42
+#42
+Box holding 42
+Pair(first=age, second=30)
+Pair(first=30, second=age)
+true
+3 items, top c
+c
+b
+1 left, empty false
+5 nodes: [50, 40, 30, 20, 10]
+sum 10, depth 3
+[x, y]
