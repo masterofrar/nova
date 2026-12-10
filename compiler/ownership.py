@@ -42,6 +42,9 @@ class Ownership:
         for info in self.c.classes.values():
             for m in info.methods.values():
                 self.fun(m)
+            for sm in info.statics.values():
+                if isinstance(sm, FunInfo):
+                    self.fun(sm)
         return self.errors
 
     def fun(self, f):

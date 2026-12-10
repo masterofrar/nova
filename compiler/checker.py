@@ -70,6 +70,7 @@ class Checker:
         self.funs = {}
         self.exts = {}       # (type key name, method name) -> FunInfo
         self.topvals = {}
+        self.overloads = {}  # top-level name -> [FunInfo, ...]
         self.global_scope = Scope()
         self.ctx = None
         self.scope = None
@@ -146,9 +147,7 @@ class Checker:
                     key = self.type_key(f.receiver)
                     self.exts[(key, d.name)] = f
                 else:
-                    if d.name in self.funs:
-                        self.err(f"function '{d.name}' is already defined (overloading is not supported yet)", d.loc)
-                    self.funs[d.name] = f
+                    self.add_overload(self.funs, self.overloads, f, d, "function")
         # pass 4: override checks
         for info in self.classes.values():
             self.check_overrides(info)
@@ -161,8 +160,8 @@ class Checker:
         # pass 6: bodies
         for d in decls:
             if isinstance(d, A.FunDecl):
-                f = self.exts.get((self.type_key(self.resolve_type(d.receiver)), d.name)) if d.receiver else self.funs.get(d.name)
-                if f and f.decl is d:
+                f = getattr(d, "info", None)
+                if f is not None:
                     self.check_fun_body(f)
             elif isinstance(d, A.ClassDecl):
                 self.check_class_body(self.classes[d.name])
@@ -268,6 +267,8 @@ class Checker:
         if owner and owner.is_interface and d.body is None:
             mods.add("abstract")
         f = FunInfo(d.name, params, ret, d, owner, tlist, None, mods)
+        f.display = d.name
+        d.info = f
         if "async" in mods:
             if owner is not None or d.receiver is not None:
                 self.err("only top-level functions can be `async` in this version", d.loc)
@@ -333,10 +334,30 @@ class Checker:
                         self.err(f"property '{m.name}' with a setter needs a declared type", m.loc)
                     f.setter = self.declare_fun(fd, info)
                     info.methods[fd.name] = f.setter
+            elif isinstance(m, A.Companion):
+                if info.is_interface:
+                    self.err("interfaces can't have a companion", m.loc)
+                for sm in m.members:
+                    if isinstance(sm, A.FunDecl):
+                        if sm.name in info.statics:
+                            self.err(f"'{sm.name}' is already defined in the companion", sm.loc)
+                        sf = self.declare_fun(sm, None)
+                        sf.static_of = info
+                        sf.modifiers.add("static")
+                        info.statics[sm.name] = sf
+                    elif isinstance(sm, A.PropDecl):
+                        if sm.mutable:
+                            self.err("companion properties must be `val` (shared mutable state needs a Shared)", sm.loc)
+                        if sm.init is None:
+                            self.err(f"companion property '{sm.name}' needs a value", sm.loc)
+                        info.statics[sm.name] = A.VarDecl(sm.loc, sm.name, sm.type, sm.init, False)
+                    else:
+                        self.err("a companion can hold functions and `val` constants", sm.loc)
             elif isinstance(m, A.FunDecl):
-                if m.name in info.methods:
-                    self.err(f"method '{m.name}' is already defined in '{info.name}'", m.loc)
                 f = self.declare_fun(m, info)
+                if m.name in info.methods:
+                    self.add_overload(info.methods, info.overloads, f, m, "method")
+                    continue
                 if m.body is None and not ("abstract" in m.modifiers or info.is_interface):
                     self.err(f"method '{m.name}' has no body; mark it `abstract` or add a body", m.loc)
                 if "abstract" in m.modifiers and not info.is_abstract:
@@ -347,6 +368,85 @@ class Checker:
             self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
+
+    def add_overload(self, table, sets, f, d, what):
+        """Register f under its name; a second function with the same name becomes an overload."""
+        name = d.name
+        if name not in table:
+            table[name] = f
+            return
+        first = table[name]
+        group = sets.setdefault(name, [first])
+        sig = [str(p.ty) for p in f.params]
+        for g in group:
+            if [str(p.ty) for p in g.params] == sig:
+                self.err(f"{what} '{name}' is already defined with the same parameter types", d.loc)
+                return
+        for g in group + [f]:
+            if g.owner is not None and ({"open", "abstract", "override"} & g.modifiers or g.owner.is_interface):
+                self.err(f"overloaded methods can't be open, abstract or override in this version ('{name}')", d.loc)
+                return
+        if name == "main":
+            self.err("`main` can't be overloaded", d.loc)
+            return
+        f.name = f"{name}__o{len(group)}"
+        group.append(f)
+        table[f.name] = f
+
+    def pick_overload(self, group, args, loc, what):
+        """Choose the overload whose parameter types fit the arguments best."""
+        saved = self.errors
+        self.errors = []
+        arg_types = {}
+        for a in args:
+            if not isinstance(a.value, A.Lambda):
+                arg_types[id(a)] = self.check_expr(a.value)
+        self.errors = saved
+        best, best_score, tie = None, -1, False
+        for f in group:
+            tmp = self.errors
+            self.errors = []
+            slots = self.match_args(args, f.params, loc, what)
+            bad = bool(self.errors)
+            self.errors = tmp
+            if bad:
+                continue
+            score = 0
+            ok = True
+            for p, a in zip(f.params, slots):
+                if a is None or isinstance(a, tuple):
+                    continue
+                pt = strip_ref(p.ty)
+                if isinstance(a.value, A.Lambda):
+                    if not isinstance(pt, FnTy) or (a.value.params and len(a.value.params) != len(pt.params)):
+                        ok = False
+                    continue
+                at = strip_ref(arg_types.get(id(a)))
+                if self.has_tvar(pt):
+                    continue
+                if at == pt:
+                    score += 2
+                elif self.assignable(at, pt):
+                    score += 1
+                elif at is INT and pt is FLOAT and isinstance(a.value, A.IntLit):
+                    score += 0
+                else:
+                    ok = False
+            if not ok:
+                continue
+            if score > best_score:
+                best, best_score, tie = f, score, False
+            elif score == best_score:
+                tie = True
+        shown = ", ".join(str(strip_ref(arg_types.get(id(a), ERROR))) if not isinstance(a.value, A.Lambda) else "lambda"
+                          for a in args)
+        if best is None:
+            self.err(f"no version of {what} takes ({shown})", loc,
+                     hint="available: " + "; ".join(f"({', '.join(str(p.ty) for p in g.params)})" for g in group))
+            return group[0]
+        if tie:
+            self.err(f"the call to {what} with ({shown}) matches more than one version", loc)
+        return best
 
     def make_getter(self, info, f, mods, getter_body, type_ref, loc):
         """Virtual or computed property -> synthesized method get_<name>."""
@@ -425,7 +525,31 @@ class Checker:
         return None
 
     # ------------------------------------------------------------ bodies
+    def check_statics(self, info):
+        for name, sm in info.statics.items():
+            if isinstance(sm, A.VarDecl) and not hasattr(sm, "decl_ty"):
+                saved = self.ctx, self.scope
+                self.ctx = FunCtx()
+                self.ctx.static_cls = info
+                self.scope = Scope(self.global_scope)
+                self.check_var_decl(sm)
+                sm.var.kind = "global"
+                sm.var.rust_name = f"{info.name}__{name}"
+                self.ctx, self.scope = saved
+        for name, sm in info.statics.items():
+            if isinstance(sm, FunInfo):
+                self.check_fun_body(sm)
+
+    def static_member(self, info, name, loc):
+        sm = info.statics.get(name)
+        if sm is None:
+            return None
+        if isinstance(sm, A.VarDecl) and not hasattr(sm, "decl_ty"):
+            self.check_statics(info)
+        return sm
+
     def check_class_body(self, info: ClassInfo):
+        self.check_statics(info)
         d = info.decl
         this_ty = ClassTy(info)
         # base constructor args, field initializers, init blocks: ctor params are in scope
@@ -466,6 +590,7 @@ class Checker:
         if f.receiver is not None:
             this_ty = strip_ref(f.receiver)
         self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
+        self.ctx.static_cls = getattr(f, "static_of", None) or cls
         if getattr(d, "accessor_of", None) and cls is not None:
             self.ctx.accessor_field = cls.fields.get(d.accessor_of)
         self.scope = Scope(self.global_scope)
@@ -1016,6 +1141,14 @@ class Checker:
                 e.kind = "this_prop"
                 e.member = mem
                 return self.check_expr(mem)
+        sc = getattr(self.ctx, "static_cls", None)
+        if sc is not None:
+            for c in sc.chain():
+                sm = self.static_member(c, e.name, e.loc)
+                if isinstance(sm, A.VarDecl):
+                    e.kind = "var"
+                    e.var = sm.var
+                    return sm.var.ty
         if e.name in self.enums:
             e.kind = "enum_type"
             return EnumTy(self.enums[e.name])
@@ -1032,7 +1165,7 @@ class Checker:
         return next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
 
     def check_visible(self, owner, vis, name, loc):
-        cur = self.ctx.cls if self.ctx else None
+        cur = (self.ctx.cls or getattr(self.ctx, "static_cls", None)) if self.ctx else None
         if vis == "private" and cur is not owner:
             self.err(f"'{name}' is private in '{owner.name}'", loc,
                      hint="only code inside that class can use it")
@@ -1532,6 +1665,20 @@ class Checker:
             e.enum = info
             obj.ty = EnumTy(info)
             return EnumTy(info)
+        if isinstance(obj, A.Name) and obj.name in self.classes and not self.scope.lookup(obj.name):
+            info = self.classes[obj.name]
+            sm = self.static_member(info, e.name, e.loc)
+            if isinstance(sm, A.VarDecl):
+                obj.ty = ClassTy(info)
+                e.kind = "static_val"
+                e.static_var = sm.var
+                return sm.var.ty
+            if isinstance(sm, FunInfo):
+                self.err(f"'{obj.name}.{e.name}' is a function; call it with ()", e.loc)
+                return ERROR
+            self.err(f"'{obj.name}' has no companion member '{e.name}'", e.loc,
+                     hint="instance members need an object, e.g. val x = " + obj.name + "(...)")
+            return ERROR
         ot = self.check_expr(obj)
         bt = strip_ref(ot)
         if e.safe:
@@ -1640,6 +1787,8 @@ class Checker:
             # implicit this method
             if self.ctx.cls is not None:
                 m = self.ctx.cls.find_method(c.name)
+                if m is not None and m.owner is not None and c.name in m.owner.overloads:
+                    m = self.pick_overload(m.owner.overloads[c.name], e.args, e.loc, f"'{c.name}'")
                 if m is not None:
                     if m.owner is not None:
                         self.check_visible(m.owner, self.fun_visibility(m), c.name, c.loc)
@@ -1653,8 +1802,18 @@ class Checker:
                 mem = A.Member(c.loc, recv, c.name)
                 e.callee = mem
                 return self.check_method_call(e, mem, expected)
+            sc = getattr(self.ctx, "static_cls", None)
+            if sc is not None:
+                for k in sc.chain():
+                    sm = self.static_member(k, c.name, c.loc)
+                    if isinstance(sm, FunInfo):
+                        e.kind = "static_call"
+                        e.fun = sm
+                        return self.call_fun(e, sm, expected)
             if c.name in self.funs:
                 f = self.funs[c.name]
+                if c.name in self.overloads:
+                    f = self.pick_overload(self.overloads[c.name], e.args, e.loc, f"'{c.name}'")
                 e.kind = "fun"
                 e.fun = f
                 return self.call_fun(e, f, expected)
@@ -1711,6 +1870,21 @@ class Checker:
         if isinstance(c.obj, A.Name) and c.obj.name in self.enums and not self.scope.lookup(c.obj.name):
             self.err(f"enum cases are values, not functions: {c.obj.name}.{c.name}", c.loc)
             return ERROR
+        if isinstance(c.obj, A.Name) and c.obj.name in self.classes and not self.scope.lookup(c.obj.name):
+            info = self.classes[c.obj.name]
+            sm = self.static_member(info, c.name, c.loc)
+            if isinstance(sm, FunInfo):
+                c.obj.ty = ClassTy(info)
+                e.kind = "static_call"
+                e.fun = sm
+                if "private" in sm.modifiers:
+                    self.check_visible(info, "private", c.name, c.loc)
+                return self.call_fun(e, sm, expected)
+            self.err(f"'{c.obj.name}' has no companion function '{c.name}'", c.loc,
+                     hint=f"put shared functions in `companion {{ }}`, or call it on an object")
+            for a in e.args:
+                self.check_expr(a.value)
+            return ERROR
         ot = self.check_expr(c.obj)
         bt = strip_ref(ot)
         e.recv = c.obj
@@ -1746,6 +1920,8 @@ class Checker:
             return STRING
         if isinstance(bt, ClassTy):
             m = bt.info.find_method(name)
+            if m is not None and m.owner is not None and name in m.owner.overloads:
+                m = self.pick_overload(m.owner.overloads[name], e.args, e.loc, f"'{name}'")
             if m is not None:
                 e.kind = "method"
                 if m.decl and m.owner is not None:

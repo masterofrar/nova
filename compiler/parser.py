@@ -203,6 +203,21 @@ class Parser:
                 self.parse_accessors(pd)
                 return pd
             return A.TopVal(v.loc, v, const=False)
+        if in_class and t.is_kw("companion"):
+            self.next()
+            self.accept_kw("object")
+            self.expect_sym("{")
+            self.push_nl(False)
+            self.skip_nl()
+            members = []
+            while not self.at_sym("}"):
+                if self.peek().kind == "EOF":
+                    self.error("missing '}' at end of companion", t)
+                members.append(self.parse_decl(in_class=True))
+                self.skip_nl()
+            self.pop_nl()
+            self.expect_sym("}")
+            return A.Companion(t.loc, members)
         if in_class and t.is_kw("init"):
             self.next()
             return A.InitBlock(t.loc, self.parse_block())

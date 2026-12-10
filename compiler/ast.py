@@ -317,6 +317,11 @@ class ClassDecl(Node):
 
 
 @dataclass(eq=False)
+class Companion(Node):
+    members: list                   # FunDecl | PropDecl (static)
+
+
+@dataclass(eq=False)
 class InitBlock(Node):
     body: Block
 

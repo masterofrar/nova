@@ -1,0 +1,4 @@
+// expect: already defined with the same parameter types
+fun f(x: Int): Int = x
+fun f(y: Int): Int = y
+fun main() {}

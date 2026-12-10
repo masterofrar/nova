@@ -1,0 +1,4 @@
+// expect: is read-only
+class R(val w: Int) { val area: Int get() = w * w }
+fun main() { var r = R(2)
+    r.area = 5 }

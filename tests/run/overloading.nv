@@ -1,0 +1,29 @@
+// function and method overloading
+fun describe(x: Int): String = "an Int: $x"
+fun describe(x: Float): String = "a Float: $x"
+fun describe(x: String): String = "a String: \"$x\""
+fun describe(x: Int, times: Int): String = "Int $x repeated ${times}x"
+
+fun area(side: Float): Float = side * side
+fun area(w: Float, h: Float): Float = w * h
+
+class Printer {
+    var lines = 0
+    mut fun print(s: String) { println("[str] $s"); lines += 1 }
+    mut fun print(n: Int) { println("[int] $n"); lines += 1 }
+    mut fun print(xs: List<Int>) { println("[list] ${xs.size} items"); lines += 1 }
+}
+
+fun main() {
+    println(describe(42))
+    println(describe(2.5))
+    println(describe("hi"))
+    println(describe(7, 3))
+    println(area(3.0))
+    println(area(2.0, 5.0))
+    var p = Printer()
+    p.print("hello")
+    p.print(7)
+    p.print([1, 2, 3])
+    println("printed ${p.lines} lines")
+}

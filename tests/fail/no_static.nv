@@ -1,0 +1,3 @@
+// expect: has no companion function 'make'
+class A
+fun main() { A.make() }

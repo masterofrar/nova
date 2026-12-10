@@ -1,0 +1,3 @@
+// expect: doesn't support '+'
+class P(val x: Int)
+fun main() { println(P(1) + P(2)) }

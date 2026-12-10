@@ -183,11 +183,7 @@ class Gen:
             self.gen_topval(d)
         for d in c.prog.decls:
             if isinstance(d, A.FunDecl):
-                if d.receiver:
-                    f = c.exts[(c.type_key(c.resolve_type(d.receiver)), d.name)]
-                else:
-                    f = c.funs[d.name]
-                self.gen_fun(f)
+                self.gen_fun(d.info)
         return "\n".join(self.out) + "\n"
 
     def gen_enum(self, e):
@@ -279,6 +275,12 @@ class Gen:
                 self.emit("        let this = self;")
                 self.gen_body(m, Ctx(cls=info, ret=m.ret), indent=2)
                 self.emit("    }")
+        for sm in info.statics.values():
+            if isinstance(sm, FunInfo):
+                g, ps, r = self.method_sig(sm, None)
+                self.emit(f"    pub fn {rid(sm.name)}{g}({ps}){r} {{")
+                self.gen_body(sm, Ctx(ret=sm.ret), indent=2)
+                self.emit("    }")
         if "toString" in info.methods and not info.polymorphic:
             m = info.methods["toString"]
             self.emit("    pub fn toString(&self) -> Str {")
@@ -286,6 +288,11 @@ class Gen:
             self.gen_body(m, Ctx(cls=info, ret=STRING), indent=2)
             self.emit("    }")
         self.emit("}")
+        for name, sm in info.statics.items():
+            if isinstance(sm, A.VarDecl):
+                t = sm.decl_ty
+                code = self.coerce(self.gen(sm.init), sm.init.ty, t)
+                self.emit(f"static {info.name}__{name}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
         # free functions for methods of polymorphic classes
         if info.polymorphic:
             for m in info.methods.values():
@@ -867,7 +874,7 @@ class Gen:
 
     def var_code(self, v: VarInfo):
         if v.kind == "global":
-            return f"(*{rid(v.name)})"
+            return f"(*{getattr(v, 'rust_name', None) or rid(v.name)})"
         return rid(v.name)
 
     def g_Name(self, e, mode):
@@ -936,6 +943,8 @@ class Gen:
             return self.read(code, f.ty, mode)
         if k == "await":
             return f"({self.gen(e.obj)}).await_()"
+        if k == "static_val":
+            return self.read(self.var_code(e.static_var), e.static_var.ty, mode)
         if k == "builtin_prop":
             obj = self.place(e.obj)
             bt = e.obj_ty
@@ -1318,6 +1327,9 @@ class Gen:
             f = e.fun
             name = rid(f.name)
             return f"{name}({self.gen_args(e.resolved)})"
+        if k == "static_call":
+            f = e.fun
+            return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"
         if k == "ctor":
             info = e.cls
             code = f"{info.name}::__make({self.gen_args(e.resolved)})"

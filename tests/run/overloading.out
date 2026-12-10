@@ -1,0 +1,10 @@
+an Int: 42
+a Float: 2.5
+a String: "hi"
+Int 7 repeated 3x
+9.0
+10.0
+[str] hello
+[int] 7
+[list] 3 items
+printed 3 lines

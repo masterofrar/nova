@@ -1,0 +1,4 @@
+// expect: no version of 'f' takes (Bool)
+fun f(x: Int): Int = x
+fun f(x: String): Int = 1
+fun main() { println(f(true)) }

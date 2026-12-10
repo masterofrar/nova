@@ -292,6 +292,8 @@ class ClassInfo:
     subclasses: list = field(default_factory=list)
     implementors: list = field(default_factory=list)  # for interfaces
     resolved: bool = False
+    statics: dict = field(default_factory=dict)      # companion members: FunInfo | VarDecl
+    overloads: dict = field(default_factory=dict)    # name -> [FunInfo, ...] when overloaded
 
     @property
     def is_interface(self):
