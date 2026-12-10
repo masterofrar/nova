@@ -89,12 +89,12 @@ class Ownership:
             self.loop(s.body, st, cond=s.cond)
         elif isinstance(s, A.For):
             self.expr(s.iterable, st, move=False)
-            self.loop(s.body, st)
+            self.loop(s.body, st, own=getattr(s, "var_info", None))
 
-    def loop(self, body, st, cond=None):
+    def loop(self, body, st, cond=None, own=None):
         if cond is not None:
             self.expr(cond, st, move=False)
-        self.loop_vars.append(set())
+        self.loop_vars.append({own} if own is not None else set())
         before = set(st.moved)
         inner = st.copy()
         self.block(body, inner)

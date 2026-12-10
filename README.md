@@ -20,9 +20,10 @@ fun main() {
 }
 ```
 
-**Status: Stage 1 prototype.** The core language works, including C#/Java-style
-inheritance, plus a first version of the ownership checker. Concurrency, reflection,
-the standard library and the tooling come in later stages (see the roadmap below).
+**Status: prototype, Stages 1 and 3 done.** The core language works, including C#/Java-style
+inheritance, plus a first version of the ownership checker. Concurrency also works:
+threads, channels, parallel loops and async/await. Reflection, the standard library and
+the tooling come in later stages (see the roadmap below).
 
 ## Requirements
 
@@ -176,6 +177,49 @@ fun <T> firstOr(xs: ref List<T>, fallback: T): T = if (xs.isEmpty()) fallback el
 fun String.shout(): String = uppercase() + "!"          // extension function
 ```
 
+### Concurrency
+
+Nova checks thread safety at compile time. These mistakes are errors, not bugs found later:
+
+- an object borrowed by a thread
+- a parallel loop changing an outside variable
+- an object used after it moved into a thread
+
+```kotlin
+// threads and shared state
+val counter = Shared(0)                       // changed only while locked
+val threads = (1..4).map { spawn { repeat(1000) { counter.lock() += 1 } } }
+threads.joinAll()
+println(counter.get())                        // 4000
+
+val hits = AtomicInt(0)                       // lock-free counter
+parFor(0 until 500) { i -> hits.add(1) }      // runs on every CPU core
+val squares = nums.parMap { it * it }         // keeps the order
+
+// channels, like Go
+val jobs = Channel<Job>(10)                   // capacity 10; Channel<Job>() is unlimited
+spawn { for (j in work) jobs.send(j); jobs.close() }
+for (job in jobs) handle(job)                 // ends when the channel is closed
+
+select {                                      // wait on several channels at once
+    onReceive(fast) { msg -> println(msg) }
+    onReceive(slow) { n -> println(n) }
+    onTimeout(1000) { println("timeout") }
+}
+
+// async / await with structured concurrency
+async fun fetchPrice(item: String): Int { sleep(30); return item.length * 7 }
+
+val total = taskScope {                       // every task inside finishes before this returns
+    val a = fetchPrice("tea")
+    val b = async { slowSquare(4) }
+    a.await + b.await
+}
+```
+
+If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
+`.await` or channel wait. The scope then raises the first real error.
+
 ## How it works
 
 Nova compiles ahead of time, in these stages:
@@ -198,9 +242,9 @@ Inheritance is lowered to Rust in four steps:
 
 ```
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  codegen.py  driver.py
-runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers
-tests/      run/ (programs + expected output), fail/ (programs + expected error)
-examples/   hello, shapes, bank, inventory
+runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers, concurrency (conc.rs)
+tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime errors)
+examples/   hello, shapes, bank, inventory, pipeline (concurrency)
 ```
 
 ## Roadmap
@@ -209,12 +253,18 @@ examples/   hello, shapes, bank, inventory
 |---|---|---|
 | 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums, unions, sealed, lambdas, collections, generics (functions), extensions, Result | **done** |
 | 2. Safety | full ownership checker, `Rc`/`Weak`, `deinit`, `defer`, `unsafe`, C interop | started: moves, loop moves, borrow mutability |
-| 3. Concurrency | `spawn`, `Shared`, channels, `select`, `parMap`, async/await, `taskScope` | planned |
+| 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
 | 5. Standard library | files, JSON, regex, time, TCP, HTTP, SQLite | planned |
 | 6. Tools and platforms | `nova new/test/fmt`, cross-compilation targets, CI | planned |
 
 ### Known limits of the prototype
+
+- Every async task and every `spawn` runs on its own operating-system thread, and `.await`
+  blocks the thread that waits. That's fine for hundreds of tasks, but not for many
+  thousands. A lightweight scheduler (epoll/kqueue/IOCP) is planned behind the same syntax.
+- Only top-level functions can be `async`, and they can't take `ref` parameters.
+- `select` works on channels only.
 
 - Generic classes (`class Box<T>`) are not supported yet. Generic functions are.
 - Overloaded functions (two functions with the same name) are not supported yet.

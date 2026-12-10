@@ -1,0 +1,3 @@
+// expect: is a built-in type name
+data class Result(val v: Int)
+fun main() {}

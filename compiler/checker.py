@@ -56,6 +56,10 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
                 "Shared", "Channel", "AtomicInt", "select"}
 
 
+RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Shared", "Channel", "Task", "Thread",
+                  "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any"}
+
+
 class Checker:
     def __init__(self, program: A.Program):
         self.prog = program
@@ -83,6 +87,8 @@ class Checker:
                 if d.type_params:
                     self.err(f"generic classes like '{d.name}<...>' are not supported yet; generic functions are",
                              d.loc, hint="use a concrete type for now, e.g. a class holding List<Int>")
+                if d.name in RESERVED_TYPES:
+                    self.err(f"'{d.name}' is a built-in type name; choose another name", d.loc)
                 if d.name in self.classes or d.name in PRIMS:
                     self.err(f"'{d.name}' is already defined", d.loc)
                 self.classes[d.name] = ClassInfo(d.name, d, d.kind, set(d.modifiers))
@@ -490,7 +496,8 @@ class Checker:
         t = UNIT
         for i, s in enumerate(b.stmts):
             last = i == len(b.stmts) - 1
-            if last and value_needed and isinstance(s, A.ExprStmt):
+            if last and value_needed and isinstance(s, A.ExprStmt) and not (
+                    isinstance(s.expr, A.IfExpr) and s.expr.els is None and expected in (None, UNIT)):
                 t = self.check_expr(s.expr, expected)
                 s.is_value = True
             else:
@@ -692,6 +699,11 @@ class Checker:
                 self.err(f"'{v.name}' is borrowed read-only; take it as `mut ref` to change it", loc)
 
     def check_for(self, s: A.For):
+        if s.index_var and isinstance(s.iterable, A.Call) and isinstance(s.iterable.callee, A.Member) \
+                and s.iterable.callee.name == "withIndex" and not s.iterable.args:
+            s.iterable = s.iterable.callee.obj
+        elif s.index_var:
+            self.err("write `for ((i, x) in list.withIndex())` to get indexes", s.iterable.loc)
         it = strip_ref(self.check_expr(s.iterable))
         if it is RANGE:
             elem = INT
