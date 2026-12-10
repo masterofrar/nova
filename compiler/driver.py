@@ -23,7 +23,8 @@ usage:
   nova run <file.nv> [args...]     compile and run
   nova build <file.nv> [-o out] [--release]
                                    compile to a native executable
-  nova check <file.nv>             check for errors without building
+  nova check <file.nv> [--json] [--stdin]
+                                   check for errors without building (--json: for editors)
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
   nova version
 """.format(v=VERSION)
@@ -55,6 +56,42 @@ def front_end(path):
     except NovaError as e:
         fail([e])
     return checker, src
+
+
+def diagnose(src, name, want_symbols=False):
+    """Check source text; return diagnostics (and symbols) as dicts, for editors."""
+    from .symbols import collect, outline
+    register_source(name, src)
+    checker = None
+    errs = []
+    try:
+        prog = parse(src, name)
+        checker = Checker(prog)
+        checker.run()
+    except NovaErrors as es:
+        errs = es.errors
+    except NovaError as e:
+        errs = [e]
+    syms, outl = [], []
+    if want_symbols and checker is not None:
+        try:
+            syms = collect(checker)
+            outl = outline(checker)
+        except Exception:
+            pass
+    out = []
+    for e in errs:
+        out.append({
+            "line": e.loc.line if e.loc else 1,
+            "col": e.loc.col if e.loc else 1,
+            "message": e.message,
+            "hint": e.hint,
+            "notes": [n for _, n in e.notes],
+            "severity": "error",
+        })
+    if want_symbols:
+        return {"diagnostics": out, "symbols": syms, "outline": outl}
+    return out
 
 
 def crate_dir(path):
@@ -211,6 +248,22 @@ def main(argv=None):
         return 2
     path = argv.pop(0)
     if cmd == "check":
+        if "--json" in argv:
+            # editors: `nova check <name> --json [--stdin]` reads unsaved text from stdin
+            if "--stdin" in argv:
+                src = sys.stdin.read()
+            else:
+                with open(path, encoding="utf-8") as f:
+                    src = f.read()
+            want = "--symbols" in argv
+            try:
+                result = diagnose(src, os.path.basename(path), want)
+            except Exception as ex:   # never crash the editor
+                d = [{"line": 1, "col": 1, "message": f"internal compiler error: {ex}", "hint": None,
+                      "notes": [], "severity": "error"}]
+                result = {"diagnostics": d, "symbols": [], "outline": []} if want else d
+            print(json.dumps(result))
+            return 0
         front_end(path)
         print("ok: no errors")
         return 0

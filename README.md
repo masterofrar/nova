@@ -52,6 +52,22 @@ python3 tests/run_tests.py            # run the test suite
 
 On Windows, run the compiler as `python nova run hello.nv`.
 
+## VS Code
+
+The `editors/nova-lang-0.1.0.vsix` file adds Nova support to VS Code. It gives you:
+
+- syntax colors and code shortcuts
+- errors underlined as you type
+- a value's type when you hover over it
+- jumping to definitions with Ctrl+click
+- an outline of your file
+- a ▶ Run button
+
+To install it, open the Extensions view in VS Code, click the `...` menu, choose
+**Install from VSIX...** and pick the file. Then open the Nova folder with **File → Open Folder**.
+See `editors/vscode/README.md` for details. To rebuild the file after changing the extension,
+run `python3 tools/package_vscode.py`.
+
 ## Language tour
 
 ### Basics
@@ -313,7 +329,8 @@ examples/   hello, shapes, bank, inventory, library (object-oriented features), 
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
 | 5. Standard library | files, JSON, regex, time, TCP, HTTP, SQLite | planned |
-| 6. Tools and platforms | `nova new/test/fmt`, cross-compilation targets, CI | planned |
+| 6. Tools and platforms | VS Code extension (errors, hover, go to definition, outline, run/build) | **started** |
+| | `nova new/test/fmt`, a language server for other IDEs, cross-compilation targets, CI | planned |
 
 ### Known limits of the prototype
 

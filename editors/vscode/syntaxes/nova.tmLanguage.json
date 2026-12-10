@@ -1,0 +1,133 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Nova",
+  "scopeName": "source.nova",
+  "fileTypes": ["nv"],
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#annotations" },
+        { "include": "#raw-strings" },
+        { "include": "#strings" },
+        { "include": "#chars" },
+        { "include": "#numbers" },
+        { "include": "#declarations" },
+        { "include": "#keywords" },
+        { "include": "#types" },
+        { "include": "#calls" },
+        { "include": "#operators" },
+        { "include": "#labels" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.documentation.nova", "begin": "/\\*\\*", "end": "\\*/" },
+        { "name": "comment.block.nova", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-slash.nova", "match": "//.*$" }
+      ]
+    },
+    "annotations": {
+      "patterns": [ { "name": "storage.type.annotation.nova", "match": "@[A-Za-z_][A-Za-z0-9_]*" } ]
+    },
+    "raw-strings": {
+      "name": "string.quoted.triple.nova",
+      "begin": "\"\"\"",
+      "end": "\"\"\""
+    },
+    "strings": {
+      "name": "string.quoted.double.nova",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.nova", "match": "\\\\(u[0-9A-Fa-f]{4}|[ntr0\\\\\"'$])" },
+        {
+          "name": "meta.template.expression.nova",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin.nova" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end.nova" } },
+          "patterns": [ { "include": "#code" } ]
+        },
+        { "name": "variable.other.template.nova", "match": "\\$[A-Za-z_][A-Za-z0-9_]*" }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.nova",
+      "match": "'(\\\\(u[0-9A-Fa-f]{4}|[ntr0\\\\\"'$])|[^'\\\\])'"
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.nova", "match": "\\b0[xX][0-9A-Fa-f_]+\\b" },
+        { "name": "constant.numeric.binary.nova", "match": "\\b0[bB][01_]+\\b" },
+        { "name": "constant.numeric.float.nova", "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\\b" },
+        { "name": "constant.numeric.integer.nova", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fun)\\s+(?:<[^>]*>\\s*)?(?:([A-Z][A-Za-z0-9_]*(?:<[^>]*>)?\\??)\\.)?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.nova" },
+            "2": { "name": "entity.name.type.nova" },
+            "3": { "name": "entity.name.function.nova" }
+          }
+        },
+        {
+          "match": "\\b(class|interface|union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.class.nova" },
+            "2": { "name": "entity.name.type.class.nova" }
+          }
+        },
+        {
+          "match": "\\b(enum)\\s+(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.nova" },
+            "2": { "name": "storage.type.class.nova" },
+            "3": { "name": "entity.name.type.enum.nova" }
+          }
+        },
+        {
+          "match": "\\b(val|var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.variable.nova" },
+            "2": { "name": "variable.other.declaration.nova" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.nova", "match": "\\b(if|else|when|while|for|do|in|return|break|continue|is|as|until|downTo|step|select)\\b" },
+        { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set)\\b" },
+        { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import)\\b" },
+        { "name": "constant.language.nova", "match": "\\b(true|false|null)\\b" },
+        { "name": "variable.language.nova", "match": "\\b(this|super|it|field)\\b" },
+        { "name": "keyword.other.concurrency.nova", "match": "\\b(spawn|taskScope|parFor|await)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.builtin.nova", "match": "\\b(Int|Float|Bool|Char|String|Unit|Nothing|List|Map|Result|Shared|Channel|Task|Thread|AtomicInt|IntRange)\\b" },
+        { "name": "entity.name.type.nova", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        { "name": "support.function.builtin.nova", "match": "\\b(println|print|readLine|panic|assert|maxOf|minOf|abs|sqrt|listOf|mutableListOf|emptyList|repeat|sleep|cpuCount|Ok|Err)\\b(?=\\s*[({])" },
+        { "name": "entity.name.function.call.nova", "match": "\\b[a-z_][A-Za-z0-9_]*\\b(?=\\s*(\\(|\\{))" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.nova", "match": "\\?\\.|\\?:|!!|\\.\\.|->|==|!=|<=|>=|&&|\\|\\||[+\\-*/%=<>!?]" }
+      ]
+    },
+    "labels": {
+      "patterns": [ { "name": "entity.name.label.nova", "match": "\\b[A-Za-z_][A-Za-z0-9_]*@|@[A-Za-z_][A-Za-z0-9_]*\\b" } ]
+    }
+  }
+}

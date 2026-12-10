@@ -672,8 +672,9 @@ class Checker:
         if getattr(d, "accessor_of", None) and cls is not None:
             self.ctx.accessor_field = cls.fields.get(d.accessor_of)
         self.scope = Scope(self.global_scope)
-        for p in f.params:
-            self.scope.define(VarInfo(p.name, p.ty, False, "param"))
+        for p, pd in zip(f.params, d.params):
+            pv = self.scope.define(VarInfo(p.name, p.ty, False, "param"))
+            pv.decl_loc = pd.loc
             if p.default is not None:
                 self.check_expr(p.default, p.ty)
                 self.expect_assignable(p.default, p.ty)
@@ -865,6 +866,7 @@ class Checker:
         if self.scope.lookup(s.name) and self.scope.lookup(s.name).kind == "this":
             pass
         s.var = self.scope.define(VarInfo(s.name, t, s.mutable))
+        s.var.decl_loc = s.loc
         if top:
             s.var.kind = "global"
             if s.mutable:
@@ -1042,6 +1044,7 @@ class Checker:
         if s.index_var:
             self.scope.define(VarInfo(s.index_var, INT, False))
         s.var_info = self.scope.define(VarInfo(s.var, elem, False))
+        s.var_info.decl_loc = s.loc
         s.elem_ty = elem
         self.ctx.loops += 1
         self.ctx.labels.append(s.label)
@@ -1785,7 +1788,8 @@ class Checker:
             if p.type is not None:
                 pt = self.rt(p.type)
             tys.append(pt)
-            self.scope.define(VarInfo(p.name, pt, False, "param"))
+            lv = self.scope.define(VarInfo(p.name, pt, False, "param"))
+            lv.decl_loc = p.loc
         body_t = self.check_block(lam.body, value_needed=(ret is not UNIT), expected=ret)
         self.pop_scope()
         self.ctx = saved_ctx
