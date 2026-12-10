@@ -70,6 +70,11 @@ class Name(Expr):
 
 
 @dataclass(eq=False)
+class FunRef(Expr):
+    name: str                       # ::name
+
+
+@dataclass(eq=False)
 class This(Expr):
     pass
 
@@ -352,3 +357,8 @@ class TopVal(Node):
 class Program(Node):
     decls: list
     imports: list = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class LocalFun(Stmt):
+    decl: "FunDecl"

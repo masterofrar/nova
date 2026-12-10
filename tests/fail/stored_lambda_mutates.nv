@@ -1,0 +1,7 @@
+// expect: a stored function can't change 'total'
+class Job(val run: () -> Unit)
+fun main() {
+    var total = 0
+    val j = Job { total += 1 }
+    j.run()
+}

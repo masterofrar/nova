@@ -468,6 +468,13 @@ class Parser:
                     break
             self.expect_sym(")")
             self.pop_nl()
+            if not self.at_sym("->") and len(ps) == 1:
+                # (Type) or (Type)?  -- grouping, e.g. ((Int) -> Int)?
+                tr = ps[0]
+                if self.raw().is_sym("?") and not self.raw().space_before:
+                    self.next()
+                    tr.nullable = True
+                return tr
             self.expect_sym("->")
             ret = self.parse_type()
             tr = A.TypeRef(t.loc, "(fn)", [], False, ref, ps, ret)
@@ -541,7 +548,7 @@ class Parser:
         if t.is_kw("val") or t.is_kw("var"):
             return self.parse_var_decl()
         if t.is_kw("fun"):
-            self.error("local functions are not supported yet; use a lambda: val f = { x: Int -> x * 2 }")
+            return A.LocalFun(t.loc, self.parse_fun(set()))
         if t.is_kw("return"):
             self.next()
             val = None
@@ -846,6 +853,8 @@ class Parser:
                     return j + 1 < len(self.toks) and self.toks[j + 1].is_sym("(")
             elif t.kind in ("IDENT",) or t.is_sym(",") or t.is_sym("?"):
                 pass
+            elif depth > 0 and (t.is_sym("(") or t.is_sym(")") or t.is_sym("->")):
+                pass
             else:
                 return False
             j += 1
@@ -905,6 +914,9 @@ class Parser:
     def parse_primary(self):
         t = self.peek()
         k = t.kind
+        if t.is_sym("::"):
+            self.next()
+            return A.FunRef(t.loc, self.expect_ident("a function name after ::").value)
         if k == "INT":
             self.next()
             return A.IntLit(t.loc, t.value)

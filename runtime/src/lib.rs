@@ -91,6 +91,13 @@ impl Show for f64 {
         if self.fract() == 0.0 { format!("{:.1}", self) } else { self.to_string() }
     }
 }
+/// A function value that can be stored, shared and sent between threads.
+pub struct NFn<F: ?Sized>(pub ::std::sync::Arc<F>);
+impl<F: ?Sized> Clone for NFn<F> { fn clone(&self) -> Self { NFn(self.0.clone()) } }
+impl<F: ?Sized> ::std::ops::Deref for NFn<F> { type Target = F; fn deref(&self) -> &F { &self.0 } }
+impl<F: ?Sized> Show for NFn<F> { fn show(&self) -> String { "<function>".to_string() } }
+impl<F: ?Sized> PartialEq for NFn<F> { fn eq(&self, o: &Self) -> bool { ::std::sync::Arc::ptr_eq(&self.0, &o.0) } }
+
 impl<T: Show + ?Sized> Show for &T { fn show(&self) -> String { (**self).show() } }
 impl<T: Show + ?Sized> Show for &mut T { fn show(&self) -> String { (**self).show() } }
 impl<T: Show + ?Sized> Show for Box<T> { fn show(&self) -> String { (**self).show() } }

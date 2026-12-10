@@ -78,6 +78,11 @@ class Checker:
         self.global_scope = Scope()
         self.ctx = None
         self.scope = None
+        self.expr_lambdas = []
+        self.local_fun_list = []
+        self.local_outer = None
+        self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
+        self.local_funs = 0
 
     # ------------------------------------------------------------ errors
     def err(self, msg, loc, hint=None):
@@ -190,6 +195,7 @@ class Checker:
                 self.check_class_body(self.classes[d.name])
             elif isinstance(d, A.EnumDecl):
                 self.check_enum_bodies(self.enums[d.name])
+        self.finish_lambdas()
         if "main" not in self.funs:
             self.err("the program has no `fun main()`", self.prog.loc)
         if self.errors:
@@ -317,6 +323,9 @@ class Checker:
             if "operator" in d.modifiers and not is_cheap(pt) and not isinstance(pt, RefTy) and pt is not ERROR:
                 pt = RefTy(pt)   # operators borrow their operands: `a + b` never consumes b
             params.append(ParamInfo(p.name, pt, p.default, p.vararg))
+        for p, pi in zip(d.params, params):
+            if isinstance(pi.ty, FnTy):
+                pi.ty.pos = self.fn_param_use(d.body, p.name) if d.body is not None else "dyn"
         ret = self.resolve_type(d.ret, tvars) if d.ret else None
         if ret is None and not isinstance(d.body, A.Expr):
             ret = UNIT
@@ -339,6 +348,59 @@ class Checker:
             f.receiver = self.resolve_type(d.receiver, tvars)
         f.tvars = tvars
         return f
+
+    HOF_METHODS = {"map", "filter", "forEach", "forEachIndexed", "any", "all", "none", "count", "find", "first",
+                   "last", "firstOrNull", "lastOrNull", "sumOf", "sortedBy", "sortedByDescending", "maxBy",
+                   "minBy", "maxByOrNull", "minByOrNull", "groupBy", "associateBy", "joinToString", "flatMap",
+                   "mapIndexed", "filterNot", "partition", "takeWhile", "dropWhile", "fold", "reduce",
+                   "mapNotNull", "indexOfFirst", "parMap", "let", "also", "apply", "run", "takeIf"}
+
+    def fn_param_use(self, body, name):
+        """How a function-typed parameter is used: 'impl' (only called), 'dyn' (also passed
+        along to other functions), or 'stored' (kept somewhere, so it must outlive the call)."""
+        uses = set()
+
+        def go(n, role, in_lam):
+            if n is None:
+                return
+            if isinstance(n, list):
+                for x in n:
+                    go(x, "other", in_lam)
+                return
+            if isinstance(n, A.Name):
+                if n.name == name:
+                    uses.add("stored" if in_lam else role)
+                return
+            if isinstance(n, A.Lambda):
+                go(n.body, "other", True)
+                return
+            if isinstance(n, A.Call):
+                c = n.callee
+                if isinstance(c, A.Name):
+                    if c.name == name:
+                        uses.add("stored" if in_lam else "call")
+                    arole = "stored" if c.name in self.classes else "pass"
+                else:
+                    go(c, "other", in_lam)
+                    arole = "builtin" if isinstance(c, A.Member) and c.name in self.HOF_METHODS else "stored"
+                for a in n.args:
+                    if isinstance(a.value, A.Name):
+                        go(a.value, arole, in_lam)
+                    else:
+                        go(a.value, "other", in_lam)
+                return
+            if isinstance(n, (A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                for k, v in vars(n).items():
+                    if k == "loc":
+                        continue
+                    if isinstance(v, (list, A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                        go(v, "other", in_lam)
+        go(body, "other", False)
+        if uses & {"other", "stored"}:
+            return "stored"
+        if "pass" in uses:
+            return "dyn"
+        return "impl"
 
     def declare_members(self, info: ClassInfo):
         d = info.decl
@@ -867,6 +929,8 @@ class Checker:
         for p, pd in zip(f.params, d.params):
             pv = self.scope.define(VarInfo(p.name, p.ty, False, "param"))
             pv.decl_loc = pd.loc
+            if isinstance(p.ty, FnTy) and p.ty.pos in ("impl", "dyn"):
+                pv.fn_closure = p.ty.pos
             if p.default is not None:
                 self.check_expr(p.default, p.ty)
                 self.expect_assignable(p.default, p.ty)
@@ -991,6 +1055,8 @@ class Checker:
                          hint="write `val _ = ...` only if you really mean to drop it")
         elif isinstance(s, A.Assign):
             self.check_assign(s)
+        elif isinstance(s, A.LocalFun):
+            self.check_local_fun(s)
         elif isinstance(s, A.Return):
             ctx = self.ctx
             if ctx.is_lambda:
@@ -1042,6 +1108,7 @@ class Checker:
             t = dt
             s.uninit = True
         else:
+            self.closure_ok(s.init)
             it = self.check_expr(s.init, dt)
             if dt is not None:
                 self.expect_assignable(s.init, dt)
@@ -1055,9 +1122,19 @@ class Checker:
                     s.auto_copy = True
                     t = t.inner
         s.decl_ty = t
-        if self.scope.lookup(s.name) and self.scope.lookup(s.name).kind == "this":
-            pass
+        closure_init = False
+        if isinstance(s.init, A.Lambda) and not top:
+            if self.stored_lambda_problems(s.init):
+                # it changes outside variables: keep it a plain local closure (it can't be stored)
+                s.init.as_closure = True
+                closure_init = True
+        elif isinstance(s.init, A.Name) and getattr(getattr(s.init, "var", None), "fn_closure", None):
+            closure_init = True
         s.var = self.scope.define(VarInfo(s.name, t, s.mutable))
+        if closure_init:
+            s.var.fn_closure = "local"
+            if s.mutable:
+                self.err(f"'{s.name}' holds a function that changes outside variables, so it can't be a `var`", s.loc)
         s.var.decl_loc = s.loc
         if top:
             s.var.kind = "global"
@@ -1404,6 +1481,10 @@ class Checker:
         self.err("`super` must be followed by a method call, e.g. super.describe()", e.loc)
         return ERROR
 
+    def closure_ok(self, e):
+        if isinstance(e, A.Name):
+            self.fn_ok.add(id(e))
+
     def x_Name(self, e, expected, stmt):
         af = getattr(self.ctx, "accessor_field", None)
         if e.name == "field" and af is not None and not self.scope.lookup("field"):
@@ -1423,8 +1504,19 @@ class Checker:
             return fty
         v = self.scope.lookup(e.name)
         if v:
+            if v.kind == "localfun":
+                self.err(f"'{e.name}' is a local function; call it, or use a lambda if you need it as a value", e.loc)
+                return ERROR
             e.var = v
             e.kind = "var"
+            if getattr(v, "fn_closure", None) and id(e) not in self.fn_ok:
+                if v.fn_closure == "local":
+                    self.err(f"'{e.name}' changes outside variables, so it can only be called here, "
+                             f"not stored, returned or copied", e.loc,
+                             hint="use an AtomicInt or a Shared for the state it changes, then it can be stored")
+                else:
+                    self.err(f"'{e.name}' is a function parameter that is only borrowed for this call; "
+                             f"it can be called or passed to another function, but not stored", e.loc)
             return v.ty
         # implicit this field
         if self.ctx.cls is not None:
@@ -1471,7 +1563,12 @@ class Checker:
             e.kind = "class_type"
             return ClassTy(self.classes[e.name])
         if e.name in self.funs:
-            self.err(f"'{e.name}' is a function; call it with ()", e.loc)
+            self.err(f"'{e.name}' is a function; call it with () or refer to it with ::{e.name}", e.loc)
+            return ERROR
+        lo = getattr(self, "local_outer", None)
+        if lo and e.name in lo[1]:
+            self.err(f"local function '{lo[0]}' can't use '{e.name}' from the enclosing function; pass it as a parameter",
+                     e.loc)
             return ERROR
         self.err(f"unknown name '{e.name}'", e.loc)
         return ERROR
@@ -1978,8 +2075,136 @@ class Checker:
     def x_BlockExpr(self, e, expected, stmt):
         return self.check_block(e.block, value_needed=True, expected=expected)
 
+    def x_FunRef(self, e, expected, stmt):
+        v = self.scope.lookup(e.name)
+        f = v.fun if (v is not None and v.kind == "localfun") else self.funs.get(e.name)
+        if f is None:
+            self.err(f"unknown function '{e.name}'", e.loc)
+            return ERROR
+        if e.name in self.overloads:
+            self.err(f"'{e.name}' has several overloads; wrap the one you want in a lambda", e.loc)
+            return ERROR
+        if f.type_params:
+            self.err(f"'{e.name}' is generic; wrap it in a lambda with concrete types", e.loc)
+            return ERROR
+        if any(isinstance(p.ty, (RefTy, FnTy)) or p.default is not None for p in f.params) or "async" in f.modifiers:
+            self.err(f"'::{e.name}' can't be used as a value (it borrows, takes functions, has defaults or is async); "
+                     f"wrap it in a lambda", e.loc)
+            return ERROR
+        e.fun = f
+        return FnTy([p.ty for p in f.params], self.fun_ret(f, e.loc))
+
+    def check_local_fun(self, s):
+        d = s.decl
+        if d.type_params or d.receiver is not None:
+            self.err("local functions can't be generic or extensions; declare it at the top level", d.loc)
+        f = self.declare_fun(d, None)
+        self.local_funs += 1
+        f.rust_name = f"{d.name}__l{self.local_funs}"
+        if f.ret is None:
+            self.err(f"local function '{d.name}' needs a declared return type, e.g. fun {d.name}(...): Int", d.loc)
+            f.ret = ERROR
+        lv = self.scope.define(VarInfo(d.name, UNIT, False, "localfun"))
+        lv.fun = f
+        self.local_fun_list.append(f)
+        # the body sees globals and the local functions visible here, but not outer variables
+        visible = {}
+        sc = self.scope
+        while sc is not None:
+            for k, v in sc.vars.items():
+                if v.kind == "localfun" and k not in visible:
+                    visible[k] = v
+            sc = sc.parent
+        saved_ctx, saved_scope = self.ctx, self.scope
+        outer_names = set()
+        sc = self.scope
+        while sc is not None and sc is not self.global_scope:
+            outer_names |= {k for k, v in sc.vars.items() if v.kind != "localfun"}
+            sc = sc.parent
+        fs = Scope(self.global_scope)
+        for k, v in visible.items():
+            fs.vars[k] = v
+        self.scope = fs
+        self.local_outer = (d.name, outer_names)
+        saved_global = self.global_scope
+        self.global_scope = fs
+        try:
+            self.check_fun_body(f)
+        finally:
+            self.global_scope = saved_global
+            self.ctx, self.scope = saved_ctx, saved_scope
+            self.local_outer = None
+
+    def stored_lambda_problems(self, lam):
+        """Why this lambda can't be kept as a value (stored, returned, shared): [(message, loc, hint)]."""
+        probs = []
+        outer = getattr(lam, "outer", set())
+        inside = set()
+
+        def collect(n):
+            if isinstance(n, A.VarDecl) and getattr(n, "var", None) is not None:
+                inside.add(n.var)
+            if isinstance(n, A.Param) and getattr(n, "var_info", None) is not None:
+                inside.add(n.var_info)
+        self.walk(lam, collect)
+        for p in lam.params:
+            if getattr(p, "var_info", None) is not None:
+                inside.add(p.var_info)
+        caps = []
+
+        def root_var(t):
+            while isinstance(t, (A.Member, A.Index)):
+                t = t.obj
+            return getattr(t, "var", None) if isinstance(t, A.Name) else None
+
+        def visit(n):
+            if isinstance(n, A.Name) and getattr(n, "kind", None) == "var":
+                v = n.var
+                if v in inside or v.kind == "global" or v not in outer:
+                    return
+                if getattr(v, "fn_closure", None):
+                    probs.append((f"'{v.name}' can only be called where it is, so a stored function can't use it", n.loc, None))
+                elif isinstance(v.ty, RefTy):
+                    probs.append((f"'{v.name}' is borrowed, so a stored function can't keep it",
+                                  n.loc, f"make an owned copy first: val {v.name}2 = {v.name}.copy()"))
+                elif v not in caps:
+                    caps.append(v)
+            elif isinstance(n, A.This) or (isinstance(n, A.Name) and getattr(n, "kind", None) in ("field", "this_prop")):
+                probs.append(("a stored function can't use `this`; copy the values it needs into local `val`s first",
+                              n.loc, None))
+            elif isinstance(n, A.Call) and getattr(n, "kind", None) == "method" and isinstance(getattr(n, "recv", None), A.This):
+                probs.append(("a stored function can't call methods of `this`; copy the values it needs into local `val`s first",
+                              n.loc, None))
+            elif isinstance(n, A.Assign):
+                v = root_var(n.target)
+                if v is not None and v not in inside and v in outer and v.kind != "global":
+                    probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
+                                  "keep shared state in an AtomicInt or a Shared"))
+            elif isinstance(n, A.Call) and getattr(n, "builtin", None) in ("add", "put", "set", "insert", "removeAt",
+                                                                            "clear", "remove", "addAll") \
+                    and isinstance(strip_ref(getattr(getattr(n, "recv", None), "ty", None)), (ListTy, MapTy)):
+                v = root_var(getattr(n, "recv", None))
+                if v is not None and v not in inside and v in outer and v.kind != "global":
+                    probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
+                                  "keep shared state in a Shared"))
+        self.walk(lam.body, visit)
+        lam.captures = caps
+        return probs
+
+    def finish_lambdas(self):
+        for lam in self.expr_lambdas:
+            if getattr(lam, "as_closure", False) or getattr(lam, "thread_lambda", False):
+                continue
+            for msg, loc, hint in self.stored_lambda_problems(lam):
+                self.err(msg, loc, hint=hint)
+            lam.stored = True
+
     def x_Lambda(self, e, expected, stmt):
+        self.expr_lambdas.append(e)
+        e.outer = self.outer_vars()
         et = strip_ref(expected)
+        if isinstance(et, NullableTy) and isinstance(et.inner, FnTy):
+            et = et.inner
         if isinstance(et, FnTy):
             return self.check_lambda(e, et.params, et.ret)
         if any(p.type is None for p in e.params) or e.implicit_it:
@@ -2011,6 +2236,7 @@ class Checker:
                 pt = self.rt(p.type)
             tys.append(pt)
             lv = self.scope.define(VarInfo(p.name, pt, False, "param"))
+            p.var_info = lv
             lv.decl_loc = p.loc
             lv.box_ref = isinstance(pt, RefTy)
         body_t = self.check_block(lam.body, value_needed=(ret is not UNIT), expected=ret)
@@ -2070,6 +2296,8 @@ class Checker:
             if r is ERROR:
                 return ERROR
             r = strip_ref(r) if is_cheap(strip_ref(r)) else r
+            if isinstance(r, NullableTy):
+                e.safe_flat = True
             return nullable(r)
         if isinstance(bt, NullableTy):
             self.err(f"'{e.name}' can't be used on a nullable {bt}; use `?.` or check for null first", e.loc)
@@ -2157,6 +2385,10 @@ class Checker:
         c = e.callee
         if isinstance(c, A.Name):
             v = self.scope.lookup(c.name)
+            if v is not None and v.kind == "localfun":
+                e.kind = "fun"
+                e.fun = v.fun
+                return self.call_fun(e, v.fun, expected)
             if v is not None:
                 ft = strip_ref(v.ty)
                 c.var = v
@@ -2247,6 +2479,14 @@ class Checker:
                 return ClassTy(info, args)
             if c.name in ("List", "Map") and e.type_args:
                 return self.builtin_call(e, c.name, expected)
+            if self.ctx.cls is not None:
+                fld = self.ctx.cls.find_field(c.name)
+                if fld is not None and isinstance(fld.ty, FnTy):
+                    ft = strip_ref(self.check_expr(c))
+                    if isinstance(ft, FnTy):
+                        e.kind = "lambda"
+                        self.check_positional(e, ft.params)
+                        return ft.ret
             self.err(f"unknown function '{c.name}'", c.loc)
             for a in e.args:
                 self.check_expr(a.value)
@@ -2344,6 +2584,10 @@ class Checker:
 
     def method_on(self, e, c, bt, expected):
         name = c.name
+        if isinstance(bt, FnTy) and name == "invoke":
+            e.kind = "invoke"
+            self.check_positional(e, bt.params)
+            return bt.ret
         if name == "toString" and not e.args:
             e.kind = "builtin_method"
             e.builtin = "toString"
@@ -2363,7 +2607,13 @@ class Checker:
             if bt.info.find_field(name) is not None:
                 f = bt.info.find_field(name)
                 if isinstance(f.ty, FnTy):
-                    self.err("calling a function stored in a property isn't supported yet", c.loc)
+                    ft = strip_ref(self.check_expr(c))
+                    if isinstance(ft, NullableTy):
+                        self.err(f"'{name}' may be null; call it with {name}?.invoke(...)", c.loc)
+                        return ERROR
+                    e.kind = "lambda"
+                    self.check_positional(e, ft.params)
+                    return ft.ret
                 else:
                     self.err(f"'{name}' is a property, not a method; remove the ()", c.loc)
                 return ERROR
@@ -2472,7 +2722,7 @@ class Checker:
         if isinstance(t, ResultTy):
             return ResultTy(self.subst(t.ok, s), self.subst(t.err, s))
         if isinstance(t, FnTy):
-            return FnTy([self.subst(p, s) for p in t.params], self.subst(t.ret, s))
+            return FnTy([self.subst(p, s) for p in t.params], self.subst(t.ret, s), t.pos)
         if isinstance(t, ClassTy) and t.args:
             return ClassTy(t.info, [self.subst(a, s) for a in t.args])
         if isinstance(t, ConcTy):
@@ -2613,6 +2863,10 @@ class Checker:
                 continue
             if a.ref is not None:
                 self.err(f"parameter '{p.name}' takes ownership; remove `{a.ref}`", a.value.loc)
+            if isinstance(pt, FnTy) and pt.pos in ("impl", "dyn"):
+                self.closure_ok(a.value)
+                if isinstance(a.value, A.Lambda):
+                    a.value.as_closure = True
             at = self.check_expr(a.value, exp)
             self.unify(p.ty, at, subst)
             self.expect_assignable(a.value, self.subst(p.ty, subst))
@@ -3021,6 +3275,7 @@ class Checker:
             t = self.check_lambda(v, param_tys, ret)
             v.ty = t
             return t
+        self.closure_ok(v)
         t = self.check_expr(v, FnTy(param_tys, ret) if ret is not None else None)
         bt = strip_ref(t)
         if not isinstance(bt, FnTy):

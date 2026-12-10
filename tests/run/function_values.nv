@@ -1,0 +1,89 @@
+// functions as values: stored in properties, lists and maps, returned, referenced, local functions
+class Button(val label: String, val onClick: () -> Unit) {
+    fun press() {
+        print("[$label] ")
+        onClick()
+    }
+}
+
+class EventBus {
+    var handlers: List<(String) -> Unit> = []
+    mut fun subscribe(h: (String) -> Unit) { handlers.add(h) }
+    fun publish(msg: String) { for (h in handlers) h(msg) }
+}
+
+data class Op(val symbol: String, val apply: (Int, Int) -> Int)
+
+fun adder(n: Int): (Int) -> Int = { x -> x + n }
+
+fun compose(f: (Int) -> Int, g: (Int) -> Int): (Int) -> Int = { x -> g(f(x)) }
+
+fun twice(x: Int, f: (Int) -> Int): Int = f(f(x))
+
+fun square(x: Int): Int = x * x
+
+fun visitAll(n: Int, visit: (Int) -> Unit) {
+    if (n == 0) return
+    visit(n)
+    visitAll(n - 1, visit)
+}
+
+fun main() {
+    val greet = { name: String -> "Hello, $name" }
+    println(greet("Nova"))
+
+    val b = Button("OK") { println("clicked!") }
+    b.press()
+    b.onClick()
+
+    var bus = EventBus()
+    val prefix = "log"
+    bus.subscribe { m -> println("$prefix: $m") }
+    bus.subscribe { m -> println("${m.length} chars") }
+    bus.publish("ready")
+
+    val ops = [Op("+", { a, b -> a + b }), Op("*", { a, b -> a * b }), Op("max", ::maxOf2)]
+    for (op in ops) println("7 ${op.symbol} 3 = ${op.apply(7, 3)}")
+
+    val add5 = adder(5)
+    val sq: (Int) -> Int = ::square
+    val both = compose(add5, sq)
+    println(both(1))
+    println(twice(2, sq))
+    println(twice(2, add5))
+    println([1, 2, 3].map(sq))
+
+    val table = Map<String, (Int) -> Int>()
+    table.put("double", { x -> x * 2 })
+    table.put("neg", { x -> -x })
+    println(table.get("double")?.invoke(21))
+    println(table.get("nope")?.invoke(21))
+
+    var sum = 0
+    visitAll(4) { sum += it }
+    println(sum)
+
+    fun fib(n: Int): Int = if (n < 2) n else fib(n - 1) + fib(n - 2)
+    println(fib(15))
+
+    val counter = AtomicInt(0)
+    val tick = { counter.add(1) }
+    tick()
+    tick()
+    println(counter.get())
+
+    var clicks = 0
+    val click = { clicks += 1 }      // changes a local: stays a local closure
+    click()
+    click()
+    click()
+    println("clicks: $clicks")
+
+    val maybe: ((Int) -> Int)? = null
+    println(maybe?.invoke(1) ?: -1)
+    val words = ["kiwi", "fig", "banana"]
+    val byLen: (String) -> Int = { w -> w.length }
+    println(words.sortedBy(byLen))
+}
+
+fun maxOf2(a: Int, b: Int): Int = if (a > b) a else b

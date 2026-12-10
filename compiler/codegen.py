@@ -20,9 +20,27 @@ RUST_KEYWORDS = {"as", "async", "await", "box", "const", "crate", "dyn", "enum",
                  "Ok", "Err", "Result", "Box", "String", "this"}
 
 
+def _runtime_names():
+    import os, re
+    names = set()
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime", "src")
+    try:
+        for fn in os.listdir(src):
+            if fn.endswith(".rs"):
+                with open(os.path.join(src, fn), encoding="utf-8") as fh:
+                    names |= set(re.findall(r"^pub fn ([a-z_0-9]+)", fh.read(), re.M))
+    except OSError:
+        pass
+    return names
+
+
+RUNTIME_NAMES = _runtime_names() | {"show", "println_show", "print_show"}
+
+
 def rid(name):
     if name in ("self", "Self", "crate", "super", "main", "std", "core", "alloc", "nova_rt", "Str",
-                "Show", "Vec", "Option", "Some", "None", "Ok", "Err", "Result", "Box", "String", "this"):
+                "Show", "Vec", "Option", "Some", "None", "Ok", "Err", "Result", "Box", "String", "this", "NFn",
+                "NMap", "Task", "Shared", "Channel", "AtomicInt", "IntRange") or name in RUNTIME_NAMES:
         return name + "_"
     if name in RUST_KEYWORDS:
         return "r#" + name
@@ -184,12 +202,12 @@ class Gen:
             return t.name
         if isinstance(t, FnTy):
             ps = ", ".join(self.rty(p) for p in t.params)
-            r = "" if t.ret in (UNIT, None) else f" -> {self.rty(t.ret)}"
+            r = "" if t.ret in (UNIT, None, NOTHING, ERROR) else f" -> {self.rty(t.ret)}"
             if pos == "param":
                 return f"impl FnMut({ps}){r}"
             if pos == "dynparam":
                 return f"&mut dyn FnMut({ps}){r}"
-            return f"::std::boxed::Box<dyn FnMut({ps}){r}>"
+            return f"NFn<dyn Fn({ps}){r} + Send + Sync>"
         return "()"
 
     # ------------------------------------------------------------ program
@@ -217,6 +235,8 @@ class Gen:
         for d in c.prog.decls:
             if isinstance(d, A.FunDecl):
                 self.gen_fun(d.info)
+        for f in c.local_fun_list:
+            self.gen_fun(f)
         return "\n".join(self.out) + "\n"
 
     def gen_enum(self, e):
@@ -286,8 +306,22 @@ class Gen:
     def fields_in_order(self, info):
         return [f for f in info.fields.values() if f.stored]
 
+    def fn_style(self, pt, dyn):
+        """How a function-typed parameter is passed: param (impl FnMut), dynparam (&mut dyn FnMut), storage (NFn)."""
+        if pt.pos in (None, "stored"):
+            return "storage"
+        if dyn or pt.pos == "dyn":
+            return "dynparam"
+        return "param"
+
+    def fname(self, f):
+        return getattr(f, "rust_name", None) or rid(f.name)
+
+    def nfn(self, ft, closure):
+        return f"NFn::<{self.rty(ft)[4:-1]}>(::std::sync::Arc::new({closure}))"
+
     def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None, decl_only=False, subst=None):
-        style = "dynparam" if (m.owner is not None and (m.owner.polymorphic)) else "param"
+        poly = m.owner is not None and m.owner.polymorphic
         params = []
         if this_param:
             params.append(this_param)
@@ -297,7 +331,7 @@ class Gen:
         for p in m.params:
             pt = self.c.subst(p.ty, subst) if subst else p.ty
             if isinstance(pt, FnTy):
-                params.append(f"{mut}{rid(p.name)}: {self.rty(pt, style)}")
+                params.append(f"{mut}{rid(p.name)}: {self.rty(pt, self.fn_style(pt, poly))}")
             elif isinstance(pt, RefTy):
                 params.append(f"{rid(p.name)}: {self.rty(pt)}")
             else:
@@ -671,7 +705,7 @@ class Gen:
             self.emit("}")
             return
         g, ps, r = self.method_sig(f, None, generic=generic)
-        name = rid(f.name) if f.name != "main" else "main"
+        name = self.fname(f) if f.name != "main" else "main"
         if "async" in f.modifiers and f.name != "main":
             self.emit(self.marker(d.loc))
             self.emit(f"fn {name}__body{g}({ps}){r} {{")
@@ -744,6 +778,8 @@ class Gen:
     def gen_stmt(self, s, indent):
         pad = "    " * indent
         self.emit(pad + self.marker(s.loc))
+        if isinstance(s, A.LocalFun):
+            return      # hoisted to the top level
         if isinstance(s, A.VarDecl):
             t = s.decl_ty
             name = rid(s.name)
@@ -1048,6 +1084,8 @@ class Gen:
 
     def g_Name(self, e, mode):
         k = getattr(e, "kind", None)
+        if k == "var" and getattr(e.var, "fn_closure", None):
+            return self.var_code(e.var)
         if k == "var":
             v = e.var
             code = self.var_code(v)
@@ -1518,16 +1556,53 @@ class Gen:
         ret = e.ret_ty
         saved_ret = self.ctx.ret
         r = "" if ret in (UNIT, None, NOTHING, ERROR) else f" -> {self.rty(ret)}"
+        stored = getattr(e, "stored", False) and not by_ref
+        outer = []
+        if stored:
+            for v in getattr(e, "captures", []):
+                name = self.var_code(v)
+                if is_copy(v.ty):
+                    continue
+                if is_cheap(v.ty):
+                    outer.append(f"let {name} = {name}.clone();")
+                else:
+                    outer.append(f"let __cap_{name} = {name}.clone();")
+                    binds.append(f"let {name} = __cap_{name}.clone();")
         body = self.block_expr(e.body, ret if ret not in (UNIT, None) else None,
                                extra_bind=" ".join(binds) if binds else None)
-        kw = "move " if move else ""
-        return f"({kw}|{', '.join(ps)}|{r} {body})"
+        kw = "move " if (move or stored) else ""
+        code = f"({kw}|{', '.join(ps)}|{r} {body})"
+        if stored:
+            code = self.nfn(FnTy(list(e.param_tys), ret), code)
+            if outer:
+                code = f"{{ {' '.join(outer)} {code} }}"
+        return code
 
     def lam(self, e, i, by_ref):
         v = e.args[i].value
         if isinstance(v, A.Lambda):
             return self.g_Lambda(v, "value", by_ref)
-        return self.gen(v)
+        ft = strip_ref(v.ty)
+        if not isinstance(ft, FnTy):
+            return self.gen(v)
+        ps, args = [], []
+        for j, pt in enumerate(ft.params):
+            if by_ref and j < len(by_ref) and by_ref[j]:
+                ps.append(f"__a{j}: &{self.rty(pt)}")
+                args.append(f"(*__a{j}).clone()")
+            else:
+                ps.append(f"__a{j}: {self.rty(pt)}")
+                args.append(f"__a{j}")
+        fv = getattr(v, "var", None) if isinstance(v, A.Name) else None
+        if fv is not None:
+            return f"(|{', '.join(ps)}| ({self.var_code(fv)})({', '.join(args)}))"
+        return f"{{ let __f = {self.gen(v)}; move |{', '.join(ps)}| (__f)({', '.join(args)}) }}"
+
+    def g_FunRef(self, e, mode):
+        f = e.fun
+        ps = ", ".join(f"__a{i}: {self.rty(p.ty)}" for i, p in enumerate(f.params))
+        names = ", ".join(f"__a{i}" for i in range(len(f.params)))
+        return self.nfn(strip_ref(e.ty), f"|{ps}| {self.fname(f)}({names})")
 
     # ------------------------------------------------------------ calls
     def gen_args(self, resolved, dyn_fn=False):
@@ -1559,17 +1634,44 @@ class Gen:
                 if is_copy(pt.inner) and not isinstance(v, (A.Name, A.Member)):
                     return f"&({self.gen(v)})"
                 return f"&{self.place(v)}" if isinstance(v, (A.Name, A.Member, A.This)) else f"&({self.gen(v)})"
+        if isinstance(pt, FnTy):
+            style = self.fn_style(pt, dyn_fn)
+            if style == "storage":
+                return self.gen(v)
+            if isinstance(v, A.Lambda):
+                code = self.gen(v)
+                return f"&mut {code}" if style == "dynparam" else code
+            return self.closure_arg(v, style)
         code = self.gen(v)
-        if isinstance(pt, FnTy) and dyn_fn:
-            return f"&mut {code}"
         return self.coerce(code, v.ty, pt)
+
+    def closure_arg(self, v, style):
+        """A function value passed where a closure parameter is expected."""
+        fv = getattr(v, "var", None) if isinstance(v, A.Name) else None
+        if fv is not None and getattr(fv, "fn_closure", None):
+            name = self.var_code(fv)
+            return f"&mut *{name}" if fv.fn_closure == "dyn" else f"&mut {name}"
+        code = self.place(v)
+        return f"&mut &*({code})" if style == "dynparam" else f"&*({code})"
 
     def g_Call(self, e, mode):
         k = getattr(e, "kind", None)
         if k == "fun":
             f = e.fun
-            name = rid(f.name)
+            name = self.fname(f)
             return f"{name}({self.gen_args(e.resolved)})"
+        if k == "invoke":
+            ft = strip_ref(e.callee.obj.ty)
+            if isinstance(ft, NullableTy):
+                ft = ft.inner
+            args = [self.coerce(self.gen(a.value), a.value.ty, pt) for a, pt in zip(e.args, ft.params)]
+            binds = " ".join(f"let __a{i} = {a};" for i, a in enumerate(args))
+            names = ", ".join(f"__a{i}" for i in range(len(args)))
+            if getattr(e.callee, "safe", False):
+                call = self.safe_call(e, lambda recv: f"({recv})({names})")
+            else:
+                call = f"({self.place(e.callee.obj)})({names})"
+            return f"{{ {binds} {call} }}" if binds else call
         if k == "enum_method":
             m = e.fun
             recv = "this" if isinstance(e.recv, A.This) else f"({self.place(e.recv)})"
@@ -1655,6 +1757,8 @@ class Gen:
         r = make("__o")
         if e.ty is UNIT:
             return f"if let Some(__o) = {src} {{ {r}; }}"
+        if getattr(e, "safe_flat", False):
+            return f"{src}.and_then(|__o| {r})"
         return f"{src}.map(|__o| {r})"
 
     def recv_code(self, recv, mut):

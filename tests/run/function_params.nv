@@ -1,0 +1,37 @@
+// function parameters: virtual methods, generics, pipelines of stored steps, closures from factories
+open class Widget(val name: String) {
+    open fun render(draw: (String) -> Unit) { draw(name) }
+}
+class Label(name: String, val text: String) : Widget(name) {
+    override fun render(draw: (String) -> Unit) { draw("$name:$text") }
+}
+fun <T> applyAll(xs: List<T>, f: (T) -> T): List<T> = xs.map(f)
+class Pipeline {
+    var steps: List<(Int) -> Int> = []
+    mut fun then(f: (Int) -> Int) { steps.add(f) }
+    fun run(x: Int): Int {
+        var v = x
+        for (s in steps) v = s(v)
+        return v
+    }
+}
+fun makeCounter(): () -> Int {
+    val c = AtomicInt(0)
+    return { c.add(1) }
+}
+fun main() {
+    val ws: List<Widget> = [Widget("a"), Label("b", "hi")]
+    val show: (String) -> Unit = { s -> println("<$s>") }
+    for (w in ws) w.render(show)
+    for (w in ws) w.render { s -> println("[$s]") }
+    println(applyAll([1, 2, 3]) { it * 10 })
+    var p = Pipeline()
+    p.then { it + 1 }
+    p.then { it * 2 }
+    println(p.run(5))
+    val next = makeCounter()
+    next()
+    println(next())
+    val fs = [{ x: Int -> x + 1 }, { x: Int -> x * x }]
+    println(fs.map { f -> f(4) })
+}

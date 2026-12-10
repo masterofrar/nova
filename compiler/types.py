@@ -129,9 +129,11 @@ class ResultTy(Ty):
 
 
 class FnTy(Ty):
-    def __init__(self, params, ret):
+    def __init__(self, params, ret, pos=None):
         self.params = params
         self.ret = ret
+        # for function parameters: "impl" (generic closure), "dyn" (passed along), "stored" (kept)
+        self.pos = pos
 
     def key(self):
         return ("fn", tuple(p.key() for p in self.params), self.ret.key())
@@ -229,6 +231,8 @@ def is_cheap(t):
         return True
     if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel"):
         return True
+    if isinstance(t, FnTy):
+        return True     # stored functions are shared (reference counted)
     if isinstance(t, ClassTy) and "value" in t.info.modifiers:
         return True
     if isinstance(t, NullableTy):

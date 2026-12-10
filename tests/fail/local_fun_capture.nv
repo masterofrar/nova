@@ -1,0 +1,6 @@
+// expect: can't use 'base' from the enclosing function
+fun main() {
+    val base = 10
+    fun add(x: Int): Int = x + base
+    println(add(1))
+}
