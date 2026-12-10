@@ -104,6 +104,27 @@ class Gen:
     def trait_name(self, info):
         return info.name if info.is_interface else f"I_{info.name}"
 
+    def targs(self, args):
+        return "<" + ", ".join(self.rty(a) for a in args) + ">" if args else ""
+
+    def trait_ref(self, t):
+        """`I_Base<i64>` / `Repo<User>` for a class or interface type."""
+        return self.trait_name(t.info) + self.targs(t.args)
+
+    def own_targs(self, info):
+        """`<T, U>` of a generic class itself (or '')."""
+        return "<" + ", ".join(tv.name for tv in info.tparams) + ">" if info.tparams else ""
+
+    def view(self, k, a):
+        """Ancestor a's type as seen from class k (its type arguments in k's own type parameters)."""
+        return self.c.view(k.self_ty(), a)
+
+    def turbofish(self, owner, k):
+        """`::<i64, _>` for calling owner__m from class k (owner's type args, then S)."""
+        if not owner.tparams:
+            return ""
+        return "::<" + ", ".join([self.rty(a) for a in self.view(k, owner).args] + ["_"]) + ">"
+
     def rty(self, t, pos="storage"):
         """Rust type for a Nova type. pos: storage | param | ret."""
         if t is None:
@@ -112,7 +133,7 @@ class Gen:
             it = t.inner
             if isinstance(it, ClassTy) and (it.info.polymorphic or it.info.boxed):
                 # borrow the object itself, not its box: &dyn Trait / &Name
-                inner = f"dyn {self.trait_name(it.info)}" if it.info.polymorphic else self.rty_unboxed(it)
+                inner = f"dyn {self.trait_ref(it)}" if it.info.polymorphic else self.rty_unboxed(it)
             else:
                 inner = self.rty(it, "storage")
             return f"&mut {inner}" if t.mut else f"&{inner}"
@@ -142,7 +163,7 @@ class Gen:
         if isinstance(t, ClassTy):
             info = t.info
             if info.polymorphic:
-                return f"::std::boxed::Box<dyn {self.trait_name(info)}>"
+                return f"::std::boxed::Box<dyn {self.trait_ref(t)}>"
             name = info.name
             if t.args:
                 name += "<" + ", ".join(self.rty(a) for a in t.args) + ">"
@@ -228,7 +249,7 @@ class Gen:
     def fields_in_order(self, info):
         return [f for f in info.fields.values() if f.stored]
 
-    def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None, decl_only=False):
+    def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None, decl_only=False, subst=None):
         style = "dynparam" if (m.owner is not None and (m.owner.polymorphic)) else "param"
         params = []
         if this_param:
@@ -237,7 +258,7 @@ class Gen:
             params.append(self_kw)
         mut = "" if decl_only else "mut "
         for p in m.params:
-            pt = p.ty
+            pt = self.c.subst(p.ty, subst) if subst else p.ty
             if isinstance(pt, FnTy):
                 params.append(f"{mut}{rid(p.name)}: {self.rty(pt, style)}")
             elif isinstance(pt, RefTy):
@@ -245,6 +266,8 @@ class Gen:
             else:
                 params.append(f"{mut}{rid(p.name)}: {self.rty(pt)}")
         ret = self.c.fun_ret(m, None) if m.ret is None else m.ret
+        if subst:
+            ret = self.c.subst(ret, subst)
         r = "" if ret in (UNIT, None, ERROR) else f" -> {self.rty(ret, 'ret')}"
         g = f"<{generic}>" if generic else ""
         return g, ", ".join(params), r
@@ -272,10 +295,11 @@ class Gen:
         self.emit("}")
 
     def gen_interface(self, info):
-        supers = [self.trait_name(i) for i in info.interfaces] + ["Show", "NovaObj", "Send", "Sync"]
+        supers = [self.trait_ref(t) for t in getattr(info, "iface_tys", [])] + ["Show", "NovaObj", "Send", "Sync"]
         tn = info.name
-        self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
-        self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}>;")
+        ta = self.own_targs(info)
+        self.emit(f"pub trait {tn}{self.gparams(info)}: {' + '.join(supers)} {{")
+        self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}{ta}>;")
         for m in info.methods.values():
             g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", decl_only=m.is_abstract)
             if m.is_abstract:
@@ -286,7 +310,7 @@ class Gen:
                 self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=2)
                 self.emit("    }")
         self.emit("}")
-        self.emit(f"impl Clone for ::std::boxed::Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
+        self.emit(f"impl{self.gparams(info)} Clone for ::std::boxed::Box<dyn {tn}{ta}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
         self.emit()
 
     def gen_class(self, info: ClassInfo):
@@ -298,7 +322,7 @@ class Gen:
         self.emit(f"#[derive({derives})]")
         self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
         if info.base:
-            self.emit(f"    pub __base: {info.base.name},")
+            self.emit(f"    pub __base: {self.rty_unboxed(info.base_ty)},")
         for f in self.fields_in_order(info):
             self.emit(f"    pub {rid(f.name)}: {self.rty(f.ty)},")
         self.emit("}")
@@ -343,7 +367,9 @@ class Gen:
                 if m.is_abstract:
                     continue
                 tp = f"this: &mut S" if m.is_mut else "this: &S"
-                g, ps, r = self.method_sig(m, None, this_param=tp, generic=f"S: {self.trait_name(info)} + ?Sized")
+                gen = ", ".join([f"{tv.name}: {BOUNDS}" for tv in info.tparams] +
+                                [f"S: {self.trait_name(info)}{self.own_targs(info)} + ?Sized"])
+                g, ps, r = self.method_sig(m, None, this_param=tp, generic=gen)
                 self.emit(f"pub fn {name}__{m.name}{g}({ps}){r} {{")
                 self.gen_body(m, Ctx(cls=info, trait_this=True, ret=m.ret), indent=1)
                 self.emit("}")
@@ -361,15 +387,17 @@ class Gen:
 
     def gen_class_trait(self, info):
         tn = self.trait_name(info)
+        ta = self.own_targs(info)
         supers = []
         if info.base:
-            supers.append(self.trait_name(info.base))
-        supers += [self.trait_name(i) for i in info.interfaces]
+            supers.append(self.trait_ref(info.base_ty))
+        supers += [self.trait_ref(t) for t in getattr(info, "iface_tys", [])]
         supers += ["Show", "NovaObj", "Send", "Sync"]
-        self.emit(f"pub trait {tn}: {' + '.join(supers)} {{")
-        self.emit(f"    fn __{info.name}(&self) -> &{info.name};")
-        self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name};")
-        self.emit(f"    fn __clone_{info.name}(&self) -> ::std::boxed::Box<dyn {tn}>;")
+        self.emit(f"pub trait {tn}{self.gparams(info)}: {' + '.join(supers)} {{")
+        self.emit(f"    fn __{info.name}(&self) -> &{info.name}{ta};")
+        self.emit(f"    fn __{info.name}_mut(&mut self) -> &mut {info.name}{ta};")
+        self.emit(f"    fn __clone_{info.name}(&self) -> ::std::boxed::Box<dyn {tn}{ta}>;")
+        fish = "::<" + ", ".join([tv.name for tv in info.tparams] + ["Self"]) + ">" if info.tparams else ""
         for m in info.methods.values():
             if m.is_override or m.name == "toString":
                 continue
@@ -378,9 +406,9 @@ class Gen:
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r};")
             else:
                 args = ", ".join(rid(p.name) for p in m.params)
-                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ {info.name}__{m.name}(self{', ' if args else ''}{args}) }}")
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ {info.name}__{m.name}{fish}(self{', ' if args else ''}{args}) }}")
         self.emit("}")
-        self.emit(f"impl Clone for ::std::boxed::Box<dyn {tn}> {{ fn clone(&self) -> Self {{ self.__clone_{info.name}() }} }}")
+        self.emit(f"impl{self.gparams(info)} Clone for ::std::boxed::Box<dyn {tn}{ta}> {{ fn clone(&self) -> Self {{ self.__clone_{info.name}() }} }}")
 
     def path_to(self, k, a, mut):
         """Rust expression reaching ancestor a's data inside self (of class k)."""
@@ -402,17 +430,15 @@ class Gen:
                 break
         return None
 
-    def forward(self, k, owner, m, indent="    "):
+    def forward(self, k, owner, m, subst, indent="    "):
         """Emit `fn m(&self, ..) { owner__m(self, ..) }` or the inline body for final k."""
-        g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
-        # use the signature of the implementing method (same params by override rules)
+        g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", subst=subst)
         impl_m = owner.methods[m.name]
         args = ", ".join(rid(p.name) for p in m.params)
         if owner.polymorphic:
-            self.emit(f"{indent}fn {rid(m.name)}{g}({ps}){r} {{ {owner.name}__{m.name}(self{', ' if args else ''}{args}) }}")
+            self.emit(f"{indent}fn {rid(m.name)}{g}({ps}){r} {{ {owner.name}__{m.name}{self.turbofish(owner, k)}(self{', ' if args else ''}{args}) }}")
         else:
             self.emit(f"{indent}fn {rid(m.name)}{g}({ps}){r} {{")
-            # rename params to implementing method's names
             self.emit(f"{indent}    let this = self;")
             for p_decl, p_impl in zip(m.params, impl_m.params):
                 if p_decl.name != p_impl.name:
@@ -421,14 +447,17 @@ class Gen:
             self.emit(f"{indent}}}")
 
     def gen_trait_impl(self, k: ClassInfo, a: ClassInfo):
-        tn = self.trait_name(a)
-        self.emit(f"impl {tn} for {k.name} {{")
-        self.emit(f"    fn __{a.name}(&self) -> &{a.name} {{ {self.path_to(k, a, False)} }}")
-        self.emit(f"    fn __{a.name}_mut(&mut self) -> &mut {a.name} {{ {self.path_to(k, a, True)} }}")
+        va = self.view(k, a)
+        tref = self.trait_ref(va)
+        sub = self.c.inst(k.self_ty(), a)
+        self.emit(f"impl{self.gparams(k)} {tref} for {k.name}{self.own_targs(k)} {{")
+        data = self.rty_unboxed(va)
+        self.emit(f"    fn __{a.name}(&self) -> &{data} {{ {self.path_to(k, a, False)} }}")
+        self.emit(f"    fn __{a.name}_mut(&mut self) -> &mut {data} {{ {self.path_to(k, a, True)} }}")
         if k.is_abstract:
-            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ unreachable!() }}")
+            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tref}> {{ unreachable!() }}")
         else:
-            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tn}> {{ ::std::boxed::Box::new(self.clone()) }}")
+            self.emit(f"    fn __clone_{a.name}(&self) -> ::std::boxed::Box<dyn {tref}> {{ ::std::boxed::Box::new(self.clone()) }}")
         for m in a.methods.values():
             if m.is_override or m.name == "toString":
                 continue
@@ -436,19 +465,21 @@ class Gen:
             if owner is a and not m.is_abstract:
                 continue  # trait default
             if owner is None:
-                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", subst=sub)
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ unreachable!(\"abstract method\") }}")
                 continue
-            self.forward(k, owner, m)
+            self.forward(k, owner, m, sub)
         self.emit("}")
 
     def gen_iface_impl(self, k: ClassInfo, itf: ClassInfo):
-        tn = itf.name
-        self.emit(f"impl{self.gparams(k)} {tn} for {k.name}{self.gparams(k, False)} {{")
+        vi = self.view(k, itf)
+        tref = self.trait_ref(vi)
+        sub = self.c.inst(k.self_ty(), itf)
+        self.emit(f"impl{self.gparams(k)} {tref} for {k.name}{self.own_targs(k)} {{")
         if k.is_abstract:
-            self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}> {{ unreachable!() }}")
+            self.emit(f"    fn __clone_{itf.name}(&self) -> ::std::boxed::Box<dyn {tref}> {{ unreachable!() }}")
         else:
-            self.emit(f"    fn __clone_{tn}(&self) -> ::std::boxed::Box<dyn {tn}> {{ ::std::boxed::Box::new(self.clone()) }}")
+            self.emit(f"    fn __clone_{itf.name}(&self) -> ::std::boxed::Box<dyn {tref}> {{ ::std::boxed::Box::new(self.clone()) }}")
         for m in itf.methods.values():
             owner = None
             for c in k.chain():
@@ -458,10 +489,10 @@ class Gen:
             if owner is None:
                 if not m.is_abstract:
                     continue  # interface default
-                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self")
+                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", subst=sub)
                 self.emit(f"    fn {rid(m.name)}{g}({ps}){r} {{ unreachable!(\"abstract method\") }}")
                 continue
-            self.forward(k, owner, m)
+            self.forward(k, owner, m, sub)
         self.emit("}")
 
     def gen_show(self, info):
@@ -473,7 +504,7 @@ class Gen:
                 break
         if impl is not None:
             if impl.polymorphic:
-                body = f"{impl.name}__toString(self).as_str().to_string()"
+                body = f"{impl.name}__toString{self.turbofish(impl, info)}(self).as_str().to_string()"
             else:
                 body = "self.toString().as_str().to_string()"
         elif info.is_data:
@@ -502,7 +533,9 @@ class Gen:
         inits = []
         if info.base:
             args = self.gen_args(d.base_resolved)
-            self.emit(f"        let __b = {info.base.name}::__make({args});")
+            bt = info.base_ty
+            path = bt.info.name + ("::" + self.targs(bt.args) if bt.args else "")
+            self.emit(f"        let __b = {path}::__make({args});")
             inits.append("__base: __b")
         for f in info.fields.values():
             if f.ctor_param:
@@ -821,7 +854,7 @@ class Gen:
             if di is si:
                 return code
             if di.polymorphic:
-                tn = self.trait_name(di)
+                tn = self.trait_ref(dst)
                 if si.polymorphic or si.boxed:
                     return f"({code} as ::std::boxed::Box<dyn {tn}>)"
                 return f"(::std::boxed::Box::new({code}) as ::std::boxed::Box<dyn {tn}>)"
@@ -1201,8 +1234,10 @@ class Gen:
         """Code of type &dyn Trait (or &Name for a boxed final class) for an object expression."""
         if isinstance(e.ty, RefTy):
             code = self.gen(e)
-            return f"&**({code})" if self.rep_box(e) else code
-        return f"&*({self.place(e)})"
+            return f"&**({code})" if self.rep_box(e) and self.is_obj(e.ty) else code
+        if self.is_obj(e.ty):
+            return f"&*({self.place(e)})"
+        return f"&({self.place(e)})"
 
     def has_ref(self, t):
         if isinstance(t, RefTy):
@@ -1449,7 +1484,7 @@ class Gen:
             if info.boxed:
                 code = f"::std::boxed::Box::new({code})"
             if info.polymorphic:
-                code = f"(::std::boxed::Box::new({code}) as ::std::boxed::Box<dyn {self.trait_name(info)}>)"
+                code = f"(::std::boxed::Box::new({code}) as ::std::boxed::Box<dyn {self.trait_ref(e.ty)}>)"
             return code
         if k == "lambda":
             callee = self.place(e.callee)
@@ -1471,7 +1506,7 @@ class Gen:
             m = e.fun
             owner = m.owner
             args = self.gen_args(e.resolved, owner.polymorphic)
-            return f"{owner.name}__{m.name}(this{', ' if args else ''}{args})"
+            return f"{owner.name}__{m.name}{self.turbofish(owner, self.ctx.cls)}(this{', ' if args else ''}{args})"
         if k == "ext":
             f = e.fun
             key = self.c.type_key(strip_ref(f.receiver))

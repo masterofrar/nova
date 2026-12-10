@@ -1,0 +1,11 @@
+User(id=2, name=Omar)
+null
+users with 2 item(s)
+Product(id=1, title=pen, price=1.5)
+0
+Box(1)
+answer: Box(42)
+Box(7)
+42
+[4, 5]
+[NOVA!, ROCKS!]

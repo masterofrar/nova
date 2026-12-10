@@ -1,0 +1,75 @@
+// generic interfaces, generic abstract/open classes, subclasses that fix or pass on type arguments
+data class User(val id: Int, val name: String)
+data class Product(val id: Int, val title: String, val price: Float)
+
+interface Repository<T> {
+    fun find(id: Int): T?
+    fun all(): List<T>
+    fun count(): Int = all().size              // default method in a generic interface
+}
+
+abstract class MemoryRepo<T>(val label: String) : Repository<T> {
+    val items: List<T> = []
+    abstract fun idOf(item: ref T): Int
+    mut fun save(item: T) { items.add(item) }
+    override fun find(id: Int): T? {
+        for (x in items) if (idOf(ref x) == id) return x.copy()
+        return null
+    }
+    override fun all(): List<T> = items.copy()
+    fun describe(): String = "$label with ${count()} item(s)"
+}
+
+class UserRepo : MemoryRepo<User>("users") {
+    override fun idOf(item: ref User): Int = item.id
+}
+
+class ProductRepo : MemoryRepo<Product>("products") {
+    override fun idOf(item: ref Product): Int = item.id
+    fun cheapest(): Product? = items.minByOrNull { it.price }?.copy()
+}
+
+open class Box<T>(val value: T) {
+    open fun describe(): String = "Box($value)"
+}
+class NamedBox<T>(val name: String, value: T) : Box<T>(value) {
+    override fun describe(): String = "$name: " + super.describe()
+}
+class IntBox(v: Int) : Box<Int>(v) {
+    fun doubled(): Int = value * 2
+}
+
+interface Transformer<A, B> { fun apply(x: A): B }
+class Length : Transformer<String, Int> { override fun apply(x: String): Int = x.length }
+class Shout : Transformer<String, String> { override fun apply(x: String): String = x.uppercase() + "!" }
+
+fun <A, B> applyAll(t: ref Transformer<A, B>, xs: ref List<A>): List<B> {
+    val out: List<B> = []
+    for (x in xs) out.add(t.apply(x.copy()))
+    return out
+}
+
+fun main() {
+    var users = UserRepo()
+    users.save(User(1, "Lina"))
+    users.save(User(2, "Omar"))
+    println(users.find(2))
+    println(users.find(9))
+    println(users.describe())
+
+    var products = ProductRepo()
+    products.save(Product(1, "pen", 1.5))
+    products.save(Product(2, "book", 12.0))
+    println(products.cheapest())
+
+    val repos: List<Repository<User>> = [UserRepo()]
+    println(repos[0].count())
+
+    val boxes: List<Box<Int>> = [Box(1), NamedBox("answer", 42), IntBox(7)]
+    for (b in boxes) println(b.describe())
+    println(IntBox(21).doubled())
+
+    val words = ["nova", "rocks"]
+    println(applyAll(ref Length(), ref words))
+    println(applyAll(ref Shout(), ref words))
+}

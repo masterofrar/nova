@@ -99,10 +99,6 @@ class Checker:
                     ci.tvars[tn] = tv
                     if bound is not None:
                         self.err("bounds on class type parameters aren't supported yet", d.loc)
-                if d.type_params and (d.kind == "interface" or {"open", "abstract", "sealed"} & d.modifiers):
-                    self.err("generic classes must be final in this version (not open, abstract, sealed or an interface)", d.loc)
-                if d.type_params and d.base is not None:
-                    self.err("generic classes can't extend another class in this version", d.loc)
                 self.classes[d.name] = ci
             elif isinstance(d, A.EnumDecl):
                 self.enums[d.name] = EnumInfo(d.name, d.cases, d)
@@ -123,6 +119,7 @@ class Checker:
                 else:
                     info.base = b
                     b.subclasses.append(info)
+                    info.base_ty = self.resolve_type(A.TypeRef(d.base.loc, d.base.name, d.base.args), info.tvars)
             for itr in d.interfaces:
                 i = self.classes.get(itr.name)
                 if not i:
@@ -135,6 +132,9 @@ class Checker:
                 else:
                     info.interfaces.append(i)
                     i.implementors.append(info)
+                    if not hasattr(info, "iface_tys"):
+                        info.iface_tys = []
+                    info.iface_tys.append(self.resolve_type(A.TypeRef(itr.loc, itr.name, itr.args), info.tvars))
         # cycle check
         for info in self.classes.values():
             seen = set()
@@ -401,6 +401,8 @@ class Checker:
                         self.err("a companion can hold functions and `val` constants", sm.loc)
             elif isinstance(m, A.FunDecl):
                 f = self.declare_fun(m, info)
+                if m.type_params and info.polymorphic:
+                    self.err(f"open classes and interfaces can't have generic methods ('{m.name}') in this version", m.loc)
                 if m.name in info.methods:
                     self.add_overload(info.methods, info.overloads, f, m, "method")
                     continue
@@ -414,6 +416,34 @@ class Checker:
             self.err(f"data class '{info.name}' needs at least one property in its constructor", d.loc)
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
+
+    def inst(self, t, owner):
+        """For instance type t (class C) and an ancestor `owner` of C: {owner's type param: type}."""
+        t = strip_ref(t)
+        if not isinstance(t, ClassTy) or owner is None:
+            return {}
+
+        def go(cls, m, seen):
+            if cls is owner:
+                return m
+            if id(cls) in seen:
+                return None
+            seen.add(id(cls))
+            supers = ([getattr(cls, "base_ty", None)] if cls.base is not None else []) + list(getattr(cls, "iface_tys", []))
+            for bt in supers:
+                if not isinstance(bt, ClassTy):
+                    continue
+                m2 = {tv.name: self.subst(a, m) for tv, a in zip(bt.info.tparams, bt.args)}
+                r = go(bt.info, m2, seen)
+                if r is not None:
+                    return r
+            return None
+        return go(t.info, t.subst_map(), set()) or {}
+
+    def view(self, t, owner):
+        """The type `owner<...>` as seen from instance type t."""
+        m = self.inst(t, owner)
+        return ClassTy(owner, [m.get(tv.name, tv) for tv in owner.tparams])
 
     def mark_recursive(self):
         """A final class that contains itself (directly or through other values) is stored boxed."""
@@ -577,7 +607,8 @@ class Checker:
                     self.err(f"'{name}' in '{parent_m.owner.name}' is final and cannot be overridden",
                              m.decl.loc, hint=f"mark it `open fun {name}` in '{parent_m.owner.name}'")
                 elif len(parent_m.params) != len(m.params) or any(
-                        str(a.ty) != str(b.ty) for a, b in zip(parent_m.params, m.params)):
+                        str(self.subst(a.ty, self.inst(info.self_ty(), parent_m.owner))) != str(b.ty)
+                        for a, b in zip(parent_m.params, m.params)):
                     self.err(f"'{name}' must take the same parameters as the method it overrides", m.decl.loc)
             elif parent_m is not None:
                 self.err(f"'{name}' hides '{parent_m.owner.name}.{name}'; add `override`", m.decl.loc)
@@ -639,8 +670,9 @@ class Checker:
                 self.check_expr(p.default, p.ty)
                 self.expect_assignable(p.default, p.ty)
         if info.base:
-            self.check_args(d.base_args, info.base.ctor_params, d.loc, f"constructor of {info.base.name}")
-            d.base_resolved = self.resolve_args(d.base_args, info.base.ctor_params, {})
+            bsub = self.inst(info.self_ty(), info.base)
+            self.check_args(d.base_args, info.base.ctor_params, d.loc, f"constructor of {info.base.name}", dict(bsub))
+            d.base_resolved = self.resolve_args(d.base_args, info.base.ctor_params, bsub)
         elif d.base_args:
             pass
         for m in d.members:
@@ -1080,7 +1112,11 @@ class Checker:
         if isinstance(src, ClassTy) and isinstance(dst, ClassTy):
             if src.info is dst.info:
                 return [a.key() for a in src.args] == [a.key() for a in dst.args] or ERROR in src.args or ERROR in dst.args
-            return src.info.is_subclass_of(dst.info)
+            if not src.info.is_subclass_of(dst.info):
+                return False
+            if dst.info.tparams:
+                return [a.key() for a in self.view(src, dst.info).args] == [a.key() for a in dst.args]
+            return True
         if isinstance(dst, UnionTy):
             if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
                 return True
@@ -1142,7 +1178,9 @@ class Checker:
         if isinstance(a, ClassTy) and isinstance(b, ClassTy):
             c = common_ancestor(a.info, b.info)
             if c:
-                return ClassTy(c)
+                va, vb = self.view(a, c), self.view(b, c)
+                if va == vb:
+                    return va
         if self.assignable(a, b):
             return b
         if self.assignable(b, a):
@@ -1231,7 +1269,7 @@ class Checker:
                 e.field = f
                 e.kind = "field"
                 e.this_ty = self.ctx.cls.self_ty()
-                fty = f.ty or self.field_type(f, e.loc)
+                fty = self.subst(f.ty or self.field_type(f, e.loc), self.inst(e.this_ty, f.owner))
                 return self.field_read_type(e, f, fty, self.ctx.fun is not None)
         if self.ctx.ext_recv is not None:
             rt = strip_ref(self.ctx.ext_recv)
@@ -1865,7 +1903,7 @@ class Checker:
                 e.kind = "field"
                 e.field = f
                 self.check_visible(f.owner, f.visibility, name, e.loc)
-                fty = self.subst(f.ty or self.field_type(f, e.loc), bt.subst_map())
+                fty = self.subst(f.ty or self.field_type(f, e.loc), self.inst(bt, f.owner))
                 return self.field_read_type(e, f, fty, isinstance(ot, RefTy))
             if bt.info.find_method(name):
                 self.err(f"'{name}' is a method; call it with ()", e.loc)
@@ -2115,7 +2153,7 @@ class Checker:
                 else:
                     self.err(f"'{name}' is a property, not a method; remove the ()", c.loc)
                 return ERROR
-            if name == "copy" and bt.info.is_data:
+            if name == "copy" and bt.info.is_data and e.args:
                 return self.data_copy(e, bt)
             if name == "toString":
                 e.kind = "builtin_method"
@@ -2172,7 +2210,7 @@ class Checker:
         if m.is_mut and implicit and not self.ctx.mut_this and self.ctx.fun is not None:
             self.err(f"'{m.name}' changes the object; declare '{self.ctx.fun.name}' as `mut fun`", e.loc)
         e.fun = m
-        subst = dict(strip_ref(recv_ty).subst_map()) if isinstance(strip_ref(recv_ty), ClassTy) else {}
+        subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
         self.check_args(e.args, m.params, e.loc, f"'{m.name}'", subst)
@@ -2251,6 +2289,9 @@ class Checker:
             self.unify(pt.ret, at.ret, s)
         elif isinstance(pt, ClassTy) and isinstance(at, ClassTy) and pt.info is at.info:
             for a, b in zip(pt.args, at.args):
+                self.unify(a, b, s)
+        elif isinstance(pt, ClassTy) and isinstance(at, ClassTy) and pt.info.tparams and at.info.is_subclass_of(pt.info):
+            for a, b in zip(pt.args, self.view(at, pt.info).args):
                 self.unify(a, b, s)
         elif isinstance(pt, ConcTy) and isinstance(at, ConcTy) and pt.kind == at.kind:
             self.unify(pt.inner, at.inner, s)
