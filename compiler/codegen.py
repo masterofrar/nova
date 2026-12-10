@@ -210,7 +210,7 @@ class Gen:
 
     # ------------------------------------------------------------ classes
     def fields_in_order(self, info):
-        return list(info.fields.values())
+        return [f for f in info.fields.values() if f.stored]
 
     def method_sig(self, m: FunInfo, self_kw="&self", this_param=None, generic=None, decl_only=False):
         style = "dynparam" if (m.owner is not None and (m.owner.polymorphic)) else "param"
@@ -468,6 +468,8 @@ class Gen:
         for m in d.members:
             if isinstance(m, A.PropDecl):
                 f = info.fields[m.name]
+                if not f.stored or m.init is None:
+                    continue
                 local = f"__f_{m.name}"
                 code = self.coerce(self.gen(m.init), m.init.ty, f.ty)
                 self.emit(f"        {self.marker(m.loc)}")
@@ -675,6 +677,14 @@ class Gen:
     def gen_assign(self, s, pad):
         tgt = s.target
         op = s.op
+        if getattr(s, "op_set", False):
+            self.emit(f"{pad}{self.op_call(s)};")
+            return
+        if getattr(s, "op_method", None) is not None:
+            # a += b  on a class  ==>  a = a.plus(b)
+            val = self.coerce(self.op_call(s), self.c.fun_ret(s.op_method, None), s.target_ty)
+            self.emit(f"{pad}{{ let __v = {val}; {self.place_mut(tgt)} = __v; }}")
+            return
         if isinstance(tgt, A.Index):
             obj = self.place_mut(tgt.obj)
             idx = self.gen(tgt.index)
@@ -700,6 +710,20 @@ class Gen:
                 self.emit(f"{pad}*{lock} = {val};")
             else:
                 self.emit(f"{pad}*{lock} {op} {val};")
+            return
+        setter = getattr(s, "setter", None)
+        if setter is not None:
+            if isinstance(tgt, A.Name):
+                recv = "this"
+            else:
+                recv = "this" if isinstance(tgt.obj, A.This) else self.place_mut(tgt.obj)
+            if op == "=":
+                val = self.coerce(self.gen(s.value), s.value.ty, s.target_ty)
+            elif s.target_ty is STRING:
+                val = f"Str::from(format!(\"{{}}{{}}\", show(&({self.gen(tgt)})), show(&({self.place(s.value)}))))"
+            else:
+                val = f"({self.gen(tgt)} {op[0]} {self.coerce(self.gen(s.value), s.value.ty, s.target_ty)})"
+            self.emit(f"{pad}{{ let __v = {val}; ({recv}).{rid(setter.name)}(__v); }}")
             return
         lhs = self.place_mut(tgt)
         tt = s.target_ty
@@ -856,6 +880,8 @@ class Gen:
             f = e.field
             if self.ctx.ctor and f.name in getattr(self.ctx, "ctor_fields", {}):
                 return self.read(self.ctx.ctor_fields[f.name], f.ty, mode)
+            if f.getter is not None and not getattr(e, "raw", False):
+                return f"this.{rid(f.getter.name)}()"
             code = self.field_access("this", e.this_ty.info if isinstance(e.this_ty, ClassTy) else None, f, False,
                                      this_obj=True)
             return self.read(code, f.ty, mode)
@@ -903,6 +929,8 @@ class Gen:
             f = e.field
             st = e.obj_ty
             obj = self.place(e.obj)
+            if f.getter is not None:
+                return f"({obj}).{rid(f.getter.name)}()"
             code = self.field_access(obj, st.info if isinstance(st, ClassTy) else None, f, False,
                                      this_obj=isinstance(e.obj, A.This))
             return self.read(code, f.ty, mode)
@@ -930,6 +958,8 @@ class Gen:
         return f"/* member {e.name} */"
 
     def g_Index(self, e, mode):
+        if e.kind == "operator":
+            return self.op_call(e)
         obj = self.place(e.obj)
         idx = self.gen(e.index)
         if e.kind == "list":
@@ -944,6 +974,8 @@ class Gen:
         return "()"
 
     def g_Unary(self, e, mode):
+        if getattr(e, "op_method", None) is not None:
+            return self.op_call(e)
         o = self.gen(e.operand)
         return f"({e.op}{o})"
 
@@ -953,8 +985,18 @@ class Gen:
             return self.gen(x)
         return f"(*{self.ref_of(x)})"
 
+    def op_call(self, e):
+        m = e.op_method
+        recv = self.recv_code(e.op_recv, m.is_mut)
+        return f"{recv}.{rid(m.name)}({self.gen_args(e.op_resolved, m.owner is not None and m.owner.polymorphic)})"
+
     def g_Binary(self, e, mode):
         op = e.op
+        if getattr(e, "op_method", None) is not None:
+            call = self.op_call(e)
+            if getattr(e, "op_compare", False):
+                return f"({call} {op} 0)"
+            return call
         if op in ("&&", "||"):
             sc = getattr(e, "smart", None)
             left = self.gen(e.left)

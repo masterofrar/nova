@@ -163,10 +163,13 @@ class Parser:
         mods = set()
         while True:
             t = self.peek()
-            if t.kind == "IDENT" and t.value == "async" and self.peek(1).is_kw("fun"):
-                self.next()
-                mods.add("async")
-                continue
+            if t.kind == "IDENT" and t.value in ("async", "operator"):
+                nxt = self.peek(1)
+                if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
+                        (nxt.kind == "IDENT" and nxt.value in ("async", "operator")):
+                    self.next()
+                    mods.add(t.value)
+                    continue
             if t.kind == "KEYWORD" and t.value in MODIFIERS:
                 # `data class`, `open class`, `mut fun` ... (only when followed by a declaration word)
                 nxt = self.peek(1)
@@ -196,12 +199,47 @@ class Parser:
         if t.is_kw("val") or t.is_kw("var"):
             v = self.parse_var_decl()
             if in_class:
-                return A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
+                pd = A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
+                self.parse_accessors(pd)
+                return pd
             return A.TopVal(v.loc, v, const=False)
         if in_class and t.is_kw("init"):
             self.next()
             return A.InitBlock(t.loc, self.parse_block())
         self.error(f"expected a declaration (fun, class, val, ...) but found {self.describe(t)}", start)
+
+    def parse_accessors(self, pd):
+        """Optional `get() = expr`, `get() { }`, `set(value) { }` after a property."""
+        for _ in range(2):
+            j = self.i
+            while self.toks[j].kind == "NEWLINE":
+                j += 1
+            t = self.toks[j]
+            if not (t.kind == "IDENT" and t.value in ("get", "set") and self.toks[j + 1].is_sym("(")):
+                return
+            self.i = j
+            self.next()
+            self.expect_sym("(")
+            if t.value == "get":
+                self.expect_sym(")")
+                if pd.getter is not None:
+                    self.error("this property already has a getter", t)
+                if self.accept_sym("="):
+                    self.skip_nl_if_ignoring()
+                    pd.getter = self.parse_expr()
+                else:
+                    pd.getter = self.parse_block()
+            else:
+                pname = self.expect_ident("the setter's parameter name").value
+                self.expect_sym(")")
+                if not pd.mutable:
+                    self.error("a `val` can't have a setter; declare it with `var`", t)
+                if self.accept_sym("="):
+                    e = self.parse_expr()
+                    body = A.Block(e.loc, [A.ExprStmt(e.loc, e)])
+                else:
+                    body = self.parse_block()
+                pd.setter = (pname, body)
 
     def parse_type_params(self):
         params = []
@@ -259,6 +297,9 @@ class Parser:
             t = self.peek()
             if t.kind == "KEYWORD" and t.value in ("private", "protected", "internal", "public"):
                 vis = self.next().value
+            pmods = set()
+            while ctor and self.peek().kind == "KEYWORD" and self.peek().value in ("override", "open"):
+                pmods.add(self.next().value)
             prop = None
             if ctor and (self.at_kw("val") or self.at_kw("var")):
                 prop = self.next().value
@@ -275,7 +316,7 @@ class Parser:
             default = None
             if self.accept_sym("="):
                 default = self.parse_expr()
-            params.append(A.Param(nt.value, ty, default, nt.loc, prop, vararg, vis))
+            params.append(A.Param(nt.value, ty, default, nt.loc, prop, vararg, vis, pmods))
             if not self.accept_sym(","):
                 break
         self.expect_sym(")")

@@ -258,6 +258,8 @@ class Checker:
             pt = self.resolve_type(p.type, tvars)
             if p.vararg:
                 pt = ListTy(pt)
+            if "operator" in d.modifiers and not is_cheap(pt) and not isinstance(pt, RefTy) and pt is not ERROR:
+                pt = RefTy(pt)   # operators borrow their operands: `a + b` never consumes b
             params.append(ParamInfo(p.name, pt, p.default, p.vararg))
         ret = self.resolve_type(d.ret, tvars) if d.ret else None
         if ret is None and not isinstance(d.body, A.Expr):
@@ -286,19 +288,51 @@ class Checker:
             pt = self.resolve_type(p.type)
             info.ctor_params.append(ParamInfo(p.name, pt, p.default))
             if p.prop:
-                info.fields[p.name] = FieldInfo(p.name, pt, p.prop == "var", info, None, True, p.visibility, p.loc)
+                f = FieldInfo(p.name, pt, p.prop == "var", info, None, True, p.visibility, p.loc)
+                info.fields[p.name] = f
+                pmods = p.modifiers & {"open", "override"}
+                if pmods and p.prop == "var":
+                    self.err("open and overriding properties must be `val` in this version", p.loc)
+                if pmods:
+                    self.make_getter(info, f, pmods, None, p.type, p.loc)
         for m in d.members:
             if isinstance(m, A.PropDecl):
                 if m.name in info.fields:
                     self.err(f"property '{m.name}' is already defined", m.loc)
                 pt = self.resolve_type(m.type) if m.type else None
-                if info.is_interface:
-                    self.err("interfaces cannot hold properties in this version; use a method", m.loc)
-                if m.init is None and pt is None:
+                vmods = m.modifiers & {"open", "abstract", "override"}
+                if info.is_interface and m.getter is None:
+                    vmods = vmods | {"abstract"}
+                abstract = "abstract" in vmods
+                if info.is_interface and m.init is not None:
+                    self.err("an interface property can't hold a value; give it a getter: `val x: Int get() = 1`", m.loc)
+                if abstract and not info.is_abstract:
+                    self.err(f"abstract property '{m.name}' in non-abstract class '{info.name}'", m.loc)
+                if (abstract or m.getter is not None) and m.init is not None:
+                    self.err(f"property '{m.name}' has a getter or is abstract, so it can't also have an initial value", m.loc)
+                if m.init is None and pt is None and not (m.getter is not None and isinstance(m.getter, A.Expr)):
                     self.err(f"property '{m.name}' needs a type or an initial value", m.loc)
-                if m.init is None and "abstract" not in m.modifiers:
+                stored = m.init is not None or (m.setter is not None and m.getter is None)
+                if not stored and not abstract and m.getter is None:
                     self.err(f"property '{m.name}' must be initialized", m.loc)
-                info.fields[m.name] = FieldInfo(m.name, pt, m.mutable, info, m.init, False, "public", m.loc)
+                if m.setter is not None and m.init is None:
+                    self.err(f"property '{m.name}' has a setter, so it needs an initial value for its backing field", m.loc)
+                if vmods and m.mutable and m.setter is None:
+                    self.err(f"open, abstract and overriding properties must be `val` in this version", m.loc)
+                vis = next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
+                f = FieldInfo(m.name, pt, m.mutable, info, m.init, False, vis, m.loc, stored=stored)
+                info.fields[m.name] = f
+                if vmods or m.getter is not None:
+                    self.make_getter(info, f, vmods, m.getter, m.type, m.loc)
+                if m.setter is not None:
+                    pname, body = m.setter
+                    fd = A.FunDecl(m.loc, "set_" + m.name, [A.Param(pname, m.type, None, m.loc)], None, body,
+                                   modifiers={"mut"})
+                    fd.accessor_of = m.name
+                    if m.type is None:
+                        self.err(f"property '{m.name}' with a setter needs a declared type", m.loc)
+                    f.setter = self.declare_fun(fd, info)
+                    info.methods[fd.name] = f.setter
             elif isinstance(m, A.FunDecl):
                 if m.name in info.methods:
                     self.err(f"method '{m.name}' is already defined in '{info.name}'", m.loc)
@@ -314,7 +348,35 @@ class Checker:
         if info.is_data and (info.is_open or info.is_abstract):
             self.err("a data class cannot be open or abstract", d.loc)
 
+    def make_getter(self, info, f, mods, getter_body, type_ref, loc):
+        """Virtual or computed property -> synthesized method get_<name>."""
+        if getter_body is None and "abstract" not in mods:
+            getter_body = A.Name(loc, "field")      # return the stored value
+        if "abstract" in mods:
+            getter_body = None
+        fd = A.FunDecl(loc, "get_" + f.name, [], type_ref, getter_body, modifiers=set(mods))
+        fd.accessor_of = f.name
+        g = self.declare_fun(fd, info)
+        if f.ty is not None and g.ret is not None and not is_cheap(f.ty) and getter_body is not None \
+                and isinstance(getter_body, A.Name) and getter_body.name == "field":
+            self.err(f"open or overriding properties must hold simple values (numbers, strings, enums); "
+                     f"'{f.name}' holds a {f.ty}", loc)
+        f.getter = g
+        info.methods[fd.name] = g
+
     def check_overrides(self, info: ClassInfo):
+        for name, f in info.fields.items():
+            parent_f = None
+            for c in info.ancestors() + info.all_interfaces():
+                if c is not info and name in c.fields:
+                    parent_f = c.fields[name]
+                    break
+            if parent_f is None:
+                continue
+            if parent_f.getter is None:
+                self.err(f"'{name}' is already a property of '{parent_f.owner.name}'", f.loc or info.decl.loc)
+            elif f.getter is None or "override" not in f.getter.modifiers:
+                self.err(f"property '{name}' hides '{parent_f.owner.name}.{name}'; add `override`", f.loc or info.decl.loc)
         for name, m in info.methods.items():
             parent_m = None
             for c in info.ancestors():
@@ -404,6 +466,8 @@ class Checker:
         if f.receiver is not None:
             this_ty = strip_ref(f.receiver)
         self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
+        if getattr(d, "accessor_of", None) and cls is not None:
+            self.ctx.accessor_field = cls.fields.get(d.accessor_of)
         self.scope = Scope(self.global_scope)
         for p in f.params:
             self.scope.define(VarInfo(p.name, p.ty, False, "param"))
@@ -630,6 +694,19 @@ class Checker:
                 self.expect_assignable(tgt.index, ot.k)
                 tgt.ty = ot.v
                 tgt.kind = "map"
+            elif isinstance(ot, ClassTy):
+                m = self.operator_method(ot, "set", s.loc, "assigning with []")
+                if m:
+                    if not m.is_mut:
+                        self.err("operator fun set changes the object; declare it `operator mut fun set`", s.loc)
+                    if s.op != "=":
+                        self.err("compound assignment through [] on a class isn't supported yet", s.loc)
+                    self.operator_call(s, m, tgt.obj, [A.Arg(tgt.index), A.Arg(s.value)], s.loc)
+                    s.op_set = True
+                    self.check_mutable_root(tgt.obj, s.loc)
+                    s.target_ty = ERROR
+                    return
+                tgt.ty = ERROR
             else:
                 if ot is not ERROR:
                     self.err(f"can't assign by index into a {ot}", tgt.loc)
@@ -666,9 +743,20 @@ class Checker:
             else:
                 self.err("can't assign to this expression", s.loc)
         base = strip_ref(tt)
+        tf = getattr(tgt, "field", None)
+        if tf is not None and tf.setter is not None and not getattr(tgt, "raw", False):
+            s.setter = tf.setter
         if s.op == "=":
             self.check_expr(s.value, base)
             self.expect_assignable(s.value, base)
+        elif isinstance(base, ClassTy):
+            m = self.operator_method(base, self.OPERATORS[s.op[0]], s.loc, f"'{s.op}'")
+            if m:
+                r = self.operator_call(s, m, s.target, [A.Arg(s.value)], s.loc)
+                if not self.assignable(r, base):
+                    self.err(f"'{m.name}' returns {r}, which can't be stored back into a {base}", s.loc)
+            else:
+                self.check_expr(s.value)
         else:
             vt = self.check_expr(s.value, base)
             op = s.op[0]
@@ -681,6 +769,10 @@ class Checker:
         s.target_ty = base
 
     def check_field_assign(self, f, loc):
+        if f.getter is not None and f.setter is None and not getattr(self.ctx, "accessor_field", None) is f:
+            if not f.stored or "override" in f.getter.modifiers or "open" in f.getter.modifiers:
+                self.err(f"property '{f.name}' is read-only (it has a getter but no setter)", loc)
+                return
         if not f.mutable:
             self.err(f"property '{f.name}' is a `val` and can't be changed", loc,
                      hint=f"declare it with `var {f.name}`")
@@ -886,6 +978,16 @@ class Checker:
         return ERROR
 
     def x_Name(self, e, expected, stmt):
+        af = getattr(self.ctx, "accessor_field", None)
+        if e.name == "field" and af is not None and not self.scope.lookup("field"):
+            if not af.stored:
+                self.err(f"property '{af.name}' has no backing field; it is computed by its getter", e.loc)
+                return ERROR
+            e.kind = "field"
+            e.field = af
+            e.raw = True
+            e.this_ty = ClassTy(af.owner)
+            return af.ty or self.field_type(af, e.loc)
         v = self.scope.lookup(e.name)
         if v:
             e.var = v
@@ -895,6 +997,7 @@ class Checker:
         if self.ctx.cls is not None:
             f = self.ctx.cls.find_field(e.name)
             if f is not None:
+                self.check_visible(f.owner, f.visibility, e.name, e.loc)
                 e.field = f
                 e.kind = "field"
                 e.this_ty = ClassTy(self.ctx.cls)
@@ -925,7 +1028,22 @@ class Checker:
         self.err(f"unknown name '{e.name}'", e.loc)
         return ERROR
 
+    def fun_visibility(self, m):
+        return next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
+
+    def check_visible(self, owner, vis, name, loc):
+        cur = self.ctx.cls if self.ctx else None
+        if vis == "private" and cur is not owner:
+            self.err(f"'{name}' is private in '{owner.name}'", loc,
+                     hint="only code inside that class can use it")
+        elif vis == "protected" and (cur is None or not cur.is_subclass_of(owner)):
+            self.err(f"'{name}' is protected in '{owner.name}'", loc,
+                     hint="only that class and its subclasses can use it")
+
     def field_type(self, f, loc):
+        if f.ty is None and f.getter is not None and not f.stored:
+            f.ty = self.fun_ret(f.getter, loc)
+            return f.ty
         if f.ty is None:
             # field declared later with an inferred type: check its initializer now
             saved = self.ctx, self.scope
@@ -962,6 +1080,12 @@ class Checker:
 
     def x_Unary(self, e, expected, stmt):
         t = strip_ref(self.check_expr(e.operand, expected))
+        if isinstance(t, ClassTy) and e.op in ("-", "!"):
+            name = "unaryMinus" if e.op == "-" else "not"
+            m = self.operator_method(t, name, e.loc, f"unary '{e.op}'")
+            if not m:
+                return ERROR
+            return self.operator_call(e, m, e.operand, [], e.loc)
         if e.op == "!":
             self.expect_type(e.operand, BOOL)
             return BOOL
@@ -990,6 +1114,13 @@ class Checker:
             return BOOL
         if op == "in":
             rt = strip_ref(self.check_expr(e.right))
+            if isinstance(rt, ClassTy) and e.left is not None:
+                m = self.operator_method(rt, "contains", e.loc, "`in`")
+                if not m:
+                    self.check_expr(e.left)
+                    return BOOL
+                self.operator_call(e, m, e.right, [A.Arg(e.left)], e.loc)
+                return BOOL
             lt = self.check_expr(e.left) if e.left is not None else None
             if rt is RANGE:
                 if lt is not None:
@@ -1005,6 +1136,22 @@ class Checker:
                 self.err(f"`in` needs a range, list, map or string, not {rt}", e.right.loc)
             return BOOL
         lt = strip_ref(self.check_expr(e.left))
+        if isinstance(lt, ClassTy) and op in self.OPERATORS:
+            m = self.operator_method(lt, self.OPERATORS[op], e.loc, f"'{op}'")
+            if not m:
+                self.check_expr(e.right)
+                return ERROR
+            return self.operator_call(e, m, e.left, [A.Arg(e.right)], e.loc)
+        if isinstance(lt, ClassTy) and op in ("<", ">", "<=", ">="):
+            m = self.operator_method(lt, "compareTo", e.loc, f"'{op}'")
+            if not m:
+                self.check_expr(e.right)
+                return BOOL
+            r = self.operator_call(e, m, e.left, [A.Arg(e.right)], e.loc)
+            if r is not INT and r is not ERROR:
+                self.err("compareTo must return an Int (negative, zero or positive)", e.loc)
+            e.op_compare = True
+            return BOOL
         rt = strip_ref(self.check_expr(e.right, lt if lt in (INT, FLOAT) else (lt if lt is not NULL else None)))
         if lt is INT and rt is FLOAT and isinstance(e.left, A.IntLit):
             e.left.as_float = True
@@ -1046,6 +1193,30 @@ class Checker:
             return ERROR
         self.err(f"unknown operator {op}", e.loc)
         return ERROR
+
+    OPERATORS = {"+": "plus", "-": "minus", "*": "times", "/": "div", "%": "rem"}
+
+    def operator_method(self, t, name, loc, what):
+        """Find `operator fun name` on class type t, or report an error."""
+        t = strip_ref(t)
+        if not isinstance(t, ClassTy):
+            return None
+        m = t.info.find_method(name)
+        if m is None or "operator" not in m.modifiers:
+            self.err(f"'{t}' doesn't support {what}; declare `operator fun {name}(...)` in the class", loc)
+            return False
+        return m
+
+    def operator_call(self, node, m, recv, args, loc):
+        """Type-check a call to operator method m and remember it on node for codegen."""
+        for a, p in zip(args, m.params):
+            if isinstance(p.ty, RefTy) and a.ref is None:
+                a.ref = "mut" if p.ty.mut else "ref"
+        self.check_args(args, m.params, loc, f"operator '{m.name}'")
+        node.op_method = m
+        node.op_recv = recv
+        node.op_resolved = self.resolve_args(args, m.params, {})
+        return self.fun_ret(m, loc)
 
     def x_RangeExpr(self, e, expected, stmt):
         self.check_expr(e.start, INT)
@@ -1388,8 +1559,7 @@ class Checker:
             if f is not None:
                 e.kind = "field"
                 e.field = f
-                if f.visibility == "private" and self.ctx.cls is not f.owner:
-                    self.err(f"'{name}' is private in '{f.owner.name}'", e.loc)
+                self.check_visible(f.owner, f.visibility, name, e.loc)
                 return f.ty or self.field_type(f, e.loc)
             if bt.info.find_method(name):
                 self.err(f"'{name}' is a method; call it with ()", e.loc)
@@ -1422,6 +1592,13 @@ class Checker:
 
     def x_Index(self, e, expected, stmt):
         ot = strip_ref(self.check_expr(e.obj))
+        if isinstance(ot, ClassTy):
+            m = self.operator_method(ot, "get", e.loc, "indexing with []")
+            if not m:
+                self.check_expr(e.index)
+                return ERROR
+            e.kind = "operator"
+            return self.operator_call(e, m, e.obj, [A.Arg(e.index)], e.loc)
         if isinstance(ot, ListTy):
             self.check_expr(e.index, INT)
             self.expect_type(e.index, INT)
@@ -1464,6 +1641,8 @@ class Checker:
             if self.ctx.cls is not None:
                 m = self.ctx.cls.find_method(c.name)
                 if m is not None:
+                    if m.owner is not None:
+                        self.check_visible(m.owner, self.fun_visibility(m), c.name, c.loc)
                     e.kind = "method"
                     e.recv = A.This(c.loc)
                     self.check_expr(e.recv)
@@ -1569,8 +1748,8 @@ class Checker:
             m = bt.info.find_method(name)
             if m is not None:
                 e.kind = "method"
-                if m.decl and "private" in m.modifiers and self.ctx.cls is not m.owner:
-                    self.err(f"'{name}' is private in '{m.owner.name}'", c.loc)
+                if m.decl and m.owner is not None:
+                    self.check_visible(m.owner, self.fun_visibility(m), name, c.loc)
                 return self.call_method(e, m, bt)
             if bt.info.find_field(name) is not None:
                 f = bt.info.find_field(name)

@@ -235,6 +235,9 @@ class FieldInfo:
     ctor_param: bool = False
     visibility: str = "public"
     loc: object = None
+    stored: bool = True             # has storage in the struct
+    getter: object = None           # FunInfo get_<name> for virtual/computed properties
+    setter: object = None           # FunInfo set_<name>
 
 
 @dataclass(eq=False)
@@ -360,6 +363,9 @@ class ClassInfo:
         for c in self.chain():
             if name in c.fields:
                 return c.fields[name]
+        for i in self.all_interfaces():
+            if name in i.fields:
+                return i.fields[name]
         return None
 
     def find_method(self, name):

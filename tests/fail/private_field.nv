@@ -1,0 +1,4 @@
+// expect: 'secret' is private in 'Base'
+open class Base { private var secret = 1 }
+class Child : Base() { fun bad(): Int = secret }
+fun main() {}

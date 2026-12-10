@@ -1,0 +1,50 @@
+// operator overloading
+data class Vec2(val x: Float, val y: Float) {
+    operator fun plus(o: Vec2): Vec2 = Vec2(x + o.x, y + o.y)
+    operator fun minus(o: Vec2): Vec2 = Vec2(x - o.x, y - o.y)
+    operator fun times(k: Float): Vec2 = Vec2(x * k, y * k)
+    operator fun unaryMinus(): Vec2 = Vec2(-x, -y)
+    fun length(): Float = sqrt(x * x + y * y)
+}
+
+data class Money(val cents: Int) {
+    operator fun plus(o: Money): Money = Money(cents + o.cents)
+    operator fun compareTo(o: Money): Int = cents - o.cents
+    override fun toString(): String = "$${cents / 100}.${(cents % 100).toString().padStart(2).replace(" ", "0")}"
+}
+
+class Grid(val w: Int, val h: Int) {
+    val cells: List<Int> = []
+    init {
+        for (i in 0 until w * h) cells.add(0)
+    }
+    operator fun get(i: Int): Int = cells[i]
+    operator mut fun set(i: Int, v: Int) { cells[i] = v }
+    operator fun contains(v: Int): Bool = cells.contains(v)
+}
+
+fun main() {
+    val a = Vec2(1.0, 2.0)
+    val b = Vec2(3.0, 4.0)
+    println(a + b)
+    println(b - a)
+    println(a * 3.0)
+    println(-a)
+    println((a + b).length())
+    var pos = Vec2(0.0, 0.0)
+    pos += Vec2(1.0, 1.0)
+    pos += Vec2(0.5, 0.5)
+    println(pos)
+
+    val price = Money(1999)
+    val tax = Money(150)
+    println(price + tax)
+    println(price > tax)
+    println(tax < price && price <= price)
+
+    var g = Grid(3, 2)
+    g[4] = 7
+    println(g[4])
+    println(7 in g)
+    println(9 in g)
+}

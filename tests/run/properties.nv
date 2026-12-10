@@ -1,0 +1,61 @@
+// properties: computed getters, setters with a backing field, open/abstract/interface properties
+interface Named {
+    val name: String
+    val greeting: String get() = "Hello, $name"      // default getter in an interface
+}
+
+abstract class Animal(override val name: String) : Named {
+    abstract val legs: Int
+    open val sound: String = "..."
+    fun describe(): String = "$name has $legs legs and says $sound"
+}
+
+class Dog(name: String) : Animal(name) {
+    override val legs: Int get() = 4
+    override val sound: String = "Woof"
+}
+
+class Bird(name: String) : Animal(name) {
+    override val legs = 2
+}
+
+class Rect(val w: Float, val h: Float) {
+    val area: Float get() = w * h                    // computed, no storage
+    val isSquare: Bool
+        get() = w == h
+}
+
+class Thermometer {
+    var celsius: Float = 0.0
+        set(value) {
+            field = if (value < -273.15) -273.15 else value
+        }
+    val fahrenheit: Float get() = celsius * 9.0 / 5.0 + 32.0
+    var readings = 0
+    mut fun record(c: Float) {
+        celsius = c                                  // goes through the setter
+        readings += 1
+    }
+}
+
+fun main() {
+    val animals: List<Animal> = [Dog("Rex"), Bird("Tweety")]
+    for (a in animals) {
+        println(a.describe())
+        println(a.greeting)
+    }
+    val r = Rect(3.0, 4.0)
+    println("area ${r.area}, square ${r.isSquare}")
+    println(Rect(2.0, 2.0).isSquare)
+
+    var t = Thermometer()
+    t.celsius = 25.0
+    println("${t.celsius} C = ${t.fahrenheit} F")
+    t.celsius = -500.0
+    println(t.celsius)
+    t.record(100.0)
+    t.celsius += 1.0
+    println("${t.celsius} after ${t.readings} reading(s)")
+    val n: Named = Dog("Fido")
+    println(n.name)
+}

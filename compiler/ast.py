@@ -276,6 +276,7 @@ class Param:
     prop: Optional[str] = None      # "val" | "var" in primary constructors
     vararg: bool = False
     visibility: str = "public"
+    modifiers: set = field(default_factory=set)   # override / open on constructor properties
 
 
 @dataclass(eq=False)
@@ -297,6 +298,8 @@ class PropDecl(Node):
     init: Optional[Expr]
     mutable: bool
     modifiers: set = field(default_factory=set)
+    getter: object = None          # Expr | Block | None
+    setter: object = None          # (param name, Block) | None
 
 
 @dataclass(eq=False)

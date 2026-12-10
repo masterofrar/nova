@@ -1,0 +1,4 @@
+// expect: 'shared' is protected in 'Base'
+open class Base { protected var shared = 2 }
+class Child : Base()
+fun main() { println(Child().shared) }
