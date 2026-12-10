@@ -1,0 +1,82 @@
+// A small shop: sealed results, nested types, enums with members, objects, sets and maps,
+// destructuring, function values, scope functions and anonymous objects working together.
+
+enum class Category(val taxRate: Float) {
+    Food(0.05), Tech(0.2), Books(0.0);
+    fun tax(price: Float): Float = price * taxRate
+}
+
+data class Item(val sku: String, val name: String, val price: Float, val category: Category)
+
+sealed class Outcome {
+    data class Added(val sku: String, val qty: Int) : Outcome()
+    data class Rejected(val reason: String) : Outcome()
+    object Empty : Outcome()
+}
+
+interface Discount { fun apply(total: Float): Float }
+
+object Catalog {
+    val items = mapOf(
+        "A1" to Item("A1", "Apple", 0.5, Category.Food),
+        "T9" to Item("T9", "Headphones", 80.0, Category.Tech),
+        "B7" to Item("B7", "Kotlin Book", 30.0, Category.Books)
+    )
+    fun find(sku: String): Item? = items.get(sku)
+}
+
+class Cart(val owner: String) {
+    var lines = Map<String, Int>()
+    var log: List<(String) -> Unit> = []
+
+    mut fun onEvent(listener: (String) -> Unit) { log.add(listener) }
+
+    mut fun add(sku: String, qty: Int): Outcome {
+        val item = Catalog.find(sku) ?: return Outcome.Rejected("unknown item $sku")
+        if (qty <= 0) return Outcome.Rejected("quantity must be positive")
+        lines[sku] = lines.getOrDefault(sku, 0) + qty
+        for (l in log) l("added $qty x ${item.name}")
+        return Outcome.Added(sku, qty)
+    }
+
+    fun total(discount: Discount): Float {
+        var sum = 0.0
+        for ((sku, qty) in lines) {
+            val item = Catalog.find(sku)
+            if (item != null) sum += (item.price + item.category.tax(item.price)) * qty.toFloat()
+        }
+        return discount.apply(sum)
+    }
+}
+
+fun report(o: ref Outcome): String = when (o) {
+    is Outcome.Added -> "ok: ${o.qty} x ${o.sku}"
+    is Outcome.Rejected -> "rejected: ${o.reason}"
+    else -> "nothing"
+}
+
+fun main() {
+    var cart = Cart("lina").apply {
+        onEvent { msg -> println("  [event] $msg") }
+    }
+    val attempts = ["A1" to 6, "T9" to 1, "Z0" to 2, "B7" to 0, "B7" to 2]
+    for ((sku, qty) in attempts) {
+        val r = cart.add(sku, qty)
+        println(report(ref r))
+    }
+
+    val percent = 10.0
+    val tenOff = object : Discount {
+        override fun apply(total: Float): Float = total * (1.0 - percent / 100.0)
+    }
+    println("total with ${percent.roundToInt()}% off: ${cart.total(tenOff).roundToInt()}")
+
+    val categories = cart.lines.keys.mapNotNull { Catalog.find(it)?.category }.toSet()
+    println("categories: $categories")
+    val (cheap, pricey) = Catalog.items.values.partition { it.price < 50.0 }
+    println("cheap: ${cheap.map { it.name }}, pricey: ${pricey.map { it.name }}")
+    println(buildString {
+        append("receipt for ${cart.owner}: ")
+        append(cart.lines.entries.joinToString(", ") { "${it.key}x${it.value}" })
+    })
+}

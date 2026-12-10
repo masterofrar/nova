@@ -1721,6 +1721,9 @@ class Gen:
             return f"(|{', '.join(ps)}| ({self.var_code(fv)})({', '.join(args)}))"
         return f"{{ let __f = {self.gen(v)}; move |{', '.join(ps)}| (__f)({', '.join(args)}) }}"
 
+    def g_JumpExpr(self, e, mode):
+        return self.block_expr(A.Block(e.loc, [e.stmt]), None)
+
     def g_ObjectExpr(self, e, mode):
         vals = []
         for n, v, t in e.caps:

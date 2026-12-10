@@ -76,7 +76,7 @@
           }
         },
         {
-          "match": "\\b(class|interface|union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(class|interface|union|object|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.class.nova" },
             "2": { "name": "entity.name.type.class.nova" }
@@ -102,8 +102,8 @@
     "keywords": {
       "patterns": [
         { "name": "keyword.control.nova", "match": "\\b(if|else|when|while|for|do|in|return|break|continue|is|as|until|downTo|step|select)\\b" },
-        { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set)\\b" },
-        { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import)\\b" },
+        { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set|value|infix|const|constructor|out)\\b" },
+        { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import|typealias)\\b" },
         { "name": "constant.language.nova", "match": "\\b(true|false|null)\\b" },
         { "name": "variable.language.nova", "match": "\\b(this|super|it|field)\\b" },
         { "name": "keyword.other.concurrency.nova", "match": "\\b(spawn|taskScope|parFor|await)\\b" }
@@ -111,13 +111,13 @@
     },
     "types": {
       "patterns": [
-        { "name": "support.type.builtin.nova", "match": "\\b(Int|Float|Bool|Char|String|Unit|Nothing|List|Map|Result|Shared|Channel|Task|Thread|AtomicInt|IntRange)\\b" },
+        { "name": "support.type.builtin.nova", "match": "\\b(Int|Float|Bool|Char|String|Unit|Nothing|Any|List|Map|Set|Pair|Triple|Result|Shared|Channel|Task|Thread|AtomicInt|IntRange|StringBuilder)\\b" },
         { "name": "entity.name.type.nova", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
       ]
     },
     "calls": {
       "patterns": [
-        { "name": "support.function.builtin.nova", "match": "\\b(println|print|readLine|panic|assert|maxOf|minOf|abs|sqrt|listOf|mutableListOf|emptyList|repeat|sleep|cpuCount|Ok|Err)\\b(?=\\s*[({])" },
+        { "name": "support.function.builtin.nova", "match": "\\b(println|print|readLine|panic|assert|maxOf|minOf|abs|sqrt|listOf|mutableListOf|emptyList|setOf|mutableSetOf|emptySet|mapOf|mutableMapOf|emptyMap|repeat|sleep|cpuCount|buildString|with|compareBy|compareByDescending|Ok|Err)\\b(?=\\s*[({])" },
         { "name": "entity.name.function.call.nova", "match": "\\b[a-z_][A-Za-z0-9_]*\\b(?=\\s*(\\(|\\{))" }
       ]
     },

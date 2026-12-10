@@ -12,15 +12,18 @@ const KEYWORDS = [
   "fun", "val", "var", "class", "interface", "enum", "union", "data", "open", "abstract", "override",
   "sealed", "if", "else", "when", "while", "for", "do", "in", "return", "break", "continue", "true",
   "false", "null", "is", "as", "this", "super", "init", "import", "private", "protected", "internal",
-  "public", "ref", "mut", "operator", "async", "companion", "until", "downTo", "step",
+  "public", "ref", "mut", "operator", "async", "companion", "until", "downTo", "step", "object",
+  "value", "infix", "const", "constructor", "typealias",
 ];
 const BUILTINS = [
   "println", "print", "readLine", "panic", "assert", "maxOf", "minOf", "abs", "sqrt", "listOf",
   "mutableListOf", "emptyList", "repeat", "sleep", "cpuCount", "spawn", "taskScope", "parFor",
-  "select", "Ok", "Err", "Shared", "Channel", "AtomicInt", "Map",
+  "select", "Ok", "Err", "Shared", "Channel", "AtomicInt", "Map", "setOf", "mutableSetOf",
+  "emptySet", "mapOf", "mutableMapOf", "emptyMap", "buildString", "with", "compareBy",
+  "compareByDescending", "StringBuilder", "Pair", "Triple",
 ];
-const TYPES = ["Int", "Float", "Bool", "Char", "String", "Unit", "List", "Map", "Result", "Shared",
-  "Channel", "Task", "Thread", "AtomicInt", "IntRange"];
+const TYPES = ["Int", "Float", "Bool", "Char", "String", "Unit", "Any", "List", "Map", "Set", "Pair",
+  "Triple", "Result", "Shared", "Channel", "Task", "Thread", "AtomicInt", "IntRange", "StringBuilder"];
 
 let diagnostics;
 let statusItem;

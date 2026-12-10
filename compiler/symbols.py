@@ -27,7 +27,7 @@ def class_sig(info):
 
 
 def loc_of(x):
-    if x is None:
+    if x is None or getattr(x, "file", None) == "<prelude>":
         return None
     return {"line": x.line, "col": x.col}
 

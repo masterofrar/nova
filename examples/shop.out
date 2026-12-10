@@ -1,0 +1,12 @@
+  [event] added 6 x Apple
+ok: 6 x A1
+  [event] added 1 x Headphones
+ok: 1 x T9
+rejected: unknown item Z0
+rejected: quantity must be positive
+  [event] added 2 x Kotlin Book
+ok: 2 x B7
+total with 10% off: 143
+categories: [Food, Tech, Books]
+cheap: [Apple, Kotlin Book], pricey: [Headphones]
+receipt for lina: A1x6, T9x1, B7x2

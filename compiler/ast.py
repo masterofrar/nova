@@ -380,3 +380,8 @@ class TypeAlias(Node):
 @dataclass(eq=False)
 class ObjectExpr(Expr):
     decl: "ClassDecl"
+
+
+@dataclass(eq=False)
+class JumpExpr(Expr):
+    stmt: "Stmt"                    # return / break / continue used as an expression

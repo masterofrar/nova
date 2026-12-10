@@ -2527,6 +2527,10 @@ class Checker:
     def x_BlockExpr(self, e, expected, stmt):
         return self.check_block(e.block, value_needed=True, expected=expected)
 
+    def x_JumpExpr(self, e, expected, stmt):
+        self.check_stmt(e.stmt)
+        return NOTHING
+
     def x_ObjectExpr(self, e, expected, stmt):
         info = self.classes.get(e.decl.name)
         if info is None:

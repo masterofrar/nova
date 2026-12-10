@@ -54,7 +54,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.1.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.2.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -202,6 +202,59 @@ class Stack<T> {
     mut fun pop(): T? = if (items.isEmpty()) null else items.removeLast()
 }
 class Node<T>(val value: T, var next: Node<T>?)     // stored indirectly, automatically
+
+// generic interfaces and open/abstract generic classes, with bounds
+interface Repository<T> { fun all(): List<T>; fun count(): Int = all().size }
+fun <T: Comparable> maxOf3(a: T, b: T, c: T): T = ...
+```
+
+More object-oriented features:
+
+```kotlin
+// enums with properties and methods
+enum class Planet(val mass: Float, val radius: Float) {
+    Earth(5.976e24, 6.37814e6),
+    Jupiter(1.9e27, 7.1492e7);
+    fun gravity(): Float = 6.67e-11 * mass / (radius * radius)
+}
+Planet.entries; Planet.valueOf("Earth"); Planet.Earth.name; Planet.Earth.ordinal
+
+object Config { val appName = "Demo"; var launches = 0 }    // singleton
+value class Meters(val v: Float)                              // a cheap wrapper type
+
+// secondary constructors
+class Temp(val celsius: Float) {
+    constructor(fahrenheit: Int) : this((fahrenheit.toFloat() - 32.0) * 5.0 / 9.0)
+}
+
+// nested classes and sealed hierarchies
+sealed class Shape {
+    data class Circle(val r: Float) : Shape()
+    data class Rect(val w: Float, val h: Float) : Shape()
+    object Empty : Shape()
+}
+when (s) { is Shape.Circle -> ...; is Shape.Rect -> ...; else -> ... }
+
+// anonymous objects (they keep copies of the local values they use)
+val greeter = object : Greeter { override fun name(): String = prefix }
+
+// super<I> picks between interface defaults with the same name
+override fun hi(): String = super<A>.hi() + super<B>.hi()
+
+// Any holds a value of any type; `is`, `as`, `as?` and `when` look inside
+fun describe(x: Any): String = when (x) { is Int -> "int"; is String -> "text"; else -> "?" }
+
+// scope functions and builders
+val cfg = Config().apply { host = "example.com"; port = 8080 }
+val n = cfg.run { port + 1 }
+with(cfg) { println(host) }
+val text = buildString { append("a"); appendLine("b") }
+
+// extension properties, infix functions, type aliases, constants
+val Point.length: Float get() = sqrt(x * x + y * y)
+infix fun Vec2.dot(o: Vec2): Float = x * o.x + y * o.y
+typealias Handler = (String) -> Unit
+const val MAX = 10
 ```
 
 ### Ownership and borrowing
@@ -248,7 +301,30 @@ println(scores["ann"] ?: 0)
 
 fun <T> firstOr(xs: ref List<T>, fallback: T): T = if (xs.isEmpty()) fallback else xs[0].copy()
 fun String.shout(): String = uppercase() + "!"          // extension function
+
+// pairs, destructuring, maps and sets
+val p = 3 to "three"                          // Pair(3, "three"); also Triple
+val (q, r) = divmod(17, 5)                    // data classes, pairs and lists destructure
+for ((name, age) in ages) println("$name is $age")
+val prices = mapOf("apple" to 1.5, "pear" to 2.0)
+val seen = mutableSetOf<String>()             // Set: add, remove, in, union, intersect, subtract
+nums.fold(0) { acc, x -> acc + x }; nums.partition { it > 2 }; nums.zip(names)
+nums.chunked(2); nums.windowed(3); lists.flatten(); words.flatMap { it.toList() }
+people.sortedWith(compareBy({ it.age }, { it.name }))
+
+// functions are values: store them, return them, pass them around
+class Button(val label: String, val onClick: () -> Unit)
+fun adder(n: Int): (Int) -> Int = { x -> x + n }
+val ops = [::square, adder(5)]                // ::name refers to a function
+fun main() {
+    fun fib(n: Int): Int = if (n < 2) n else fib(n - 1) + fib(n - 2)   // local function
+}
 ```
+
+A function stored in a property, list or map is shared and can be sent to other threads,
+so it can't change local variables from outside it (use an `AtomicInt` or a `Shared` for
+that state). A lambda that does change a local stays a plain local closure: you can call it
+and pass it to a function, but not store it.
 
 ### Concurrency
 
@@ -317,14 +393,14 @@ Inheritance is lowered to Rust in four steps:
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  codegen.py  driver.py
 runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers, concurrency (conc.rs)
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime errors)
-examples/   hello, shapes, bank, inventory, library (object-oriented features), pipeline (concurrency)
+examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency)
 ```
 
 ## Roadmap
 
 | Stage | Contents | Status |
 |---|---|---|
-| 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums, unions, sealed, lambdas, collections, generic functions and classes, extensions, Result, properties, operators, static members, overloading, visibility | **done** |
+| 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums with members, unions, sealed and nested classes, objects, anonymous objects, value classes, secondary constructors, Any, lambdas and function values, local functions, collections (List, Map, Set, Pair), destructuring, generics with bounds, extensions, Result, properties, operators, infix functions, scope functions, static members, overloading, visibility | **done** |
 | 2. Safety | full ownership checker, `Rc`/`Weak`, `deinit`, `defer`, `unsafe`, C interop | started: moves, loop moves, borrow mutability |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
@@ -340,12 +416,13 @@ examples/   hello, shapes, bank, inventory, library (object-oriented features), 
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 
-- Generic classes are final: they can't be open or abstract or extend another class
-  (they can implement interfaces). Their type parameters can't have bounds yet.
-- Overloaded methods can't be open, abstract or override.
 - Open, abstract and overriding properties must be `val`. Overriding properties that hold
   objects return a copy.
-- Local `fun` declarations are not supported; use a lambda (`val f = { x: Int -> x * 2 }`).
+- Local functions can't use the enclosing function's variables (pass them as parameters),
+  and anonymous objects keep copies of the local values they use.
+- Not supported: `lateinit`, enum constants with their own bodies, `inner` classes,
+  declaration-site variance (`out`/`in` are accepted and ignored), `equals`/`hashCode`
+  overrides (data classes get them automatically).
 - Inside a lambda, `return` is not allowed; the last expression is the lambda's result.
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.
 - Error messages for rare cases come from the Rust backend, labelled as such.

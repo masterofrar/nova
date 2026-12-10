@@ -140,6 +140,9 @@ class Ownership:
             return
         if isinstance(e, (A.IntLit, A.FloatLit, A.BoolLit, A.CharLit, A.StrLit, A.NullLit, A.This, A.Super)):
             return
+        if isinstance(e, A.JumpExpr):
+            self.stmt(e.stmt, st.copy())     # control leaves here: its moves don't flow on
+            return
         if isinstance(e, A.Template):
             for p in e.parts:
                 if not isinstance(p, str):

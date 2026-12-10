@@ -1094,6 +1094,13 @@ class Parser:
             if v == "this":
                 self.next()
                 return A.This(t.loc)
+            if v in ("return", "break", "continue"):
+                # `x ?: return`, `?: break`: a jump used as a value
+                saved_depth = self.nl_depth
+                self.nl_depth = saved_depth + [0]
+                st = self.parse_stmt()
+                self.nl_depth = saved_depth
+                return A.JumpExpr(t.loc, st)
             if v == "object" and self.peek(1).is_sym(":"):
                 # anonymous object:  object : Greeter { override fun greet() = ... }
                 self.next()
