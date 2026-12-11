@@ -451,7 +451,7 @@ class Gen:
     def gen_class(self, info: ClassInfo):
         name = info.name
         derives = "Clone"
-        eq_class = info.is_data or "value" in info.modifiers
+        eq_class = (info.is_data or "value" in info.modifiers) and self.c.class_eq_ok(info)
         manual_eq = eq_class and info.base is not None    # compare only its own properties (like Kotlin)
         if eq_class and not manual_eq:
             derives += ", PartialEq"

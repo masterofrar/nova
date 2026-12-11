@@ -375,3 +375,4 @@ impl NAtomicBool {
     }
 }
 impl Show for NAtomicBool { fn show(&self) -> String { self.get().to_string() } }
+impl PartialEq for NAtomicBool { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }

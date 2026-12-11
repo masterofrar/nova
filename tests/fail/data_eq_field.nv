@@ -1,0 +1,4 @@
+// expect: its property 'r' is a R, which can't be compared
+class R(val n: String)
+data class W(val r: R)
+fun main() { println(W(R("a")) == W(R("a"))) }

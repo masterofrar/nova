@@ -335,9 +335,10 @@ impl NAny {
     pub fn eq_val<T: PartialEq + 'static>(&self, v: &T) -> bool { self.get::<T>().map_or(false, |x| x == v) }
 }
 impl Show for NAny { fn show(&self) -> String { self.0.show() } }
+impl PartialEq for NAny { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
 
 /// Kotlin-style StringBuilder.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct NStrBuf(String);
 impl NStrBuf {
     pub fn new() -> Self { NStrBuf(String::new()) }

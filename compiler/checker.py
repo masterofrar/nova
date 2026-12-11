@@ -674,14 +674,41 @@ class Checker:
                 return True
             return isinstance(t, ClassTy) and self.has_compare(t.info)
         if bound is EQUATABLE:
-            if is_cheap(t) or isinstance(t, EnumTy):
-                return True
-            if isinstance(t, ClassTy):
-                return t.info.is_data or "value" in t.info.modifiers or self.has_compare(t.info)
-            if isinstance(t, (ListTy, NullableTy)):
-                return self.satisfies(t.elem if isinstance(t, ListTy) else t.inner, EQUATABLE)
-            return False
+            return self.type_eq_ok(t)
         return self.assignable(t, bound)
+
+    def type_eq_ok(self, t):
+        """Can values of t be compared with `==`?"""
+        t = strip_ref(t)
+        if isinstance(t, ClassTy):
+            if self.has_compare(t.info):
+                return True
+            return (t.info.is_data or "value" in t.info.modifiers) and self.class_eq_ok(t.info) \
+                and all(self.type_eq_ok(a) for a in t.args)
+        if isinstance(t, ListTy):
+            return self.type_eq_ok(t.elem)
+        if isinstance(t, NullableTy):
+            return self.type_eq_ok(t.inner)
+        if isinstance(t, MapTy):
+            return self.type_eq_ok(t.v)
+        if isinstance(t, TVar):
+            return self.satisfies(t, EQUATABLE) if t.bound is not None else True
+        if isinstance(t, UnionTy):
+            return False
+        return True
+
+    def class_eq_ok(self, info):
+        """Data/value class whose properties can all be compared (so `==` can be generated)."""
+        if getattr(info, "eq_ok", None) is None:
+            info.eq_ok = True            # assume while checking (recursive types)
+            ok = True
+            for f in info.fields.values():
+                if f.stored and f.ty is not None and not isinstance(f.ty, TVar) and not self.type_eq_ok(f.ty):
+                    ok = False
+                    info.eq_bad = f
+                    break
+            info.eq_ok = ok
+        return info.eq_ok
 
     def has_compare(self, info):
         m = info.find_method("compareTo")
@@ -2439,6 +2466,12 @@ class Checker:
                 if isinstance(tt, ClassTy) and not (tt.info.is_data or "value" in tt.info.modifiers or self.has_compare(tt.info)):
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
                     break
+                if isinstance(tt, ClassTy) and not self.type_eq_ok(tt):
+                    bad = getattr(tt.info, "eq_bad", None)
+                    why = f": its property '{bad.name}' is a {bad.ty}, which can't be compared" if bad else ""
+                    self.err(f"values of {tt} can't be compared with `==`{why}", e.loc,
+                             hint="compare the properties you care about instead")
+                    break
             return BOOL
         if op in ("<", ">", "<=", ">="):
             if isinstance(lt, TVar) and lt == rt:
@@ -2944,10 +2977,8 @@ class Checker:
                 if v is not None and v not in inside and v in outer and v.kind != "global":
                     probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
                                   "keep shared state in an AtomicInt or a Shared"))
-            elif isinstance(n, A.Call) and getattr(n, "builtin", None) in ("add", "put", "set", "insert", "removeAt",
-                                                                            "clear", "remove", "addAll") \
-                    and isinstance(strip_ref(getattr(getattr(n, "recv", None), "ty", None)), (ListTy, MapTy)):
-                v = root_var(getattr(n, "recv", None))
+            elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False):
+                v = root_var(n.recv)
                 if v is not None and v not in inside and v in outer and v.kind != "global":
                     probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
                                   "keep shared state in a Shared"))

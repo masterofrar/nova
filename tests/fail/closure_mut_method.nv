@@ -1,0 +1,3 @@
+// expect: the lambda 'f' changes it and is used again later
+class C(var v: Int) { mut fun inc() { v += 1 } }
+fun main() { var c = C(1); val f = { c.inc() }; f(); println(c.v); f() }
