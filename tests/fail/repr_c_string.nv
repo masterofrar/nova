@@ -1,0 +1,4 @@
+// expect: has no C layout
+@repr(C)
+class P(val name: String)
+fun main() { println(P("a").name) }

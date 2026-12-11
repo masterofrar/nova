@@ -1,0 +1,58 @@
+// C interop: extern "C" functions from the C library, C strings, raw pointers, unsafe, @repr(C), sizeOf
+@repr(C)
+class Point(var x: Int32, var y: Int32)
+
+extern "C" fun strlen(s: CStr): UInt64
+extern "C" fun abs(n: Int32): Int32
+extern "C" fun atoi(s: CStr): Int32
+extern "C" fun getenv(name: CStr): CStr
+extern "C" fun malloc(size: UInt64): Ptr<Int32>
+extern "C" fun free(p: Ptr<Int32>)
+
+unsafe fun sumAll(p: Ptr<Int32>, n: Int): Int {
+    var total = 0
+    for (i in 0 until n) total += p[i].toInt()
+    return total
+}
+
+fun main() {
+    val n = unsafe { strlen("hello, nova") }
+    println("strlen = $n")
+    println(unsafe { abs(-42) })
+    val parsed: Int32 = unsafe { atoi("1234") }
+    println(parsed.toInt() + 1)
+    println(unsafe { getenv("NOVA_SURELY_UNSET_VAR") } ?: "not set")
+
+    var x: Int32 = 10
+    val px = addressOf(x)
+    unsafe { px.write(px.read() + 5) }
+    println(x)
+
+    val count = 4
+    val buf = unsafe { malloc((count * sizeOf<Int32>()).toUInt64()) }
+    println(buf.isNull())
+    unsafe {
+        for (i in 0 until count) buf[i] = (i * 10).toInt32()
+        println(sumAll(buf, count))
+        free(buf)
+    }
+    println("sizeOf<Point> = ${sizeOf<Point>()}, alignOf<Int32> = ${alignOf<Int32>()}")
+    var p = Point(1, 2)
+    val pp = addressOf(p)
+    unsafe {
+        val q = pp.read()
+        println(q.x + q.y)
+    }
+    val big: UInt8 = 250
+    println(big + 5)
+    println(nullPtr<Int32>().isNull())
+    var counter: Int64 = 7
+    val pc = addressOf(counter)
+    unsafe {
+        asm("nop")
+        pc.writeVolatile(pc.readVolatile() * 6)
+        val bytes = pc.cast<UInt8>()
+        println(bytes.isNull())
+    }
+    println(counter)
+}

@@ -177,6 +177,19 @@ class Parser:
                 self.next()
                 mods.add(t.value)
                 continue
+            if t.kind == "IDENT" and t.value == "extern" and self.peek(1).kind == "STRING":
+                self.next()
+                abi = self.next()
+                if abi.value not in ("C", "system"):
+                    self.error('only extern "C" and extern "system" are supported', abi)
+                mods.add("extern")
+                mods.add("abi:" + abi.value)
+                continue
+            if t.kind == "IDENT" and t.value == "unsafe" and (self.peek(1).is_kw("fun") or self.peek(1).kind in ("KEYWORD", "IDENT")) \
+                    and not self.peek(1).is_sym("{"):
+                self.next()
+                mods.add("unsafe")
+                continue
             if t.kind == "IDENT" and t.value in ("async", "operator", "infix", "consume"):
                 nxt = self.peek(1)
                 if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
@@ -967,7 +980,7 @@ class Parser:
                 self.next()
                 e = A.Try(t.loc, e)
                 continue
-            if t.is_sym("<") and self.raw() is t and not t.space_before and isinstance(e, A.Name) and self.looks_like_type_args():
+            if t.is_sym("<") and self.raw() is t and not t.space_before and isinstance(e, (A.Name, A.Member)) and self.looks_like_type_args():
                 # explicit type args: foo<Int>(...)
                 self.next()
                 targs = []
@@ -1056,6 +1069,9 @@ class Parser:
     def parse_primary(self):
         t = self.peek()
         k = t.kind
+        if k == "IDENT" and t.value == "unsafe" and self.peek(1).is_sym("{"):
+            self.next()
+            return A.UnsafeBlock(t.loc, self.parse_block())
         if t.is_sym("::"):
             self.next()
             return A.FunRef(t.loc, self.expect_ident("a function name after ::").value)

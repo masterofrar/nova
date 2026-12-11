@@ -182,6 +182,28 @@ class ConcTy(Ty):
 
 
 ATOMIC = Prim("AtomicInt")
+# C interop: fixed-size numbers, C strings and raw pointers
+INT8, INT16, INT32 = Prim("Int8"), Prim("Int16"), Prim("Int32")
+UINT8, UINT16, UINT32, UINT64 = Prim("UInt8"), Prim("UInt16"), Prim("UInt32"), Prim("UInt64")
+FLOAT32 = Prim("Float32")
+CSTR = Prim("CStr")
+CNUMS = {INT8: "i8", INT16: "i16", INT32: "i32", UINT8: "u8", UINT16: "u16", UINT32: "u32", UINT64: "u64",
+         FLOAT32: "f32"}
+CINTS = {t for t in CNUMS if t is not FLOAT32}
+
+
+class PtrTy(Ty):
+    """Ptr<T>: a raw pointer. Making and comparing one is safe; using it needs `unsafe`."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def key(self):
+        return ("ptr", self.inner.key())
+
+    def __str__(self):
+        return f"Ptr<{self.inner}>"
+
 ABOOL = Prim("AtomicBool")
 COMPARABLE = Prim("Comparable")   # bound only: values can be ordered with < > and sorted
 EQUATABLE = Prim("Equatable")     # bound only: values can be compared with ==
@@ -228,7 +250,7 @@ def nullable(t):
 def is_copy(t):
     """Rust `Copy` types: reading them never moves."""
     t = strip_ref(t)
-    if t in (INT, FLOAT, BOOL, CHAR, UNIT, NOTHING):
+    if t in (INT, FLOAT, BOOL, CHAR, UNIT, NOTHING) or t in CNUMS or isinstance(t, PtrTy):
         return True
     if isinstance(t, EnumTy):
         return True
@@ -466,3 +488,8 @@ def common_ancestor(a: ClassInfo, b: ClassInfo):
         if b.is_subclass_of(i):
             return i
     return None
+
+
+PRIMS.update({"Int8": INT8, "Int16": INT16, "Int32": INT32, "Int64": INT, "UInt8": UINT8, "UInt16": UINT16,
+              "UInt32": UINT32, "UInt64": UINT64, "Float32": FLOAT32, "Float64": FLOAT, "Byte": INT8,
+              "Short": INT16, "UByte": UINT8, "UShort": UINT16, "UInt": UINT32, "ULong": UINT64, "CStr": CSTR})

@@ -23,6 +23,9 @@ usage:
   nova run <file.nv> [args...]     compile and run
   nova build <file.nv> [-o out] [--release]
                                    compile to a native executable
+  nova build <file.nv> --lib [--release]
+                                   compile the @export functions into a C library
+                                   (shared + static) and write a C header <name>.h
   nova check <file.nv> [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
@@ -39,7 +42,7 @@ def fail(errors):
     sys.exit(1)
 
 
-def front_end(path):
+def front_end(path, lib=False):
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
@@ -50,7 +53,9 @@ def front_end(path):
     register_source(name, src)
     try:
         prog = parse(src, name)
-        checker = Checker(prog).run()
+        checker = Checker(prog)
+        checker.lib_mode = lib
+        checker.run()
     except NovaErrors as es:
         fail(sorted(es.errors, key=lambda e: (e.loc.line, e.loc.col) if e.loc else (0, 0)))
     except NovaError as e:
@@ -101,9 +106,12 @@ def crate_dir(path):
     return os.path.join(BUILD_ROOT, "crates", f"{stem}_{h}"), f"nv_{stem}"
 
 
-def write_crate(path, rust, release):
+def write_crate(path, rust, release, lib=False):
     d, pkg = crate_dir(path)
+    if lib:
+        d, pkg = d + "_lib", pkg + "_lib"
     os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    lib_section = '[lib]\ncrate-type = ["cdylib", "staticlib"]\npath = "src/lib.rs"\n' if lib else ""
     toml = f"""[package]
 name = "{pkg}"
 version = "0.1.0"
@@ -112,6 +120,7 @@ edition = "2024"
 [dependencies]
 nova_rt = {{ path = {json.dumps(RUNTIME)} }}
 
+{lib_section}
 [profile.dev]
 debug = false
 opt-level = 0
@@ -123,7 +132,7 @@ opt-level = 3
     if not os.path.exists(tp) or open(tp).read() != toml:
         with open(tp, "w") as f:
             f.write(toml)
-    mp = os.path.join(d, "src", "main.rs")
+    mp = os.path.join(d, "src", "lib.rs" if lib else "main.rs")
     if not os.path.exists(mp) or open(mp).read() != rust:
         with open(mp, "w") as f:
             f.write(rust)
@@ -183,9 +192,9 @@ def find_cargo():
     sys.exit(1)
 
 
-def cargo_build(path, rust, release=False, quiet=True):
+def cargo_build(path, rust, release=False, quiet=True, lib=False):
     cargo = find_cargo()
-    d, pkg = write_crate(path, rust, release)
+    d, pkg = write_crate(path, rust, release, lib)
     target = os.path.join(BUILD_ROOT, "target")
     cmd = [cargo, "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release:
@@ -230,7 +239,10 @@ def cargo_build(path, rust, release=False, quiet=True):
             print("nova: the Rust build failed (see above)", file=sys.stderr)
             sys.exit(1)
         fail(errors)
-    exe = os.path.join(target, "release" if release else "debug", pkg + (".exe" if os.name == "nt" else ""))
+    outdir = os.path.join(target, "release" if release else "debug")
+    if lib:
+        return outdir, pkg
+    exe = os.path.join(outdir, pkg + (".exe" if os.name == "nt" else ""))
     return exe
 
 
@@ -278,6 +290,26 @@ def main(argv=None):
         args = [a for a in argv if a != "--release"]
         p = subprocess.run([exe] + args)
         return p.returncode
+    if cmd == "build" and "--lib" in argv:
+        release = "--release" in argv
+        checker, _ = front_end(path, lib=True)
+        rust = generate(checker)
+        outdir, pkg = cargo_build(path, rust, release, lib=True)
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
+        made = []
+        for fn in os.listdir(outdir):
+            base, ext = os.path.splitext(fn)
+            if base in (pkg, "lib" + pkg) or fn in (pkg + ".dll.lib",):
+                if ext in (".so", ".dylib", ".dll", ".a", ".lib") or fn.endswith(".dll.lib"):
+                    new = fn.replace(pkg, stem)
+                    shutil.copy2(os.path.join(outdir, fn), new)
+                    made.append(new)
+        from .cheader import c_header
+        with open(stem + ".h", "w", encoding="utf-8") as f:
+            f.write(c_header(checker, stem))
+        made.append(stem + ".h")
+        print("built " + ", ".join(sorted(made)))
+        return 0
     if cmd == "build":
         release = "--release" in argv
         out = None

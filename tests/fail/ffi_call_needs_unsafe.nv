@@ -1,0 +1,3 @@
+// expect: calling the C function 'abs' is unsafe
+extern "C" fun abs(n: Int32): Int32
+fun main() { println(abs(-1)) }

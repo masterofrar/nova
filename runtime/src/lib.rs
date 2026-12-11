@@ -101,6 +101,9 @@ pub trait Show {
 pub fn show<T: Show + ?Sized>(v: &T) -> String { v.show() }
 
 impl Show for i64 { fn show(&self) -> String { self.to_string() } }
+macro_rules! show_num { ($($t:ty),*) => { $(impl Show for $t { fn show(&self) -> String { self.to_string() } })* } }
+show_num!(i8, i16, u16, u32, u64);
+impl Show for f32 { fn show(&self) -> String { (*self as f64).show() } }
 impl Show for i32 { fn show(&self) -> String { self.to_string() } }
 impl Show for u8 { fn show(&self) -> String { self.to_string() } }
 impl Show for bool { fn show(&self) -> String { self.to_string() } }
@@ -494,4 +497,57 @@ impl Str {
     pub fn pad_start(&self, n: i64) -> Str { let k = (n.max(0) as usize).saturating_sub(self.0.chars().count()); Str::from(format!("{}{}", " ".repeat(k), self.0)) }
     pub fn pad_end(&self, n: i64) -> Str { let k = (n.max(0) as usize).saturating_sub(self.0.chars().count()); Str::from(format!("{}{}", self.0, " ".repeat(k))) }
     pub fn is_blank(&self) -> bool { self.0.trim().is_empty() }
+}
+
+
+// ---------------------------------------------------------------- C interop and raw pointers
+
+/// Nova `Ptr<T>`: a raw pointer (`*mut T` with the same layout). Creating, copying and comparing it
+/// is safe; reading, writing and moving it need `unsafe` in Nova.
+#[repr(transparent)]
+pub struct NPtr<T>(pub *mut T);
+impl<T> Clone for NPtr<T> { fn clone(&self) -> Self { *self } }
+impl<T> Copy for NPtr<T> {}
+unsafe impl<T> Send for NPtr<T> {}
+unsafe impl<T> Sync for NPtr<T> {}
+impl<T> PartialEq for NPtr<T> { fn eq(&self, o: &Self) -> bool { self.0 == o.0 } }
+impl<T> Show for NPtr<T> { fn show(&self) -> String { format!("Ptr({:p})", self.0) } }
+impl<T> NPtr<T> {
+    pub fn null() -> Self { NPtr(std::ptr::null_mut()) }
+    pub fn of(r: &mut T) -> Self { NPtr(r as *mut T) }
+    pub fn is_null(&self) -> bool { self.0.is_null() }
+    pub fn address(&self) -> i64 { self.0 as usize as i64 }
+    pub unsafe fn read(&self) -> T where T: Clone { unsafe { (*self.0).clone() } }
+    pub unsafe fn write(&self, v: T) { unsafe { std::ptr::write(self.0, v) } }
+    pub unsafe fn get(&self, i: i64) -> T where T: Clone { unsafe { (*self.0.offset(i as isize)).clone() } }
+    pub unsafe fn set(&self, i: i64, v: T) { unsafe { std::ptr::write(self.0.offset(i as isize), v) } }
+    pub unsafe fn offset(&self, i: i64) -> Self { unsafe { NPtr(self.0.offset(i as isize)) } }
+    pub unsafe fn read_volatile(&self) -> T { unsafe { std::ptr::read_volatile(self.0) } }
+    pub unsafe fn write_volatile(&self, v: T) { unsafe { std::ptr::write_volatile(self.0, v) } }
+    pub fn cast<U>(&self) -> NPtr<U> { NPtr(self.0 as *mut U) }
+}
+
+/// A Nova String turned into a C string for one call.
+pub struct NCStr(std::ffi::CString);
+impl NCStr {
+    pub fn new(s: &Str) -> Self {
+        NCStr(std::ffi::CString::new(s.as_str().replace('\0', "")).unwrap())
+    }
+    pub fn ptr(&self) -> *const std::ffi::c_char { self.0.as_ptr() }
+}
+
+/// A C string returned by a C function, copied into a Nova String (null stays null).
+pub unsafe fn cstr_to_str(p: *const std::ffi::c_char) -> Option<Str> {
+    if p.is_null() { None } else { Some(Str::from(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())) }
+}
+
+/// A C string given to an exported Nova function (null becomes "").
+pub unsafe fn cstr_arg(p: *const std::ffi::c_char) -> Str {
+    unsafe { cstr_to_str(p) }.unwrap_or_else(|| Str::from(""))
+}
+
+/// A Nova String handed back to C; C must release it with nova_free_string.
+pub fn str_to_c(s: &Str) -> *mut std::ffi::c_char { NCStr::new(s).0.into_raw() }
+pub unsafe fn free_c_string(p: *mut std::ffi::c_char) {
+    if !p.is_null() { drop(unsafe { std::ffi::CString::from_raw(p) }) }
 }

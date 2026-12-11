@@ -1,0 +1,20 @@
+@repr(C)
+class Vec2(val x: Float, val y: Float)
+
+@export
+fun add(a: Int32, b: Int32): Int32 = a + b
+
+@export
+fun length(v: Vec2): Float = sqrt(v.x * v.x + v.y * v.y)
+
+@export
+fun greet(name: String): String = "Hello, $name, from Nova!"
+
+@export
+fun sumArray(p: Ptr<Int64>, n: Int): Int {
+    var total = 0
+    unsafe {
+        for (i in 0 until n) total += p[i]
+    }
+    return total
+}

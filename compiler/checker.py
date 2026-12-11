@@ -48,9 +48,11 @@ class FunCtx:
         self.loops = 0
         self.ext_recv = ext_recv
         self.inferred_ret = []
+        self.unsafe = fun is not None and "unsafe" in getattr(fun, "modifiers", set())
 
 
 BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
+                "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
@@ -59,6 +61,7 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
 
 
 RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
+                  "Ptr", "CStr", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32",
                   "Rc", "Weak", "SharedRw", "AtomicBool",
                   "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any",
                   # names the generated Rust relies on
@@ -204,7 +207,10 @@ class Checker:
             elif isinstance(d, A.EnumDecl):
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
-        if "main" not in self.funs:
+        if getattr(self, "lib_mode", False):
+            if not any(getattr(f, "is_export", False) for f in self.funs.values()):
+                self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
+        elif "main" not in self.funs:
             self.err("the program has no `fun main()`", self.prog.loc)
         if self.errors:
             raise NovaErrors(self.errors)
@@ -340,6 +346,12 @@ class Checker:
             t = ABOOL
         elif tr.name in ("Comparable", "Equatable") and tr.name not in self.classes:
             t = COMPARABLE if tr.name == "Comparable" else EQUATABLE
+        elif tr.name == "Ptr":
+            if len(tr.args) != 1:
+                self.err("Ptr needs one type argument, e.g. Ptr<Int32>", tr.loc)
+                t = PtrTy(ERROR)
+            else:
+                t = PtrTy(self.resolve_type(tr.args[0], tvars))
         elif tr.name in ("Shared", "Channel", "Task", "Thread", "Rc", "Weak", "SharedRw"):
             if len(tr.args) != 1:
                 self.err(f"{tr.name} needs one type argument, e.g. {tr.name}<Int>", tr.loc)
@@ -425,6 +437,45 @@ class Checker:
         if d.receiver:
             f.receiver = self.resolve_type(d.receiver, tvars)
         f.tvars = tvars
+        anns = {a[0]: a[1] for a in getattr(d, "annotations", [])}
+        if "extern" in mods:
+            f.is_extern = True
+            f.abi = next((m[4:] for m in mods if m.startswith("abi:")), "C")
+            f.link = None
+            if "link" in anns:
+                la = anns["link"]
+                if len(la) != 1 or not isinstance(la[0].value, A.StrLit):
+                    self.err('write @link("library") with the library name, e.g. @link("m")', d.loc)
+                else:
+                    f.link = la[0].value.value
+            if owner is not None or d.receiver is not None or d.type_params:
+                self.err("extern functions must be top-level and not generic", d.loc)
+            if d.body is not None:
+                self.err(f"extern function '{d.name}' is written in C; it has no body here", d.loc)
+            for p in params:
+                if p.default is not None or p.vararg:
+                    self.err("extern function parameters can't have defaults or be vararg", d.loc)
+                if not self.ffi_type_ok(p.ty):
+                    self.err(f"'{p.name}': a {p.ty} can't be passed to C; use Int, Int32, Float, Bool, CStr, "
+                             f"Ptr<T> or a @repr(C) class", d.loc)
+            if ret is CSTR:
+                f.cstr_ret = True
+                f.ret = NullableTy(STRING)
+            elif ret is not None and not self.ffi_type_ok(ret, ret=True):
+                self.err(f"a {ret} can't come back from C", d.loc)
+        elif d.body is None and owner is None and d.receiver is None:
+            self.err(f"function '{d.name}' has no body (only extern \"C\" functions are declared without one)", d.loc)
+        if "export" in anns:
+            f.is_export = True
+            f.rust_name = f"{d.name}__nv"
+            if owner is not None or d.receiver is not None or d.type_params or "async" in mods or "unsafe" in mods:
+                self.err("@export functions must be top-level, not generic, async or unsafe", d.loc)
+            for p in params:
+                if not (self.ffi_type_ok(p.ty) or p.ty is STRING):
+                    self.err(f"'{p.name}': a {p.ty} can't be passed from C; use Int, Int32, Float, Bool, String, "
+                             f"Ptr<T> or a @repr(C) class", d.loc)
+            if ret is not None and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
+                self.err(f"an exported function can't return a {ret} to C", d.loc)
         return f
 
     HOF_METHODS = {"map", "filter", "forEach", "forEachIndexed", "any", "all", "none", "count", "find", "first",
@@ -969,6 +1020,17 @@ class Checker:
 
     def check_class_body(self, info: ClassInfo):
         self.check_statics(info)
+        for name, aargs in getattr(info.decl, "annotations", []):
+            if name == "repr":
+                if len(aargs) != 1 or not (isinstance(aargs[0].value, A.Name) and aargs[0].value.name == "C"):
+                    self.err("write @repr(C)", info.decl.loc)
+                if info.polymorphic or info.base is not None or info.is_interface or info.tparams:
+                    self.err("a @repr(C) class must be a plain final class (no base class, not open, not generic)",
+                             info.decl.loc)
+                for f in info.fields.values():
+                    if f.stored and f.ty is not None and not (self.ffi_type_ok(f.ty) and f.ty is not CSTR):
+                        self.err(f"'{f.name}': a {f.ty} has no C layout; use Int, Int32, Float, Bool, Ptr<T> "
+                                 f"or another @repr(C) class", f.loc or info.decl.loc)
         for m in info.methods.values():
             if m.is_consume and (info.polymorphic or info.is_interface or m.is_override or "open" in m.modifiers
                                  or m.is_abstract):
@@ -1280,6 +1342,19 @@ class Checker:
             self.mark_takes(tgt, s.value)
         if isinstance(tgt, A.Index):
             ot = strip_ref(self.check_expr(tgt.obj))
+            if isinstance(ot, PtrTy):
+                self.need_unsafe("writing through a pointer", tgt.loc)
+                self.check_expr(tgt.index, INT)
+                self.expect_type(tgt.index, INT)
+                tgt.kind = "ptr"
+                tgt.ty = ot.inner
+                if s.op == "=":
+                    self.check_expr(s.value, ot.inner)
+                    self.expect_assignable(s.value, ot.inner)
+                else:
+                    self.check_expr(s.value, ot.inner)
+                s.target_ty = ot.inner
+                return
             if isinstance(ot, ListTy):
                 self.check_expr(tgt.index, INT)
                 self.expect_type(tgt.index, INT)
@@ -1548,6 +1623,8 @@ class Checker:
             return True
         if src is NOTHING:
             return True
+        if dst is CSTR and strip_ref(src) is STRING:
+            return True                 # a String is passed to C as a C string
         if dst is ANY and src not in (UNIT, NULL) and not isinstance(strip_ref(src), (NullableTy, FnTy)):
             return True
         if isinstance(dst, RefTy):
@@ -1657,12 +1734,26 @@ class Checker:
         return m(e, expected, stmt)
 
     def x_IntLit(self, e, expected, stmt):
+        et = strip_ref(expected)
+        if isinstance(et, NullableTy):
+            et = et.inner
+        if et in CNUMS:
+            e.c_ty = et
+            if et in CINTS:
+                lo, hi = {"i8": (-128, 127), "i16": (-32768, 32767), "i32": (-2**31, 2**31 - 1), "u8": (0, 255),
+                          "u16": (0, 65535), "u32": (0, 2**32 - 1), "u64": (0, 2**64 - 1)}[CNUMS[et]]
+                if isinstance(e.value, int) and not (lo <= e.value <= hi) and not (e.value == -lo and lo < 0):
+                    self.err(f"{e.value} doesn't fit in {et} ({lo} to {hi})", e.loc)
+            return et
         if strip_ref(expected) is FLOAT or (isinstance(expected, NullableTy) and expected.inner is FLOAT):
             e.as_float = True
             return FLOAT
         return INT
 
     def x_FloatLit(self, e, expected, stmt):
+        if strip_ref(expected) is FLOAT32:
+            e.c_ty = FLOAT32
+            return FLOAT32
         return FLOAT
 
     def x_BoolLit(self, e, expected, stmt):
@@ -1970,6 +2061,38 @@ class Checker:
         if why:
             self.err(f"a {t} can't go into {where} or to another thread: {why}", loc,
                      hint="Rc and Weak are for one thread; use Shared (or SharedRw) to share between threads")
+
+    NUM_CONV = {"toInt8": INT8, "toByte": INT8, "toInt16": INT16, "toShort": INT16, "toInt32": INT32,
+                "toUInt8": UINT8, "toUByte": UINT8, "toUInt16": UINT16, "toUInt32": UINT32, "toUInt": UINT32,
+                "toUInt64": UINT64, "toULong": UINT64, "toFloat32": FLOAT32, "toInt64": INT, "toLong": INT,
+                "toInt": INT, "toFloat": FLOAT, "toDouble": FLOAT, "toFloat64": FLOAT}
+
+    FFI_OK = None
+
+    def ffi_type_ok(self, t, ret=False):
+        """Can this type cross into C?"""
+        if t in (INT, FLOAT, BOOL) or t in CNUMS or isinstance(t, PtrTy):
+            return True
+        if ret and t is UNIT:
+            return True
+        if t is CSTR:
+            return True
+        if isinstance(t, ClassTy) and any(a[0] == "repr" for a in getattr(t.info.decl, "annotations", [])):
+            return True
+        return False
+
+    def need_unsafe(self, what, loc):
+        if not getattr(self.ctx, "unsafe", False):
+            self.err(f"{what} is unsafe; put it inside `unsafe {{ }}` or an `unsafe fun`", loc,
+                     hint="unsafe code can break memory safety, so Nova makes you mark it")
+
+    def x_UnsafeBlock(self, e, expected, stmt):
+        saved = getattr(self.ctx, "unsafe", False)
+        self.ctx.unsafe = True
+        try:
+            return self.check_block(e.block, value_needed=not stmt, expected=expected)
+        finally:
+            self.ctx.unsafe = saved
 
     def static_funs(self, info):
         out = []
@@ -2280,7 +2403,9 @@ class Checker:
                 self.err("compareTo must return an Int (negative, zero or positive)", e.loc)
             e.op_compare = True
             return BOOL
-        rt = strip_ref(self.check_expr(e.right, lt if lt in (INT, FLOAT) else (lt if lt is not NULL else None)))
+        rt = strip_ref(self.check_expr(e.right, lt if (lt in (INT, FLOAT) or lt in CNUMS) else (lt if lt is not NULL else None)))
+        if lt in (INT, FLOAT) and rt in CNUMS and isinstance(e.left, (A.IntLit, A.FloatLit)):
+            lt = self.check_expr(e.left, rt)
         if lt is INT and rt is FLOAT and isinstance(e.left, A.IntLit):
             e.left.as_float = True
             e.left.ty = FLOAT
@@ -2320,8 +2445,9 @@ class Checker:
                 if not self.satisfies(lt, COMPARABLE):
                     self.err(f"values of {lt} can't be ordered with '{op}'; declare <{lt}: Comparable>", e.loc)
                 return BOOL
-            if lt != rt or lt not in (INT, FLOAT, STRING, CHAR):
-                self.err(f"can't compare {lt} and {rt} with '{op}'", e.loc)
+            if lt != rt or not (lt in (INT, FLOAT, STRING, CHAR) or lt in CNUMS):
+                self.err(f"can't compare {lt} and {rt} with '{op}'", e.loc,
+                         hint="convert one side, e.g. x.toInt()" if (lt in CNUMS or rt in CNUMS) else None)
             return BOOL
         if op == "+" and (lt is STRING):
             if rt is UNIT:
@@ -2331,6 +2457,11 @@ class Checker:
         if op in ("+", "-", "*", "/", "%"):
             if lt in (INT, FLOAT) and lt == rt:
                 return lt
+            if lt in CNUMS and lt == rt:
+                return lt
+            if lt in CNUMS or rt in CNUMS:
+                self.err(f"can't mix {lt} and {rt} in '{op}'", e.loc, hint="convert one side, e.g. x.toInt() or n.toInt32()")
+                return ERROR
             if lt in (INT, FLOAT) and rt in (INT, FLOAT):
                 self.err(f"can't mix Int and Float in '{op}'", e.loc, hint="convert one side with .toFloat() or .toInt()")
                 return ERROR
@@ -2861,6 +2992,7 @@ class Checker:
                      mut_this=saved_ctx.mut_this if saved_ctx else False, is_lambda=True,
                      ext_recv=saved_ctx.ext_recv if saved_ctx else None)
         ctx.fun = saved_ctx.fun if saved_ctx else None
+        ctx.unsafe = getattr(saved_ctx, "unsafe", False) if saved_ctx else False
         self.ctx = ctx
         self.push_scope()
         tys = []
@@ -3035,6 +3167,12 @@ class Checker:
                 return ERROR
             e.kind = "operator"
             return self.operator_call(e, m, e.obj, [A.Arg(e.index)], e.loc)
+        if isinstance(ot, PtrTy):
+            self.need_unsafe("reading through a pointer", e.loc)
+            self.check_expr(e.index, INT)
+            self.expect_type(e.index, INT)
+            e.kind = "ptr"
+            return ot.inner
         if isinstance(ot, SetTy):
             self.err("a Set has no positions; use `x in set`, or set.toList()[i]", e.loc)
             self.check_expr(e.index)
@@ -3411,6 +3549,8 @@ class Checker:
         return bt
 
     def call_method(self, e, m: FunInfo, recv_ty, implicit=False):
+        if "unsafe" in m.modifiers:
+            self.need_unsafe(f"calling the unsafe method '{m.name}'", e.loc)
         if m.is_consume:
             recv = getattr(e, "recv", None)
             root = recv
@@ -3454,6 +3594,10 @@ class Checker:
         return self.subst(self.fun_ret(m, e.loc), subst)
 
     def call_fun(self, e, f: FunInfo, expected):
+        if getattr(f, "is_extern", False):
+            self.need_unsafe(f"calling the C function '{f.name}'", e.loc)
+        elif "unsafe" in f.modifiers:
+            self.need_unsafe(f"calling the unsafe function '{f.name}'", e.loc)
         subst = {}
         for ta, tv in zip(e.type_args, f.type_params):
             subst[tv.name] = self.rt(ta)
@@ -3905,6 +4049,44 @@ class Checker:
                 arg(0, INT)
                 self.expect_type(args[0].value, INT)
             return UNIT
+        if name in ("sizeOf", "alignOf"):
+            nargs(0)
+            if len(e.type_args) != 1:
+                self.err(f"write {name}<Type>()", e.loc)
+                return INT
+            e.size_ty = self.rt(e.type_args[0])
+            return INT
+        if name == "nullPtr":
+            nargs(0)
+            et = strip_ref(expected)
+            if e.type_args:
+                return PtrTy(self.rt(e.type_args[0]))
+            if isinstance(et, PtrTy):
+                return et
+            self.err("write nullPtr<Type>()", e.loc)
+            return ERROR
+        if name == "addressOf":
+            if not nargs(1):
+                return ERROR
+            v = args[0].value
+            t = self.check_expr(v)
+            if not isinstance(v, (A.Name, A.Member, A.Index)) or isinstance(getattr(v, "ty", None), FnTy):
+                self.err("addressOf takes a variable or a property, e.g. addressOf(x)", v.loc)
+                return ERROR
+            self.check_mutable_arg(v)
+            root = v
+            while isinstance(root, (A.Member, A.Index)):
+                root = root.obj
+            if isinstance(root, A.Name) and getattr(root, "var", None) is not None and not root.var.mutable \
+                    and root.var.kind != "param" and not isinstance(root.var.ty, RefTy):
+                self.err(f"'{root.var.name}' is a `val`; take the address of a `var`", v.loc)
+            return PtrTy(strip_ref(t))
+        if name == "asm":
+            if len(args) != 1 or not isinstance(args[0].value, A.StrLit):
+                self.err('write asm("instruction") with a plain string', e.loc)
+                return UNIT
+            self.need_unsafe("inline assembly", e.loc)
+            return UNIT
         if name == "cpuCount":
             nargs(0)
             return INT
@@ -4227,6 +4409,14 @@ class Checker:
         if isinstance(bt, EnumTy) and name in ("ordinal", "name"):
             want(0)
             return INT if name == "ordinal" else STRING
+        if (bt in (INT, FLOAT) or bt in CNUMS) and name in self.NUM_CONV:
+            want(0)
+            target = self.NUM_CONV[name]
+            if bt in (FLOAT, FLOAT32) and target is CHAR:
+                self.err("a Float can't become a Char", e.loc)
+            e.builtin = "num_conv"
+            e.conv_to = target
+            return target
         if bt in (INT, FLOAT, CHAR):
             if name in ("toFloat", "toDouble"):
                 want(0)
@@ -4552,6 +4742,45 @@ class Checker:
                     arg(0, INT)
                     arg(1, INT)
                 return BOOL
+        if isinstance(bt, PtrTy):
+            t = bt.inner
+            if name == "isNull":
+                want(0)
+                return BOOL
+            if name == "address":
+                want(0)
+                return INT
+            if name in ("read", "readVolatile"):
+                want(0)
+                self.need_unsafe("reading through a pointer", e.loc)
+                return t
+            if name in ("write", "writeVolatile"):
+                if want(1):
+                    arg(0, t)
+                self.need_unsafe("writing through a pointer", e.loc)
+                return UNIT
+            if name == "get":
+                if want(1):
+                    arg(0, INT)
+                self.need_unsafe("reading through a pointer", e.loc)
+                return t
+            if name == "set":
+                if want(2):
+                    arg(0, INT)
+                    arg(1, t)
+                self.need_unsafe("writing through a pointer", e.loc)
+                return UNIT
+            if name == "offset":
+                if want(1):
+                    arg(0, INT)
+                self.need_unsafe("pointer arithmetic", e.loc)
+                return bt
+            if name == "cast":
+                want(0)
+                if len(e.type_args) != 1:
+                    self.err("write ptr.cast<Type>()", e.loc)
+                    return ERROR
+                return PtrTy(self.rt(e.type_args[0]))
         if bt is ABOOL:
             if name == "get":
                 want(0)

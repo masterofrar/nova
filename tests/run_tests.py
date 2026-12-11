@@ -11,6 +11,8 @@ usage: python3 tests/run_tests.py [name-filter]
 """
 import os
 import subprocess
+import tempfile
+import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +76,28 @@ def main():
             failed.append(name)
             print(f"  FAIL  panic/{name}: expected a runtime error {expect!r}")
             print("    --- got ---\n" + "\n".join("    " + l for l in (p.stderr + p.stdout).splitlines()[:20]))
+    # a Nova library called from C (needs a C compiler; skipped when there is none)
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if "lib" in "lib" + flt and (flt == "" or flt in "lib/mathlib") and cc and os.name != "nt":
+        libdir = os.path.join(HERE, "lib")
+        with tempfile.TemporaryDirectory() as tmp:
+            b = subprocess.run([sys.executable, NOVA, "build", os.path.join(libdir, "mathlib.nv"), "--lib"],
+                               cwd=tmp, capture_output=True, text=True)
+            ok = b.returncode == 0
+            if ok:
+                c = subprocess.run([cc, os.path.join(libdir, "main.c"), "-I.", "-L.", "-lmathlib", "-o", "demo"],
+                                   cwd=tmp, capture_output=True, text=True)
+                ok = c.returncode == 0
+                if ok:
+                    env = dict(os.environ, LD_LIBRARY_PATH=tmp, DYLD_LIBRARY_PATH=tmp)
+                    r = subprocess.run([os.path.join(tmp, "demo")], cwd=tmp, capture_output=True, text=True, env=env)
+                    ok = r.stdout == open(os.path.join(libdir, "main.out")).read()
+            if ok:
+                passed += 1
+                print("  ok    lib/mathlib (C program calling a Nova library)")
+            else:
+                failed.append("lib/mathlib")
+                print("  FAIL  lib/mathlib")
     total = passed + len(failed)
     print(f"\n{passed}/{total} passed")
     return 1 if failed else 0

@@ -183,7 +183,7 @@ class Borrows:
             for br in e.branches:
                 out += self.block_value_roots(br.body)
             return out
-        if isinstance(e, A.BlockExpr):
+        if isinstance(e, (A.BlockExpr, A.UnsafeBlock)):
             return self.block_value_roots(e.block)
         if isinstance(e, A.Call):
             recv = getattr(e, "recv", None)
@@ -373,7 +373,7 @@ class Borrows:
                     self.expr(br.body)
                 self.branch.pop()
             return
-        if isinstance(e, A.BlockExpr):
+        if isinstance(e, (A.BlockExpr, A.UnsafeBlock)):
             self.block(e.block)
             return
         if isinstance(e, A.JumpExpr):

@@ -177,6 +177,12 @@ class Gen:
             return "IntRange"
         if t is ABOOL:
             return "NAtomicBool"
+        if t in CNUMS:
+            return CNUMS[t]
+        if t is CSTR:
+            return "*const ::std::ffi::c_char"
+        if isinstance(t, PtrTy):
+            return f"NPtr<{self.rty(t.inner)}>"
         if t is ATOMIC:
             return "AtomicInt"
         if isinstance(t, ConcTy):
@@ -242,11 +248,13 @@ class Gen:
                 self.gen_class(info)
         for name, d in c.topvals.items():
             self.gen_topval(d)
+        self.gen_ffi()
         for d in c.prog.decls:
-            if isinstance(d, A.FunDecl):
+            if isinstance(d, A.FunDecl) and not getattr(d.info, "is_extern", False):
                 self.gen_fun(d.info)
         for f in c.local_fun_list:
             self.gen_fun(f)
+        self.gen_exports()
         for info in c.classes.values():
             if getattr(info, "deinit", None) is not None:
                 gp, ga = self.gparams(info), self.gparams(info, False)
@@ -462,6 +470,8 @@ class Gen:
                 self.after_class.append(f"impl{gp} Eq for {name}{ga} {{}}")
                 self.after_class.append(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) {{ {hs} }} }}")
         # struct
+        if any(a[0] == "repr" for a in getattr(info.decl, "annotations", [])):
+            self.emit("#[repr(C)]")
         self.emit(f"#[derive({derives})]")
         self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
         if info.base:
@@ -768,10 +778,13 @@ class Gen:
             self.emit("}")
             return
         self.emit(self.marker(d.loc))
-        if f.name == "main":
+        if f.name == "main" and not getattr(self.c, "lib_mode", False):
             ret = f.ret
             self.emit(f"fn main(){r} {{")
             self.emit("    nova_rt::install_panic_hook();")
+        elif "unsafe" in f.modifiers:
+            self.emit("#[allow(unsafe_op_in_unsafe_fn)]")
+            self.emit(f"pub unsafe fn {name}{g}({ps}){r} {{")
         else:
             self.emit(f"pub fn {name}{g}({ps}){r} {{")
         self.gen_body(f, Ctx(ret=f.ret), indent=1)
@@ -1016,6 +1029,12 @@ class Gen:
             val = self.coerce(self.op_call(s), self.c.fun_ret(s.op_method, None), s.target_ty)
             self.emit(f"{pad}{{ let __v = {val}; {self.place_mut(tgt)} = __v; }}")
             return
+        if isinstance(tgt, A.Index) and tgt.kind == "ptr":
+            val = self.coerce(self.gen(s.value), s.value.ty, tgt.ty)
+            if op != "=":
+                val = f"({self.gen(tgt)} {op[0]} {val})"
+            self.emit(f"{pad}{{ let __v = {val}; ({self.gen(tgt.obj)}).set({self.gen(tgt.index)}, __v); }}")
+            return
         if isinstance(tgt, A.Index):
             obj = self.place_mut(tgt.obj)
             idx = self.gen(tgt.index)
@@ -1179,12 +1198,19 @@ class Gen:
         if getattr(e, "as_float", False):
             return fmt_float(e.value)
         v = e.value
+        ct = getattr(e, "c_ty", None)
+        if ct is not None:
+            if ct is FLOAT32:
+                return f"({fmt_float(float(v))}_f32)"
+            return f"({v}_{CNUMS[ct]})"
         if v < 0:
             return f"({v}_i64)"
         return f"{v}_i64"
 
     def g_FloatLit(self, e, mode):
         v = fmt_float(e.value)
+        if getattr(e, "c_ty", None) is FLOAT32:
+            return f"({v}_f32)"
         return f"({v})" if e.value < 0 else v
 
     def g_BoolLit(self, e, mode):
@@ -1371,6 +1397,8 @@ class Gen:
     def g_Index(self, e, mode):
         if e.kind == "operator":
             return self.op_call(e)
+        if e.kind == "ptr":
+            return f"({self.gen(e.obj)}).get({self.gen(e.index)})"
         obj = self.place(e.obj)
         idx = self.gen(e.index)
         if e.kind == "list":
@@ -1841,6 +1869,71 @@ class Gen:
             vals.append(code)
         return f"{e.info.name}::__make({', '.join(vals)})"
 
+    def extern_call(self, e):
+        f = e.fun
+        binds, args = [], []
+        for i, (kind, a, pt) in enumerate(e.resolved):
+            v = a.value
+            if pt is CSTR:
+                binds.append(f"let __cs{i} = NCStr::new(&({self.place(v)}));")
+                args.append(f"__cs{i}.ptr()")
+            else:
+                args.append(self.coerce(self.gen(v), v.ty, pt))
+        call = f"__ffi::{f.name}({', '.join(args)})"
+        if getattr(f, "cstr_ret", False):
+            call = f"cstr_to_str({call})"
+        return f"{{ {' '.join(binds)} {call} }}" if binds else call
+
+    def gen_ffi(self):
+        externs = [f for f in self.c.funs.values() if getattr(f, "is_extern", False)]
+        if not externs:
+            return
+        self.emit("mod __ffi {")
+        self.emit("    use super::*;")
+        groups = {}
+        for f in externs:
+            groups.setdefault((f.link, f.abi), []).append(f)
+        for (link, abi), fs in groups.items():
+            if link:
+                self.emit(f'    #[link(name = "{link}")]')
+            self.emit(f'    unsafe extern "{abi}" {{')
+            for f in fs:
+                ps = ", ".join(f"{rid(p.name)}: {self.rty(p.ty)}" for p in f.params)
+                ret = CSTR if getattr(f, "cstr_ret", False) else f.ret
+                r = "" if ret in (UNIT, None) else f" -> {self.rty(ret)}"
+                self.emit(f"        pub fn {f.name}({ps}){r};")
+            self.emit("    }")
+        self.emit("}")
+        self.emit()
+
+    def gen_exports(self):
+        exports = [f for f in self.c.funs.values() if getattr(f, "is_export", False)]
+        for f in exports:
+            ps, args = [], []
+            for p in f.params:
+                n = rid(p.name)
+                if p.ty is STRING:
+                    ps.append(f"{n}: *const ::std::ffi::c_char")
+                    args.append(f"unsafe {{ cstr_arg({n}) }}")
+                else:
+                    ps.append(f"{n}: {self.rty(p.ty)}")
+                    args.append(n)
+            ret = self.c.fun_ret(f, None)
+            call = f"{self.fname(f)}({', '.join(args)})"
+            if ret is STRING:
+                r, body = " -> *mut ::std::ffi::c_char", f"str_to_c(&{call})"
+            else:
+                r, body = ("" if ret in (UNIT, None) else f" -> {self.rty(ret)}"), call
+            self.emit("#[unsafe(no_mangle)]")
+            self.emit(f'pub extern "C" fn {f.name}({", ".join(ps)}){r} {{ {body} }}')
+        if exports and any(self.c.fun_ret(f, None) is STRING for f in exports):
+            self.emit("#[unsafe(no_mangle)]")
+            self.emit("pub extern \"C\" fn nova_free_string(p: *mut ::std::ffi::c_char) { unsafe { free_c_string(p) } }")
+
+    def g_UnsafeBlock(self, e, mode):
+        t = e.ty if e.ty not in (UNIT, NOTHING, None) else None
+        return "unsafe " + self.block_expr(e.block, t)
+
     def g_FunRef(self, e, mode):
         f = e.fun
         ps = ", ".join(f"__a{i}: {self.rty(p.ty)}" for i, p in enumerate(f.params))
@@ -1904,6 +1997,8 @@ class Gen:
         if k == "run_block":
             t = e.run_ty
             return self.block_expr(e.args[0].value.body, t if t not in (UNIT, NOTHING) else None)
+        if k == "fun" and getattr(e.fun, "is_extern", False):
+            return self.extern_call(e)
         if k == "fun":
             f = e.fun
             name = self.fname(f)
@@ -2100,6 +2195,16 @@ class Gen:
             return f"NMap::from_pairs(vec![{', '.join(items)}])"
         if name == "StringBuilder":
             return "NStrBuf::new()"
+        if name in ("sizeOf", "alignOf"):
+            fn = "size_of" if name == "sizeOf" else "align_of"
+            return f"(::std::mem::{fn}::<{self.rty(e.size_ty)}>() as i64)"
+        if name == "nullPtr":
+            return f"NPtr::<{self.rty(strip_ref(e.ty).inner)}>::null()"
+        if name == "addressOf":
+            return f"NPtr::of(&mut {self.place_mut(args[0].value)})"
+        if name == "asm":
+            text = args[0].value.value.replace("\\", "\\\\").replace('"', '\\"')
+            return f'::std::arch::asm!("{text}")'
         if name in ("emptyList", "List"):
             return f"Vec::<{self.rty(e.elem_ty)}>::new()"
         if name == "Map":
@@ -2564,6 +2669,18 @@ class Gen:
                 return f"!{r}.is_empty()"
             if name == "clear":
                 return f"{self.place_mut(e.recv)}.clear()"
+        if name == "num_conv":
+            return f"({r} as {self.rty(e.conv_to)})"
+        if isinstance(bt, PtrTy):
+            m = {"isNull": "is_null", "address": "address", "read": "read", "readVolatile": "read_volatile",
+                 "write": "write", "writeVolatile": "write_volatile", "get": "get", "set": "set",
+                 "offset": "offset"}
+            if name in m:
+                al = [self.coerce(self.gen(x.value), x.value.ty, pt) for x, pt in
+                      zip(args, ([INT, bt.inner] if name == "set" else [INT] if name in ("get", "offset") else [bt.inner]))]
+                return f"({r}).{m[name]}({', '.join(al)})"
+            if name == "cast":
+                return f"({r}).cast::<{self.rty(strip_ref(e.ty).inner)}>()"
         if bt is ABOOL:
             m = {"get": "get", "set": "set", "getAndSet": "get_and_set", "compareAndSet": "compare_and_set"}
             if name in m:

@@ -1,0 +1,6 @@
+// expect: reading through a pointer is unsafe
+fun main() {
+    var x = 1
+    val p = addressOf(x)
+    println(p.read())
+}

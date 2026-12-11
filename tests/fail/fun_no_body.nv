@@ -1,0 +1,3 @@
+// expect: has no body
+fun f(): Int
+fun main() { }

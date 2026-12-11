@@ -1,0 +1,2 @@
+// expect: can't mix Int32 and Int
+fun main() { val a: Int32 = 1; val b = 2; println(a + b) }

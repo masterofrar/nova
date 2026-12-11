@@ -1,0 +1,2 @@
+// expect: doesn't fit in UInt8
+fun main() { val b: UInt8 = 300; println(b) }

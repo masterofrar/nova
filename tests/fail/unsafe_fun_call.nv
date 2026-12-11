@@ -1,0 +1,3 @@
+// expect: calling the unsafe function 'danger' is unsafe
+unsafe fun danger(): Int = 1
+fun main() { println(danger()) }

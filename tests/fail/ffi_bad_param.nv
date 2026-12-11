@@ -1,0 +1,3 @@
+// expect: can't be passed to C
+extern "C" fun f(xs: List<Int>): Int
+fun main() { }

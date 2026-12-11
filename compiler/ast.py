@@ -390,3 +390,8 @@ class JumpExpr(Expr):
 @dataclass(eq=False)
 class Defer(Stmt):
     body: "Block"                   # runs when the enclosing block is left
+
+
+@dataclass(eq=False)
+class UnsafeBlock(Expr):
+    block: "Block"                  # unsafe { ... }

@@ -303,6 +303,9 @@ class Ownership:
         if isinstance(e, A.BlockExpr):
             self.block(e.block, st)
             return
+        if isinstance(e, A.UnsafeBlock):
+            self.block(e.block, st)
+            return
         if isinstance(e, A.Call):
             self.call(e, st)
             return
