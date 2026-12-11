@@ -1,0 +1,90 @@
+// std.json, std.csv, std.toml: parse text into a dynamic `Json` value and write it back.
+
+@native("NJson")
+class Json {
+    fun kind(): String
+    fun isNull(): Bool
+    fun isObject(): Bool
+    fun isArray(): Bool
+    fun asString(): String?
+    fun asInt(): Int?
+    fun asFloat(): Float?
+    fun asBool(): Bool?
+    fun items(): List<Json>
+    fun keys(): List<String>
+    fun size(): Int
+    fun has(key: String): Bool
+    @native("getKey") operator fun get(key: String): Json?
+    @native("getIndex") operator fun get(index: Int): Json?
+    fun path(path: String): Json?
+    fun set(key: String, value: Json): Json
+    @native("setStr") fun set(key: String, value: String): Json
+    @native("setInt") fun set(key: String, value: Int): Json
+    @native("setFloat") fun set(key: String, value: Float): Json
+    @native("setBool") fun set(key: String, value: Bool): Json
+    fun remove(key: String): Json
+    fun add(value: Json): Json
+    @native("addStr") fun add(value: String): Json
+    @native("addInt") fun add(value: Int): Json
+    @native("addFloat") fun add(value: Float): Json
+    @native("addBool") fun add(value: Bool): Json
+    fun stringify(): String
+    fun pretty(): String
+    companion {
+        fun parse(text: String): Result<Json, String>
+        fun obj(): Json
+        fun array(): Json
+        @native("null") fun ofNull(): Json
+        @native("ofStr") fun of(value: String): Json
+        @native("ofInt") fun of(value: Int): Json
+        @native("ofFloat") fun of(value: Float): Json
+        @native("ofBool") fun of(value: Bool): Json
+        @native("ofList") fun of(values: ref List<Json>): Json
+        @native("ofStrings") fun of(values: ref List<String>): Json
+        @native("ofInts") fun of(values: ref List<Int>): Json
+        @native("ofMap") fun of(values: ref Map<String, String>): Json
+    }
+}
+
+@native("NCsv")
+object Csv {
+    fun parse(text: String, separator: String = ","): Result<List<List<String>>, String>
+    fun parseRecords(text: String, separator: String = ","): Result<List<Map<String, String>>, String>
+    fun write(rows: ref List<List<String>>, separator: String = ","): String
+}
+
+@native("NToml")
+object Toml {
+    fun parse(text: String): Result<Json, String>
+}
+
+@native("NRegex")
+class Regex(pattern: String, ignoreCase: Bool = false, multiline: Bool = false) {
+    val pattern: String
+    fun matches(text: String): Bool
+    fun containsMatchIn(text: String): Bool
+    fun find(text: String): RegexMatch?
+    fun matchEntire(text: String): RegexMatch?
+    fun findAll(text: String): List<RegexMatch>
+    fun replace(text: String, replacement: String): String
+    @native("replaceWith") fun replace(text: String, transform: (RegexMatch) -> String): String
+    fun replaceFirst(text: String, replacement: String): String
+    fun split(text: String): List<String>
+    companion {
+        fun compile(pattern: String, ignoreCase: Bool = false, multiline: Bool = false): Result<Regex, String>
+        fun escape(text: String): String
+    }
+}
+
+@native("NRegexMatch")
+class RegexMatch {
+    val value: String
+    val start: Int
+    val end: Int
+    fun group(index: Int): String?
+    fun named(name: String): String?
+    fun groups(): List<String?>
+    fun groupCount(): Int
+}
+
+fun String.toRegex(): Regex = Regex(this)

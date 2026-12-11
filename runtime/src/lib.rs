@@ -12,6 +12,10 @@ pub mod stdos;
 pub use stdos::*;
 pub mod stdmath;
 pub use stdmath::*;
+pub mod stddata;
+pub use stddata::*;
+pub mod stdregex;
+pub use stdregex::*;
 
 // ---------------------------------------------------------------- Str
 
@@ -300,7 +304,7 @@ impl Show for IntRange {
 
 /// Nova `Map<K, V>`: a hash map that keeps insertion order (like Kotlin's).
 #[derive(Clone)]
-pub struct NMap<K, V> { keys: Vec<K>, vals: Vec<V>, idx: std::collections::HashMap<K, usize> }
+pub struct NMap<K, V> { pub(crate) keys: Vec<K>, pub(crate) vals: Vec<V>, idx: std::collections::HashMap<K, usize> }
 
 impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
     pub fn new() -> Self { NMap { keys: Vec::new(), vals: Vec::new(), idx: std::collections::HashMap::new() } }

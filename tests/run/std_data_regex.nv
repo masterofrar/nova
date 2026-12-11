@@ -1,0 +1,55 @@
+fun main() {
+    val doc = Json.parse("""{"name": "Nova", "version": 4, "tags": ["fast", "safe"], "ok": true, "pi": 3.5, "nested": {"list": [{"id": 7}]}}""")!!
+    println(doc["name"]?.asString())
+    println(doc["version"]?.asInt())
+    println(doc["tags"]?.get(1)?.asString())
+    println(doc.path("nested.list[0].id"))
+    println(doc.keys())
+    val built = Json.obj().set("user", "ann").set("age", 31).set("admin", false).set("roles", Json.of(["a", "b"]))
+    println(built)
+    println(built.pretty())
+    println(Json.parse("{bad").errorOrNull())
+    println(Json.parse("\"caf\\u00e9 \\ud83d\\ude00\"")!!.asString())
+    val rows = Csv.parse("name,qty\n\"Widget, large\",3\n\"say \"\"hi\"\"\",5\n")!!
+    println(rows)
+    val recs = Csv.parseRecords("name,qty\nbolt,10\nnut,20\n")!!
+    for (r in recs) println("${r["name"]} -> ${r["qty"]}")
+    print(Csv.write([["a", "b,c"], ["he said \"x\"", "2"]]))
+    val cfg = Toml.parse("""
+# server config
+title = "demo"
+[server]
+host = "0.0.0.0"
+port = 8_080
+debug = true
+[server.limits]
+max = 1e3
+[[users]]
+name = "ann"
+[[users]]
+name = 'bob'
+roles = ["x", "y"]
+""")!!
+    println(cfg)
+    println(cfg.path("server.port")?.asInt())
+    println(Toml.parse("a = 1\na = 2").errorOrNull())
+
+    val re = Regex("(\\w+)@(\\w+)\\.com")
+    val m = re.find("mail ann@nova.com or bob@rust.com")!!
+    println("${m.value} ${m.group(1)} ${m.group(2)} ${m.start}..${m.end}")
+    println(re.findAll("mail ann@nova.com or bob@rust.com").map { it.group(1) })
+    println(re.replace("ann@nova.com", "$2:$1"))
+    println(Regex("(?<year>\\d{4})-(?<month>\\d\\d)").find("on 2026-12-11")?.named("month"))
+    println(Regex("\\s*,\\s*").split("a , b,c ,  d"))
+    println(Regex("^[A-Z][a-z]+$").matches("Nova"))
+    println(Regex("colou?r", ignoreCase = true).findAll("Color COLOUR colr").size)
+    println(Regex("a.*?b").find("aXXbYYb")?.value)
+    println(Regex("(a|ab)(c|bcd)(d*)").find("abcd")?.value)
+    println(Regex("(\\w)\\1").findAll("aabbcd").map { it.value })
+    println(Regex("\\d+").replace("a1b22c333") { "<" + it.value + ">" })
+    println(Regex.compile("(oops").errorOrNull())
+    println("x+y".toRegex().matches("xxxy"))
+    println(Regex("^\\w+", multiline = true).findAll("one\ntwo\nthree").map { it.value })
+    val long = "a".repeat(100000) + "b"
+    println(Regex("a*b").matches(long))
+}

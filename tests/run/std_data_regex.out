@@ -1,0 +1,40 @@
+Nova
+4
+safe
+7
+[name, version, tags, ok, pi, nested]
+{"user":"ann","age":31,"admin":false,"roles":["a","b"]}
+{
+  "user": "ann",
+  "age": 31,
+  "admin": false,
+  "roles": [
+    "a",
+    "b"
+  ]
+}
+JSON error at line 1, column 2: expected a "key"
+café 😀
+[[name, qty], [Widget, large, 3], [say "hi", 5]]
+bolt -> 10
+nut -> 20
+a,"b,c"
+"he said ""x""",2
+{"title":"demo","server":{"host":"0.0.0.0","port":8080,"debug":true,"limits":{"max":1000.0}},"users":[{"name":"ann"},{"name":"bob","roles":["x","y"]}]}
+8080
+TOML error at line 2: key 'a' is defined twice
+ann@nova.com ann nova 5..17
+[ann, bob]
+nova:ann
+12
+[a, b, c, d]
+true
+2
+aXXb
+abcd
+[aa, bb]
+a<1>b<22>c<333>
+bad regex '(oops' at position 5: missing ')'
+true
+[one, two, three]
+true

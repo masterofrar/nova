@@ -2580,12 +2580,20 @@ class Checker:
 
     OPERATORS = {"+": "plus", "-": "minus", "*": "times", "/": "div", "%": "rem"}
 
-    def operator_method(self, t, name, loc, what):
-        """Find `operator fun name` on class type t, or report an error."""
+    def operator_method(self, t, name, loc, what, args=None):
+        """Find `operator fun name` on class type t, or report an error. With args, an overloaded
+        operator is chosen by the argument types."""
         t = strip_ref(t)
         if not isinstance(t, ClassTy):
             return None
         m = t.info.find_method(name)
+        group = None
+        for c in [t.info] + t.info.ancestors():
+            group = getattr(c, "overloads", {}).get(name)
+            if group:
+                break
+        if args is not None and group and len(group) > 1:
+            m = self.pick_overload(group, args, loc, f"operator '{name}'") or m
         if m is None or "operator" not in m.modifiers:
             self.err(f"'{t}' doesn't support {what}; declare `operator fun {name}(...)` in the class", loc)
             return False
@@ -3272,12 +3280,13 @@ class Checker:
     def x_Index(self, e, expected, stmt):
         ot = strip_ref(self.check_expr(e.obj))
         if isinstance(ot, ClassTy):
-            m = self.operator_method(ot, "get", e.loc, "indexing with []")
+            iargs = [A.Arg(e.index)]
+            m = self.operator_method(ot, "get", e.loc, "indexing with []", iargs)
             if not m:
                 self.check_expr(e.index)
                 return ERROR
             e.kind = "operator"
-            return self.operator_call(e, m, e.obj, [A.Arg(e.index)], e.loc)
+            return self.operator_call(e, m, e.obj, iargs, e.loc)
         if isinstance(ot, PtrTy):
             self.need_unsafe("reading through a pointer", e.loc)
             self.check_expr(e.index, INT)
@@ -3346,7 +3355,9 @@ class Checker:
                     self.check_expr(e.recv)
                     return self.call_method(e, m, self.ctx.cls.self_ty(), implicit=True)
             en = getattr(self.ctx, "enum_info", None)
-            if (self.ctx.ext_recv is not None) or (en is not None and c.name in en.methods):
+            global_name = (c.name in self.funs or c.name in self.classes or c.name in BUILTIN_FUNS
+                           or c.name in getattr(self, "overloads", {}))
+            if (self.ctx.ext_recv is not None and not global_name) or (en is not None and c.name in en.methods):
                 recv = A.This(c.loc)
                 self.check_expr(recv)
                 mem = A.Member(c.loc, recv, c.name)
@@ -3568,6 +3579,8 @@ class Checker:
             if r is UNIT:
                 return UNIT
             r = strip_ref(r) if is_cheap(strip_ref(r)) else r
+            if isinstance(r, NullableTy):
+                e.safe_flat = True
             return nullable(r)
         if isinstance(bt, NullableTy):
             # a few methods work on nullable values directly

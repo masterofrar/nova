@@ -1444,7 +1444,8 @@ class Gen:
     def op_call(self, e):
         m = e.op_method
         recv = self.recv_code(e.op_recv, m.is_mut)
-        return f"{recv}.{rid(m.name)}({self.gen_args(e.op_resolved, m.owner is not None and m.owner.polymorphic)})"
+        name = getattr(m, "native", None) or rid(m.name)
+        return f"{recv}.{name}({self.gen_args(e.op_resolved, m.owner is not None and m.owner.polymorphic)})"
 
     def g_Binary(self, e, mode):
         op = e.op
