@@ -1,0 +1,3 @@
+// expect: can't be used as a whole
+class Holder(val items: List<String>)
+fun main() { var h = Holder(["a"]); val it = h.items; val h2 = h; println(it) }

@@ -211,7 +211,43 @@ class Checker:
         self.errors = check_ownership(self)
         if self.errors:
             raise NovaErrors(self.errors)
+        from .borrows import check_borrows
+        self.errors = check_borrows(self)
+        if self.errors:
+            raise NovaErrors(self.errors)
         return self
+
+    def all_functions(self):
+        """Every function with a body: top-level, extension, local, methods, statics, enum methods."""
+        out, seen = [], set()
+
+        def add(f):
+            if isinstance(f, FunInfo) and f.decl is not None and f.decl.body is not None and id(f) not in seen:
+                seen.add(id(f))
+                out.append(f)
+        for f in list(self.funs.values()) + list(self.exts.values()) + list(self.local_fun_list):
+            add(f)
+        for group in getattr(self, "overloads", {}).values():
+            for f in group:
+                add(f)
+        for info in self.classes.values():
+            for m in info.methods.values():
+                add(m)
+            for group in getattr(info, "overloads", {}).values():
+                for m in group:
+                    add(m)
+            for sm in info.statics.values():
+                add(sm)
+            for group in getattr(info, "static_overloads", {}).values():
+                for m in group:
+                    add(m)
+            for fld in info.fields.values():
+                add(fld.getter)
+                add(fld.setter)
+        for en in self.enums.values():
+            for m in en.methods.values():
+                add(m)
+        return out
 
     def type_key(self, t):
         t = strip_ref(t)
@@ -911,6 +947,11 @@ class Checker:
 
     def check_class_body(self, info: ClassInfo):
         self.check_statics(info)
+        for m in info.methods.values():
+            if m.is_consume and (info.polymorphic or info.is_interface or m.is_override or "open" in m.modifiers
+                                 or m.is_abstract):
+                self.err(f"'{m.name}': consume methods are only for final classes (not open, abstract or overriding)",
+                         m.decl.loc if m.decl else info.decl.loc)
         d = info.decl
         this_ty = info.self_ty()
         # base constructor args, field initializers, init blocks: ctor params are in scope
@@ -1239,9 +1280,13 @@ class Checker:
                 v = getattr(tgt, "var", None)
                 f = getattr(tgt, "field", None)
                 if v is not None:
-                    if v.smart and getattr(v, "reassign_ok", False) and v.orig.mutable:
+                    if v.smart and v.orig.mutable:
+                        # assigning a smart-cast variable ends the smart cast in this block
+                        binding = v
                         tgt.var = v = v.orig
                         tt = v.ty
+                        if not getattr(binding, "reassign_ok", False):
+                            self.scope.vars[v.name] = v
                     if not v.mutable:
                         self.err(f"'{v.name}' is a `val` and can't be reassigned", s.loc,
                                  hint=f"declare it with `var {v.name}`")
@@ -1609,6 +1654,10 @@ class Checker:
         if self.ctx.this_ty is None:
             self.err("`this` is only available inside a class or extension function", e.loc)
             return ERROR
+        f = getattr(self.ctx, "fun", None)
+        if f is not None and getattr(f, "is_consume", False) and not self.ctx.is_lambda:
+            e.owned_this = True
+            return self.ctx.this_ty          # a consume fun owns its object
         return RefTy(self.ctx.this_ty, self.ctx.mut_this)
 
     def x_Super(self, e, expected, stmt):
@@ -3277,6 +3326,24 @@ class Checker:
         return bt
 
     def call_method(self, e, m: FunInfo, recv_ty, implicit=False):
+        if m.is_consume:
+            recv = getattr(e, "recv", None)
+            root = recv
+            while isinstance(root, (A.Member, A.Index)):
+                root = root.obj
+            if implicit or isinstance(root, A.This) or (isinstance(root, A.Name) and getattr(root, "field", None)):
+                if not (isinstance(recv, A.This) and getattr(recv, "owned_this", False)):
+                    self.err(f"'{m.name}' consumes its object, so it can't be called on `this` or its fields here", e.loc,
+                             hint="call it from outside the class, on a value you own")
+            elif isinstance(recv, A.Index):
+                self.err(f"'{m.name}' consumes its object; take it out of the list first (e.g. removeAt)", e.loc)
+            elif isinstance(root, A.Name) and getattr(root, "var", None) is not None and isinstance(root.var.ty, RefTy):
+                self.err(f"'{m.name}' consumes its object, but '{root.var.name}' is only borrowed", e.loc,
+                         hint="pass the object itself (not a `ref`) to the function that calls this")
+            if recv is not None:
+                recv.consumed = True
+        if m.is_mut and getattr(e, "recv", None) is not None:
+            e.recv.nova_write = True
         if m.is_mut and not implicit:
             recv = e.recv
             root = recv
@@ -3491,6 +3558,7 @@ class Checker:
         return "<value>"
 
     def check_mutable_arg(self, e):
+        e.nova_write = True
         root = e
         while isinstance(root, (A.Member, A.Index)):
             root = root.obj
@@ -4171,6 +4239,11 @@ class Checker:
             if name == "removeLast":
                 want(0)
                 return el
+            if name in ("removeIf", "retainAll", "removeAll") and n == 1 and isinstance(args[0].value, A.Lambda):
+                self.lam_arg(e, 0, [lp], BOOL)
+                self.check_mutable_arg(e.recv)
+                e.builtin = "removeIf" if name in ("removeIf", "removeAll") else "retainAll"
+                return UNIT
             if name == "clear":
                 want(0)
                 return UNIT

@@ -1,0 +1,57 @@
+// borrowing patterns that are fine: borrows end at their last use, branches, returns, disjoint fields
+data class P(var n: Int)
+class C {
+    var xs: List<Int> = [1, 5, 2]
+    var limit = 2
+    var count = 0
+    mut fun prune() { xs.removeIf { it > limit } }
+    mut fun tally() { xs.forEach { count += it } }
+}
+class Builder {
+    var parts: List<String> = []
+    consume fun with(p: String): Builder {
+        parts.add(p)
+        return this
+    }
+    consume fun build(): String = parts.joinToString(" ")
+}
+fun check(ps: mut ref List<P>): Int {
+    val a = ps[0]
+    if (a.n > 5) {
+        ps.clear()
+        return 0
+    }
+    return a.n
+}
+fun main() {
+    var n = 0
+    val inc = { n += 1 }
+    inc()
+    inc()
+    println(n)
+
+    var ps = [P(1), P(2)]
+    for (p in ps) print("${p.n} ")
+    ps.add(P(3))
+    println(ps)
+    val a = ps[0]
+    println(a)
+    ps.add(P(4))                   // `a` is not used any more
+    var i = 0
+    while (i < ps.size) {
+        val cur = ps[i]
+        println(cur.n)
+        ps[i].n = cur.n * 10
+        i++
+    }
+    println(ps)
+    val b = ps[0]
+    if (b.n > 100) ps.clear() else println("kept ${b.n}")
+    println(check(mut ref ps))
+
+    var c = C()
+    c.prune()
+    c.tally()
+    println("${c.xs} ${c.count}")
+    println(Builder().with("hello").with("nova").build())
+}

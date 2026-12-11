@@ -1,0 +1,2 @@
+// expect: the lambda changes 'xs'
+fun main() { var xs = [1, 2]; xs.forEach { xs.add(it) } }

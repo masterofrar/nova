@@ -1,0 +1,3 @@
+// expect: was moved and can't be used again
+class Conn(val host: String) { consume fun close(): String = "closed" }
+fun main() { val c = Conn("db"); c.close(); println(c.host) }

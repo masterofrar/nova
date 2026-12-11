@@ -1,0 +1,3 @@
+// expect: can't be changed while the loop over
+class C { var xs: List<Int> = []; mut fun go() { for (x in xs) { xs.add(x) } } }
+fun main() { var c = C(); c.go() }

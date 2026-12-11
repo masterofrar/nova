@@ -177,10 +177,10 @@ class Parser:
                 self.next()
                 mods.add(t.value)
                 continue
-            if t.kind == "IDENT" and t.value in ("async", "operator", "infix"):
+            if t.kind == "IDENT" and t.value in ("async", "operator", "infix", "consume"):
                 nxt = self.peek(1)
                 if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
-                        (nxt.kind == "IDENT" and nxt.value in ("async", "operator", "infix")):
+                        (nxt.kind == "IDENT" and nxt.value in ("async", "operator", "infix", "consume")):
                     self.next()
                     mods.add(t.value)
                     continue

@@ -1,0 +1,4 @@
+// expect: while an earlier argument of the same call lends it as `mut ref`
+data class P(var n: Int)
+fun f(a: mut ref P, b: Int) {}
+fun main() { var x = P(1); f(mut ref x, x.n) }

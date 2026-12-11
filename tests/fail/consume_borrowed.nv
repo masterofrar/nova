@@ -1,0 +1,4 @@
+// expect: but 'c' is only borrowed
+class Conn(val host: String) { consume fun close(): String = "closed" }
+fun shut(c: ref Conn) { c.close() }
+fun main() { val c = Conn("db"); shut(ref c) }

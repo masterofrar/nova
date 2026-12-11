@@ -1,0 +1,4 @@
+// expect: used twice in one call
+data class B(var v: Int)
+fun f(a: ref B, b: mut ref B) {}
+fun main() { var x = B(0); f(ref x, mut ref x) }

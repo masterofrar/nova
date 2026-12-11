@@ -11,15 +11,29 @@ from .diagnostics import NovaError
 
 
 class State:
-    def __init__(self, moved=None):
-        self.moved = dict(moved or {})   # VarInfo -> loc of the move
+    def __init__(self, moved=None, partial=None):
+        self.moved = dict(moved or {})       # VarInfo -> loc of the move
+        self.partial = dict(partial or {})   # (VarInfo, field path) -> loc: a field moved out
 
     def copy(self):
-        return State(self.moved)
+        return State(self.moved, self.partial)
 
     def merge(self, other):
         for k, v in other.moved.items():
             self.moved.setdefault(k, v)
+        for k, v in other.partial.items():
+            self.partial.setdefault(k, v)
+
+
+def field_path(e):
+    """(VarInfo, ('a', 'b')) for x.a.b where x is a local, else None."""
+    path = []
+    while isinstance(e, A.Member) and getattr(e, "kind", None) == "field":
+        path.append(e.name)
+        e = e.obj
+    if isinstance(e, A.Name) and getattr(e, "kind", None) == "var" and path:
+        return e.var, tuple(reversed(path))
+    return None
 
 
 class Ownership:
@@ -87,10 +101,19 @@ class Ownership:
             if isinstance(t, A.Name) and getattr(t, "kind", None) == "var":
                 if s.op == "=":
                     st.moved.pop(t.var, None)   # reassignment gives it a new value
+                    for k in [k for k in st.partial if k[0] is t.var]:
+                        del st.partial[k]
                 else:
                     self.expr(t, st, move=False)
             else:
-                self.expr(t, st, move=False)
+                fp = field_path(t) if s.op == "=" else None
+                if fp is not None:
+                    v, path = fp
+                    for k in [k for k in st.partial if k[0] is v and k[1][:len(path)] == path]:
+                        del st.partial[k]          # the field gets a new value
+                    self.expr(t.obj, st, move=False)
+                else:
+                    self.expr(t, st, move=False)
         elif isinstance(s, A.Return):
             if s.value is not None:
                 self.expr(s.value, st, move=True)
@@ -112,6 +135,10 @@ class Ownership:
             if v not in before and v not in self.loop_vars[-1]:
                 self.err(f"'{v.name}' is moved inside a loop, so the next iteration can't use it", loc,
                          hint=f"lend it with `ref {v.name}`, or make a copy with `{v.name}.copy()`")
+        for (v, path), loc in inner.partial.items():
+            if (v, path) not in st.partial and v not in self.loop_vars[-1]:
+                self.err(f"'{v.name}.{'.'.join(path)}' is moved out inside a loop, so the next iteration can't use it",
+                         loc, hint=f"use `{v.name}.{'.'.join(path)}.copy()`")
         self.loop_vars.pop()
         st.merge(inner)
 
@@ -124,12 +151,20 @@ class Ownership:
                      hint=f"pass it with `ref {v.name}` to lend it instead, or make a copy with `.copy()`",
                      note=(st.moved[v], f"'{v.name}' was moved at line {st.moved[v].line}"))
             return
+        for (pv, path), loc in st.partial.items():
+            if pv is v:
+                self.err(f"'{v.name}' can't be used as a whole: its '{'.'.join(path)}' was moved out at line {loc.line}",
+                         e.loc, hint=f"use `{v.name}.{'.'.join(path)}.copy()` where it was taken, "
+                                     f"or give '{v.name}.{'.'.join(path)}' a new value first")
+                return
         if not move or is_cheap(v.ty) or isinstance(v.ty, (RefTy, FnTy)):
             return
         if self.in_lambda and v not in self.lambda_vars[-1]:
             self.err(f"a lambda can't take ownership of '{v.name}'; borrow it or use `.copy()`", e.loc)
             return
         st.moved[v] = e.loc
+        if isinstance(e, A.Name):
+            e.moved_node = True
 
     def expr(self, e, st, move):
         if e is None:
@@ -161,6 +196,31 @@ class Ownership:
             self.expr(e.right, st, False)
             return
         if isinstance(e, A.Member):
+            fp = field_path(e)
+            if fp is not None:
+                v, path = fp
+                if v in st.moved:
+                    self.use(v, e, st, False)
+                    return
+                for (pv, pp), loc in st.partial.items():
+                    n = min(len(pp), len(path))
+                    if pv is v and pp[:n] == path[:n]:
+                        self.err(f"'{v.name}.{'.'.join(pp)}' was moved out and can't be used again", e.loc,
+                                 hint=f"use `.copy()` where it was taken", note=(loc, f"moved out at line {loc.line}"))
+                        return
+                if move and not is_cheap(getattr(e, "ty", None) or UNIT) and not isinstance(e.ty, (RefTy, FnTy)) \
+                        and v.kind != "global" and not isinstance(v.ty, RefTy):
+                    t = strip_ref(v.ty)
+                    if isinstance(t, ClassTy) and getattr(t.info, "has_deinit", False):
+                        self.err(f"can't move '{'.'.join(path)}' out of '{v.name}': {t.info.name} has a deinit, "
+                                 f"so its fields stay together", e.loc, hint=f"use `{v.name}.{'.'.join(path)}.copy()`")
+                        return
+                    if self.in_lambda and v not in self.lambda_vars[-1]:
+                        self.err(f"a lambda can't take '{v.name}.{'.'.join(path)}' out; use `.copy()`", e.loc)
+                        return
+                    st.partial[(v, path)] = e.loc
+                    e.moved_node = True
+                return
             self.expr(e.obj, st, getattr(e, "kind", None) == "await")
             return
         if isinstance(e, A.Index):
@@ -243,7 +303,8 @@ class Ownership:
     def call(self, e, st):
         k = getattr(e, "kind", None)
         recv = getattr(e, "recv", None)
-        consuming = k == "builtin_method" and getattr(e, "builtin", "") in ("join", "await", "awaitAll", "joinAll")
+        consuming = (k == "builtin_method" and getattr(e, "builtin", "") in ("join", "await", "awaitAll", "joinAll")) \
+            or getattr(recv, "consumed", False)
         if recv is not None:
             self.expr(recv, st, consuming)
         elif isinstance(e.callee, A.Member):

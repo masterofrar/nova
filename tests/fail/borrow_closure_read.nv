@@ -1,0 +1,2 @@
+// expect: the lambda 'inc' changes it and is used again later
+fun main() { var count = 0; val inc = { count += 1 }; inc(); println(count); inc() }

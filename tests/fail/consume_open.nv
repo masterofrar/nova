@@ -1,0 +1,3 @@
+// expect: consume methods are only for final classes
+open class Conn(val host: String) { consume fun close(): String = "closed" }
+fun main() { println(Conn("x").host) }

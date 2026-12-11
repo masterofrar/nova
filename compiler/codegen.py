@@ -470,9 +470,10 @@ class Gen:
                 # overrides too: an inherent method avoids ambiguity when two interfaces share a name
                 own = [tv for tv in m.type_params if tv.name not in info.tvars]
                 gen = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in own) or None
-                g, ps, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", generic=gen)
+                kw = "mut self" if m.is_consume else ("&mut self" if m.is_mut else "&self")
+                g, ps, r = self.method_sig(m, kw, generic=gen)
                 self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
-                self.emit("        let this = self;")
+                self.emit("        let mut this = self;" if m.is_consume else "        let this = self;")
                 self.gen_body(m, Ctx(cls=info, ret=m.ret), indent=2)
                 self.emit("    }")
         for sm in info.statics.values():
@@ -2335,6 +2336,9 @@ class Gen:
                 return f"{self.place_mut(e.recv)}.remove_at({a(0)})"
             if name == "removeLast":
                 return f"{self.place_mut(e.recv)}.pop().expect(\"list is empty\")"
+            if name in ("removeIf", "retainAll"):
+                neg = "!" if name == "removeIf" else ""
+                return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {self.place_mut(e.recv)}.retain(|__x| {neg}__f(__x)); }}"
             if name == "clear":
                 return f"{self.place_mut(e.recv)}.clear()"
             if name == "contains":

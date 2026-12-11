@@ -298,7 +298,11 @@ class FunInfo:
 
     @property
     def is_mut(self):
-        return "mut" in self.modifiers
+        return "mut" in self.modifiers or "consume" in self.modifiers
+
+    @property
+    def is_consume(self):
+        return "consume" in self.modifiers
 
     @property
     def is_override(self):

@@ -1,0 +1,3 @@
+// expect: can't be changed while 'a' still borrows from it
+data class Item(val n: String)
+fun main() { var xs = [Item("a")]; val a = xs[0]; xs.add(Item("b")); println(a) }
