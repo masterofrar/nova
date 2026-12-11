@@ -1,4 +1,4 @@
-// expect-runtime: is being changed (update { }) and can't be read at the same time
+// expect-runtime: this Rc value is being changed
 fun main() {
     val a = Rc([1, 2])
     a.update { list -> a.read { println(it.size) } }
