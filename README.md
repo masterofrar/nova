@@ -20,10 +20,12 @@ fun main() {
 }
 ```
 
-**Status: prototype, Stages 1 and 3 done.** The core language works, including C#/Java-style
-inheritance, plus a first version of the ownership checker. Concurrency also works:
-threads, channels, parallel loops and async/await. Reflection, the standard library and
-the tooling come in later stages (see the roadmap below).
+**Status: prototype, Stages 1, 2, 3 and 5 done.** The core language works, including C#/Java-style
+inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop) and
+concurrency (threads, channels, parallel loops, async/await). The standard library covers
+files, processes, time, math, JSON/CSV/TOML, regular expressions, hashing, logging, TCP/UDP,
+an HTTP client and server, SQLite and a test runner. Reflection and more tooling come
+later (see the roadmap below).
 
 ## Requirements
 
@@ -47,21 +49,24 @@ Or do it by hand:
 ./nova build examples/shapes.nv --release -o shapes
 ./shapes                              # a standalone native program
 ./nova check myprogram.nv             # report errors without building
-python3 tests/run_tests.py            # run the test suite
+./nova test tests/unit/shop_test.nv   # run a file's @Test functions
+./nova run examples/http_server.nv    # a JSON web API that tests itself
+python3 tests/run_tests.py            # run the compiler's own test suite
 ```
 
 On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.3.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.4.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
 - a value's type when you hover over it
 - jumping to definitions with Ctrl+click
 - an outline of your file
-- a ▶ Run button
+- completion for the standard library (type `Fs.`, `Json.` or `server.` to see its members)
+- a ▶ Run button, plus **Nova: Run Tests in This File** and **Nova: Run Benchmarks in This File**
 
 To install it, open the Extensions view in VS Code, click the `...` menu, choose
 **Install from VSIX...** and pick the file. Then open the Nova folder with **File → Open Folder**.
@@ -465,6 +470,102 @@ val total = taskScope {                       // every task inside finishes befo
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
 `.await` or channel wait. The scope then raises the first real error.
 
+## Standard library
+
+Everything below is available in every program; there's nothing to import. Functions that can
+fail return a `Result<T, String>`, so you handle the error, propagate it with `?`, or stop
+with `!!`.
+
+| Area | What's there |
+|---|---|
+| Files and paths | `Fs` (read/write/append text, lines and bytes; list, walk, copy, move, remove; size, modified time), `Path` (join, parent, fileName, extension, normalize, absolute) |
+| Operating system | `Os` (environment variables, arguments, cwd, platform, exit), `Process` (run with captured output, shell, spawn with pipes), `Cli` (flags, options with defaults, positional arguments, subcommands, generated help) |
+| Time | `Duration` (`5.sec`, `200.ms`, `2.hours`; `sleep(200.ms)` works), `Instant` (timing), `DateTime` (UTC, ISO 8601 parse and format, `format("EEE d MMM yyyy")`, calendar arithmetic) |
+| Math | `Math` (trigonometry, logs, powers, rounding, gcd/lcm, primes), `Random` (seeded and repeatable, or unseeded), `BigInt` (any size), `Decimal` (exact, for money), `Stats` (mean, median, percentiles, standard deviation, correlation) |
+| Data formats | `Json` (parse, build, path lookups like `"users[0].name"`, pretty printing), `Csv` (RFC 4180 quoting, records with headers), `Toml` (configuration files, read into `Json`) |
+| Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, flags), `"\\d+".toRegex()` |
+| Hashing and encoding | `Hash` (SHA-256, HMAC-SHA256, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
+| Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
+| Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
+| Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup` |
+| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, `start()` on a free port or `listen(8080)`), `Http` client (get/post/put/delete, JSON, redirects, timeouts) |
+| Databases | the `Database` interface and `Sqlite` (parameters with `?`, rows as `Json`); it links the system SQLite library only when a program uses it |
+| Testing | `@Test` and `@Bench` functions, `assertEq`, `assertNotEq`, `assertTrue`, `assertClose`, `assertFails` |
+
+A web API in a few lines (see `examples/http_server.nv` for a complete one with its own client tests):
+
+```kotlin
+data class Greeting(val to: String, val times: Int)
+
+fun main() {
+    val server = HttpServer()
+    server.get("/hello/:name") { req ->
+        val name = req.param("name") ?: "world"
+        val times = req.query("times")?.toIntOrNull() ?: 1
+        HttpResponse.json(Json.obj().set("message", "hi $name").set("times", times))
+    }
+    server.post("/echo") { req ->
+        val body = req.json()
+        if (body.isErr()) return@post HttpResponse.json(Json.obj().set("error", "send JSON"), 400)
+        HttpResponse.json(body!!)
+    }
+    server.listen(8080)!!
+}
+```
+
+Files, JSON and the command line:
+
+```kotlin
+fun main() {
+    val cli = Cli("wordcount", "Counts words in a file")
+        .flag("json", "j", "print JSON")
+        .positional("file", "the file to read")
+    val parsed = cli.parse(Os.args())
+    if (parsed.isErr()) { println(parsed.errorOrNull()); Os.exit(2) }
+    val args = parsed!!
+    val file = args.positional("file")!!
+
+    val text = Fs.readText(file)
+    if (text.isErr()) { println("can't read it: ${text.errorOrNull()}"); Os.exit(1) }
+    val words = Regex("\\w+").findAll(text!!).size
+    if (args.flag("json")) println(Json.obj().set("file", file).set("words", words))
+    else println("$file: $words words")
+}
+```
+
+### Tests and benchmarks
+
+Put `@Test` functions in any file and run them with `nova test`. Each test runs on its own;
+a failing assertion or any other error marks that test as failed and the others keep going.
+Add words after the file name to run only the tests whose names contain them.
+
+```kotlin
+fun parsePrice(text: String): Decimal = Decimal.parse(text.trim())!!
+
+@Test fun addsPrices() {
+    assertEq(parsePrice("19.99") + parsePrice("0.01"), Decimal.of(20))
+}
+
+@Test fun rejectsBadPrices() {
+    val msg = assertFails { parsePrice("abc") }
+    assertTrue(msg.contains("not a decimal"))
+}
+
+@Bench fun parseManyPrices() {
+    for (i in 0 until 100) parsePrice("12.50")
+}
+```
+
+```
+$ nova test prices.nv
+running 2 tests in prices.nv
+  ok    addsPrices (21.3 µs)
+  ok    rejectsBadPrices (35.0 µs)
+
+2 passed in 98.2 µs
+$ nova bench prices.nv            # builds with optimizations, then times each @Bench
+```
+
 ## How it works
 
 Nova compiles ahead of time, in these stages:
@@ -488,10 +589,14 @@ Inheritance is lowered to Rust in four steps:
 ```
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  borrows.py  codegen.py
             cheader.py  driver.py
-runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers, concurrency (conc.rs)
-tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime errors)
+stdlib/     the standard library's Nova declarations (time, os, math, data, sys, net, db); the classes
+            marked @native are implemented in the runtime
+runtime/    nova_rt Rust crate: strings, printing, collections, concurrency (conc.rs) and the standard
+            library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite)
+tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime
+            errors), unit/ (files for `nova test`)
 examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
-            clib (a C program calling a Nova library)
+            http_server (a JSON API that tests itself), clib (a C program calling a Nova library)
 ```
 
 ## Roadmap
@@ -502,9 +607,9 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 2. Safety | ownership and borrow checker (moves, partial moves, borrow lifetimes, loops, lambdas, calls), `consume fun`, `Rc`/`Weak`, `SharedRw`, `AtomicBool`, Send checks, `deinit`, `defer`, `unsafe`, `Ptr<T>`, `extern "C"`, C number types, `@repr(C)`, `@export` + `nova build --lib`, overflow checks | **done** |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
-| 5. Standard library | files, JSON, regex, time, TCP, HTTP, SQLite | planned |
-| 6. Tools and platforms | VS Code extension (errors, hover, go to definition, outline, run/build) | **started** |
-| | `nova new/test/fmt`, a language server for other IDEs, cross-compilation targets, CI | planned |
+| 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
+| 6. Tools and platforms | VS Code extension (errors, hover, go to definition, outline, standard-library completion, run/build/test) | **started** |
+| | `nova new/fmt`, a language server for other IDEs, cross-compilation targets, CI | planned |
 
 ### Known limits of the prototype
 
@@ -524,6 +629,21 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - Not supported: `lateinit`, enum constants with their own bodies, `inner` classes,
   declaration-site variance (`out`/`in` are accepted and ignored), `equals`/`hashCode`
   overrides (data classes get them automatically).
-- Inside a lambda, `return` is not allowed; the last expression is the lambda's result.
+- Inside a lambda, a plain `return` is not allowed; the last expression is the lambda's result.
+  To leave early, write `return@name value`, where `name` is the function the lambda was passed
+  to (for example `return@get` inside `server.get("/x") { ... }`).
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.
 - Error messages for rare cases come from the Rust backend, labelled as such.
+
+Standard library limits:
+
+- HTTP is HTTP/1.1 over plain TCP. TLS (https), HTTP/2 and compression aren't included yet;
+  `Http.get("https://...")` returns an error that says so.
+- The HTTP server uses one thread per open connection (up to 1024 at once). That's fine for
+  services and tools, not for tens of thousands of idle connections.
+- `DateTime` is UTC only; time zones aren't included yet.
+- `Regex` has no look-ahead or look-behind.
+- `Json` values can't be turned into your own data classes automatically yet; that comes with
+  reflection (Stage 4). Read fields with `json["name"]?.asString()` and similar.
+- `Sqlite` needs the SQLite library on the machine that builds the program (`libsqlite3-dev`
+  on Linux; macOS has it built in).

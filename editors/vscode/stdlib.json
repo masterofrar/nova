@@ -1,0 +1,2612 @@
+{
+ "types": {
+  "Json": {
+   "kind": "class",
+   "module": "data",
+   "ctor": null,
+   "members": [
+    {
+     "name": "kind",
+     "kind": "method",
+     "sig": "fun kind(): String"
+    },
+    {
+     "name": "isNull",
+     "kind": "method",
+     "sig": "fun isNull(): Bool"
+    },
+    {
+     "name": "isObject",
+     "kind": "method",
+     "sig": "fun isObject(): Bool"
+    },
+    {
+     "name": "isArray",
+     "kind": "method",
+     "sig": "fun isArray(): Bool"
+    },
+    {
+     "name": "asString",
+     "kind": "method",
+     "sig": "fun asString(): String?"
+    },
+    {
+     "name": "asInt",
+     "kind": "method",
+     "sig": "fun asInt(): Int?"
+    },
+    {
+     "name": "asFloat",
+     "kind": "method",
+     "sig": "fun asFloat(): Float?"
+    },
+    {
+     "name": "asBool",
+     "kind": "method",
+     "sig": "fun asBool(): Bool?"
+    },
+    {
+     "name": "items",
+     "kind": "method",
+     "sig": "fun items(): List<Json>"
+    },
+    {
+     "name": "keys",
+     "kind": "method",
+     "sig": "fun keys(): List<String>"
+    },
+    {
+     "name": "size",
+     "kind": "method",
+     "sig": "fun size(): Int"
+    },
+    {
+     "name": "has",
+     "kind": "method",
+     "sig": "fun has(key: String): Bool"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(key: String): Json?"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(index: Int): Json?"
+    },
+    {
+     "name": "path",
+     "kind": "method",
+     "sig": "fun path(path: String): Json?"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(key: String, value: Json): Json"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(key: String, value: String): Json"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(key: String, value: Int): Json"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(key: String, value: Float): Json"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(key: String, value: Bool): Json"
+    },
+    {
+     "name": "remove",
+     "kind": "method",
+     "sig": "fun remove(key: String): Json"
+    },
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: Json): Json"
+    },
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: String): Json"
+    },
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: Int): Json"
+    },
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: Float): Json"
+    },
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: Bool): Json"
+    },
+    {
+     "name": "stringify",
+     "kind": "method",
+     "sig": "fun stringify(): String"
+    },
+    {
+     "name": "pretty",
+     "kind": "method",
+     "sig": "fun pretty(): String"
+    }
+   ],
+   "statics": [
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String): Result<Json, String>"
+    },
+    {
+     "name": "obj",
+     "kind": "method",
+     "sig": "fun obj(): Json"
+    },
+    {
+     "name": "array",
+     "kind": "method",
+     "sig": "fun array(): Json"
+    },
+    {
+     "name": "ofNull",
+     "kind": "method",
+     "sig": "fun ofNull(): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: String): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: Int): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: Float): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: Bool): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(values: ref List<Json>): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(values: ref List<String>): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(values: ref List<Int>): Json"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(values: ref Map<String, String>): Json"
+    }
+   ]
+  },
+  "Csv": {
+   "kind": "object",
+   "module": "data",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String, separator: String = …): Result<List<List<String>>, String>"
+    },
+    {
+     "name": "parseRecords",
+     "kind": "method",
+     "sig": "fun parseRecords(text: String, separator: String = …): Result<List<Map<String, String>>, String>"
+    },
+    {
+     "name": "write",
+     "kind": "method",
+     "sig": "fun write(rows: ref List<List<String>>, separator: String = …): String"
+    }
+   ]
+  },
+  "Toml": {
+   "kind": "object",
+   "module": "data",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String): Result<Json, String>"
+    }
+   ]
+  },
+  "Regex": {
+   "kind": "class",
+   "module": "data",
+   "ctor": "Regex(pattern: String, ignoreCase: Bool = …, multiline: Bool = …)",
+   "members": [
+    {
+     "name": "pattern",
+     "kind": "property",
+     "sig": "val pattern: String"
+    },
+    {
+     "name": "matches",
+     "kind": "method",
+     "sig": "fun matches(text: String): Bool"
+    },
+    {
+     "name": "containsMatchIn",
+     "kind": "method",
+     "sig": "fun containsMatchIn(text: String): Bool"
+    },
+    {
+     "name": "find",
+     "kind": "method",
+     "sig": "fun find(text: String): RegexMatch?"
+    },
+    {
+     "name": "matchEntire",
+     "kind": "method",
+     "sig": "fun matchEntire(text: String): RegexMatch?"
+    },
+    {
+     "name": "findAll",
+     "kind": "method",
+     "sig": "fun findAll(text: String): List<RegexMatch>"
+    },
+    {
+     "name": "replace",
+     "kind": "method",
+     "sig": "fun replace(text: String, replacement: String): String"
+    },
+    {
+     "name": "replace",
+     "kind": "method",
+     "sig": "fun replace(text: String, transform: (RegexMatch) -> String): String"
+    },
+    {
+     "name": "replaceFirst",
+     "kind": "method",
+     "sig": "fun replaceFirst(text: String, replacement: String): String"
+    },
+    {
+     "name": "split",
+     "kind": "method",
+     "sig": "fun split(text: String): List<String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "compile",
+     "kind": "method",
+     "sig": "fun compile(pattern: String, ignoreCase: Bool = …, multiline: Bool = …): Result<Regex, String>"
+    },
+    {
+     "name": "escape",
+     "kind": "method",
+     "sig": "fun escape(text: String): String"
+    }
+   ]
+  },
+  "RegexMatch": {
+   "kind": "class",
+   "module": "data",
+   "ctor": null,
+   "members": [
+    {
+     "name": "value",
+     "kind": "property",
+     "sig": "val value: String"
+    },
+    {
+     "name": "start",
+     "kind": "property",
+     "sig": "val start: Int"
+    },
+    {
+     "name": "end",
+     "kind": "property",
+     "sig": "val end: Int"
+    },
+    {
+     "name": "group",
+     "kind": "method",
+     "sig": "fun group(index: Int): String?"
+    },
+    {
+     "name": "named",
+     "kind": "method",
+     "sig": "fun named(name: String): String?"
+    },
+    {
+     "name": "groups",
+     "kind": "method",
+     "sig": "fun groups(): List<String?>"
+    },
+    {
+     "name": "groupCount",
+     "kind": "method",
+     "sig": "fun groupCount(): Int"
+    }
+   ],
+   "statics": []
+  },
+  "Database": {
+   "kind": "interface",
+   "module": "db",
+   "ctor": null,
+   "members": [
+    {
+     "name": "execute",
+     "kind": "method",
+     "sig": "fun execute(sql: String, vararg params: Json): Result<Int, String>"
+    },
+    {
+     "name": "query",
+     "kind": "method",
+     "sig": "fun query(sql: String, vararg params: Json): Result<List<Json>, String>"
+    },
+    {
+     "name": "queryOne",
+     "kind": "method",
+     "sig": "fun queryOne(sql: String, vararg params: Json): Result<Json?, String>"
+    },
+    {
+     "name": "executeScript",
+     "kind": "method",
+     "sig": "fun executeScript(sql: String): Result<Unit, String>"
+    },
+    {
+     "name": "lastInsertId",
+     "kind": "method",
+     "sig": "fun lastInsertId(): Int"
+    }
+   ],
+   "statics": []
+  },
+  "SqliteConnection": {
+   "kind": "class",
+   "module": "db",
+   "ctor": null,
+   "members": [
+    {
+     "name": "execute",
+     "kind": "method",
+     "sig": "fun execute(sql: String, params: List<Json>): Result<Int, String>"
+    },
+    {
+     "name": "query",
+     "kind": "method",
+     "sig": "fun query(sql: String, params: List<Json>): Result<List<Json>, String>"
+    },
+    {
+     "name": "queryOne",
+     "kind": "method",
+     "sig": "fun queryOne(sql: String, params: List<Json>): Result<Json?, String>"
+    },
+    {
+     "name": "executeScript",
+     "kind": "method",
+     "sig": "fun executeScript(sql: String): Result<Unit, String>"
+    },
+    {
+     "name": "lastInsertId",
+     "kind": "method",
+     "sig": "fun lastInsertId(): Int"
+    }
+   ],
+   "statics": [
+    {
+     "name": "open",
+     "kind": "method",
+     "sig": "fun open(path: String): Result<SqliteConnection, String>"
+    },
+    {
+     "name": "version",
+     "kind": "method",
+     "sig": "fun version(): String"
+    }
+   ]
+  },
+  "Sqlite": {
+   "kind": "class",
+   "module": "db",
+   "ctor": null,
+   "members": [
+    {
+     "name": "execute",
+     "kind": "method",
+     "sig": "fun execute(sql: String, vararg params: Json): Result<Int, String>"
+    },
+    {
+     "name": "query",
+     "kind": "method",
+     "sig": "fun query(sql: String, vararg params: Json): Result<List<Json>, String>"
+    },
+    {
+     "name": "queryOne",
+     "kind": "method",
+     "sig": "fun queryOne(sql: String, vararg params: Json): Result<Json?, String>"
+    },
+    {
+     "name": "executeScript",
+     "kind": "method",
+     "sig": "fun executeScript(sql: String): Result<Unit, String>"
+    },
+    {
+     "name": "lastInsertId",
+     "kind": "method",
+     "sig": "fun lastInsertId(): Int"
+    }
+   ],
+   "statics": [
+    {
+     "name": "open",
+     "kind": "method",
+     "sig": "fun open(path: String): Result<Sqlite, String>"
+    },
+    {
+     "name": "version",
+     "kind": "method",
+     "sig": "fun version(): String"
+    }
+   ]
+  },
+  "Math": {
+   "kind": "object",
+   "module": "math",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "PI",
+     "kind": "property",
+     "sig": "val PI: Float"
+    },
+    {
+     "name": "E",
+     "kind": "property",
+     "sig": "val E: Float"
+    },
+    {
+     "name": "TAU",
+     "kind": "property",
+     "sig": "val TAU: Float"
+    },
+    {
+     "name": "sin",
+     "kind": "method",
+     "sig": "fun sin(x: Float): Float"
+    },
+    {
+     "name": "cos",
+     "kind": "method",
+     "sig": "fun cos(x: Float): Float"
+    },
+    {
+     "name": "tan",
+     "kind": "method",
+     "sig": "fun tan(x: Float): Float"
+    },
+    {
+     "name": "asin",
+     "kind": "method",
+     "sig": "fun asin(x: Float): Float"
+    },
+    {
+     "name": "acos",
+     "kind": "method",
+     "sig": "fun acos(x: Float): Float"
+    },
+    {
+     "name": "atan",
+     "kind": "method",
+     "sig": "fun atan(x: Float): Float"
+    },
+    {
+     "name": "atan2",
+     "kind": "method",
+     "sig": "fun atan2(y: Float, x: Float): Float"
+    },
+    {
+     "name": "sinh",
+     "kind": "method",
+     "sig": "fun sinh(x: Float): Float"
+    },
+    {
+     "name": "cosh",
+     "kind": "method",
+     "sig": "fun cosh(x: Float): Float"
+    },
+    {
+     "name": "tanh",
+     "kind": "method",
+     "sig": "fun tanh(x: Float): Float"
+    },
+    {
+     "name": "exp",
+     "kind": "method",
+     "sig": "fun exp(x: Float): Float"
+    },
+    {
+     "name": "ln",
+     "kind": "method",
+     "sig": "fun ln(x: Float): Float"
+    },
+    {
+     "name": "log10",
+     "kind": "method",
+     "sig": "fun log10(x: Float): Float"
+    },
+    {
+     "name": "log2",
+     "kind": "method",
+     "sig": "fun log2(x: Float): Float"
+    },
+    {
+     "name": "log",
+     "kind": "method",
+     "sig": "fun log(x: Float, base: Float): Float"
+    },
+    {
+     "name": "pow",
+     "kind": "method",
+     "sig": "fun pow(x: Float, y: Float): Float"
+    },
+    {
+     "name": "pow",
+     "kind": "method",
+     "sig": "fun pow(x: Int, y: Int): Int"
+    },
+    {
+     "name": "sqrt",
+     "kind": "method",
+     "sig": "fun sqrt(x: Float): Float"
+    },
+    {
+     "name": "cbrt",
+     "kind": "method",
+     "sig": "fun cbrt(x: Float): Float"
+    },
+    {
+     "name": "hypot",
+     "kind": "method",
+     "sig": "fun hypot(x: Float, y: Float): Float"
+    },
+    {
+     "name": "floor",
+     "kind": "method",
+     "sig": "fun floor(x: Float): Float"
+    },
+    {
+     "name": "ceil",
+     "kind": "method",
+     "sig": "fun ceil(x: Float): Float"
+    },
+    {
+     "name": "round",
+     "kind": "method",
+     "sig": "fun round(x: Float): Float"
+    },
+    {
+     "name": "round",
+     "kind": "method",
+     "sig": "fun round(x: Float, digits: Int): Float"
+    },
+    {
+     "name": "trunc",
+     "kind": "method",
+     "sig": "fun trunc(x: Float): Float"
+    },
+    {
+     "name": "sign",
+     "kind": "method",
+     "sig": "fun sign(x: Float): Float"
+    },
+    {
+     "name": "isNaN",
+     "kind": "method",
+     "sig": "fun isNaN(x: Float): Bool"
+    },
+    {
+     "name": "isInfinite",
+     "kind": "method",
+     "sig": "fun isInfinite(x: Float): Bool"
+    },
+    {
+     "name": "isFinite",
+     "kind": "method",
+     "sig": "fun isFinite(x: Float): Bool"
+    },
+    {
+     "name": "toRadians",
+     "kind": "method",
+     "sig": "fun toRadians(degrees: Float): Float"
+    },
+    {
+     "name": "toDegrees",
+     "kind": "method",
+     "sig": "fun toDegrees(radians: Float): Float"
+    },
+    {
+     "name": "clamp",
+     "kind": "method",
+     "sig": "fun clamp(x: Float, lo: Float, hi: Float): Float"
+    },
+    {
+     "name": "clamp",
+     "kind": "method",
+     "sig": "fun clamp(x: Int, lo: Int, hi: Int): Int"
+    },
+    {
+     "name": "lerp",
+     "kind": "method",
+     "sig": "fun lerp(a: Float, b: Float, t: Float): Float"
+    },
+    {
+     "name": "gcd",
+     "kind": "method",
+     "sig": "fun gcd(a: Int, b: Int): Int"
+    },
+    {
+     "name": "lcm",
+     "kind": "method",
+     "sig": "fun lcm(a: Int, b: Int): Int"
+    },
+    {
+     "name": "floorDiv",
+     "kind": "method",
+     "sig": "fun floorDiv(a: Int, b: Int): Int"
+    },
+    {
+     "name": "floorMod",
+     "kind": "method",
+     "sig": "fun floorMod(a: Int, b: Int): Int"
+    },
+    {
+     "name": "isPrime",
+     "kind": "method",
+     "sig": "fun isPrime(n: Int): Bool"
+    },
+    {
+     "name": "factorial",
+     "kind": "method",
+     "sig": "fun factorial(n: Int): BigInt"
+    }
+   ]
+  },
+  "Random": {
+   "kind": "class",
+   "module": "math",
+   "ctor": "Random(seed: Int? = …)",
+   "members": [
+    {
+     "name": "nextInt",
+     "kind": "method",
+     "sig": "fun nextInt(until: Int): Int"
+    },
+    {
+     "name": "nextInt",
+     "kind": "method",
+     "sig": "fun nextInt(from: Int, until: Int): Int"
+    },
+    {
+     "name": "nextLong",
+     "kind": "method",
+     "sig": "fun nextLong(): Int"
+    },
+    {
+     "name": "nextFloat",
+     "kind": "method",
+     "sig": "fun nextFloat(): Float"
+    },
+    {
+     "name": "nextFloat",
+     "kind": "method",
+     "sig": "fun nextFloat(from: Float, until: Float): Float"
+    },
+    {
+     "name": "nextBool",
+     "kind": "method",
+     "sig": "fun nextBool(): Bool"
+    },
+    {
+     "name": "nextGaussian",
+     "kind": "method",
+     "sig": "fun nextGaussian(mean: Float = …, stdDev: Float = …): Float"
+    },
+    {
+     "name": "shuffle",
+     "kind": "method",
+     "sig": "fun <T> shuffle(items: mut ref List<T>)"
+    },
+    {
+     "name": "pick",
+     "kind": "method",
+     "sig": "fun <T> pick(items: ref List<T>): T?"
+    },
+    {
+     "name": "sample",
+     "kind": "method",
+     "sig": "fun <T> sample(items: ref List<T>, count: Int): List<T>"
+    },
+    {
+     "name": "bytes",
+     "kind": "method",
+     "sig": "fun bytes(count: Int): List<UInt8>"
+    }
+   ],
+   "statics": []
+  },
+  "BigInt": {
+   "kind": "class",
+   "module": "math",
+   "ctor": null,
+   "members": [
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: BigInt): BigInt"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: BigInt): BigInt"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: BigInt): BigInt"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: BigInt): BigInt"
+    },
+    {
+     "name": "rem",
+     "kind": "method",
+     "sig": "fun rem(other: BigInt): BigInt"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): BigInt"
+    },
+    {
+     "name": "compareTo",
+     "kind": "method",
+     "sig": "fun compareTo(other: BigInt): Int"
+    },
+    {
+     "name": "pow",
+     "kind": "method",
+     "sig": "fun pow(exponent: Int): BigInt"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): BigInt"
+    },
+    {
+     "name": "sign",
+     "kind": "method",
+     "sig": "fun sign(): Int"
+    },
+    {
+     "name": "isZero",
+     "kind": "method",
+     "sig": "fun isZero(): Bool"
+    },
+    {
+     "name": "gcd",
+     "kind": "method",
+     "sig": "fun gcd(other: BigInt): BigInt"
+    },
+    {
+     "name": "toInt",
+     "kind": "method",
+     "sig": "fun toInt(): Int?"
+    },
+    {
+     "name": "toFloat",
+     "kind": "method",
+     "sig": "fun toFloat(): Float"
+    },
+    {
+     "name": "digitCount",
+     "kind": "method",
+     "sig": "fun digitCount(): Int"
+    }
+   ],
+   "statics": [
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: Int): BigInt"
+    },
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String): Result<BigInt, String>"
+    },
+    {
+     "name": "zero",
+     "kind": "method",
+     "sig": "fun zero(): BigInt"
+    },
+    {
+     "name": "one",
+     "kind": "method",
+     "sig": "fun one(): BigInt"
+    }
+   ]
+  },
+  "Decimal": {
+   "kind": "class",
+   "module": "math",
+   "ctor": null,
+   "members": [
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Decimal): Decimal"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Decimal): Decimal"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Decimal): Decimal"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Decimal): Decimal"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Decimal"
+    },
+    {
+     "name": "compareTo",
+     "kind": "method",
+     "sig": "fun compareTo(other: Decimal): Int"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Decimal, scale: Int): Decimal"
+    },
+    {
+     "name": "setScale",
+     "kind": "method",
+     "sig": "fun setScale(scale: Int): Decimal"
+    },
+    {
+     "name": "stripZeros",
+     "kind": "method",
+     "sig": "fun stripZeros(): Decimal"
+    },
+    {
+     "name": "scale",
+     "kind": "method",
+     "sig": "fun scale(): Int"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Decimal"
+    },
+    {
+     "name": "sign",
+     "kind": "method",
+     "sig": "fun sign(): Int"
+    },
+    {
+     "name": "isZero",
+     "kind": "method",
+     "sig": "fun isZero(): Bool"
+    },
+    {
+     "name": "toFloat",
+     "kind": "method",
+     "sig": "fun toFloat(): Float"
+    },
+    {
+     "name": "toBigInt",
+     "kind": "method",
+     "sig": "fun toBigInt(): BigInt"
+    }
+   ],
+   "statics": [
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(value: Int): Decimal"
+    },
+    {
+     "name": "ofFloat",
+     "kind": "method",
+     "sig": "fun ofFloat(value: Float): Result<Decimal, String>"
+    },
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String): Result<Decimal, String>"
+    }
+   ]
+  },
+  "Stats": {
+   "kind": "object",
+   "module": "math",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(values: ref List<Float>): Float"
+    },
+    {
+     "name": "mean",
+     "kind": "method",
+     "sig": "fun mean(values: ref List<Float>): Float"
+    },
+    {
+     "name": "median",
+     "kind": "method",
+     "sig": "fun median(values: ref List<Float>): Float"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(values: ref List<Float>): Float"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(values: ref List<Float>): Float"
+    },
+    {
+     "name": "percentile",
+     "kind": "method",
+     "sig": "fun percentile(values: ref List<Float>, p: Float): Float"
+    },
+    {
+     "name": "variance",
+     "kind": "method",
+     "sig": "fun variance(values: ref List<Float>): Float"
+    },
+    {
+     "name": "stdDev",
+     "kind": "method",
+     "sig": "fun stdDev(values: ref List<Float>): Float"
+    },
+    {
+     "name": "correlation",
+     "kind": "method",
+     "sig": "fun correlation(a: ref List<Float>, b: ref List<Float>): Float"
+    }
+   ]
+  },
+  "Dns": {
+   "kind": "object",
+   "module": "net",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "lookup",
+     "kind": "method",
+     "sig": "fun lookup(host: String): Result<List<String>, String>"
+    }
+   ]
+  },
+  "TcpConnection": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "peerAddress",
+     "kind": "property",
+     "sig": "val peerAddress: String"
+    },
+    {
+     "name": "setTimeout",
+     "kind": "method",
+     "sig": "fun setTimeout(timeout: Duration?)"
+    },
+    {
+     "name": "readLine",
+     "kind": "method",
+     "sig": "fun readLine(): String?"
+    },
+    {
+     "name": "read",
+     "kind": "method",
+     "sig": "fun read(maxBytes: Int = …): List<UInt8>"
+    },
+    {
+     "name": "readAll",
+     "kind": "method",
+     "sig": "fun readAll(): String"
+    },
+    {
+     "name": "write",
+     "kind": "method",
+     "sig": "fun write(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "writeLine",
+     "kind": "method",
+     "sig": "fun writeLine(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "writeBytes",
+     "kind": "method",
+     "sig": "fun writeBytes(bytes: ref List<UInt8>): Result<Unit, String>"
+    },
+    {
+     "name": "close",
+     "kind": "method",
+     "sig": "fun close()"
+    }
+   ],
+   "statics": [
+    {
+     "name": "connect",
+     "kind": "method",
+     "sig": "fun connect(host: String, port: Int, timeout: Duration? = …): Result<TcpConnection, String>"
+    }
+   ]
+  },
+  "TcpListener": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "localPort",
+     "kind": "property",
+     "sig": "val localPort: Int"
+    },
+    {
+     "name": "accept",
+     "kind": "method",
+     "sig": "fun accept(): Result<TcpConnection, String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "bind",
+     "kind": "method",
+     "sig": "fun bind(host: String, port: Int): Result<TcpListener, String>"
+    }
+   ]
+  },
+  "UdpPacket": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "text",
+     "kind": "property",
+     "sig": "val text: String"
+    },
+    {
+     "name": "bytes",
+     "kind": "property",
+     "sig": "val bytes: List<UInt8>"
+    },
+    {
+     "name": "host",
+     "kind": "property",
+     "sig": "val host: String"
+    },
+    {
+     "name": "port",
+     "kind": "property",
+     "sig": "val port: Int"
+    }
+   ],
+   "statics": []
+  },
+  "UdpSocket": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "localPort",
+     "kind": "property",
+     "sig": "val localPort: Int"
+    },
+    {
+     "name": "send",
+     "kind": "method",
+     "sig": "fun send(text: String, host: String, port: Int): Result<Unit, String>"
+    },
+    {
+     "name": "send",
+     "kind": "method",
+     "sig": "fun send(bytes: ref List<UInt8>, host: String, port: Int): Result<Unit, String>"
+    },
+    {
+     "name": "receive",
+     "kind": "method",
+     "sig": "fun receive(maxBytes: Int = …): Result<UdpPacket, String>"
+    },
+    {
+     "name": "setTimeout",
+     "kind": "method",
+     "sig": "fun setTimeout(timeout: Duration?)"
+    }
+   ],
+   "statics": [
+    {
+     "name": "bind",
+     "kind": "method",
+     "sig": "fun bind(host: String, port: Int): Result<UdpSocket, String>"
+    }
+   ]
+  },
+  "HttpRequest": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "method",
+     "kind": "property",
+     "sig": "val method: String"
+    },
+    {
+     "name": "path",
+     "kind": "property",
+     "sig": "val path: String"
+    },
+    {
+     "name": "body",
+     "kind": "property",
+     "sig": "val body: String"
+    },
+    {
+     "name": "bodyBytes",
+     "kind": "property",
+     "sig": "val bodyBytes: List<UInt8>"
+    },
+    {
+     "name": "remoteAddress",
+     "kind": "property",
+     "sig": "val remoteAddress: String"
+    },
+    {
+     "name": "query",
+     "kind": "method",
+     "sig": "fun query(name: String): String?"
+    },
+    {
+     "name": "queries",
+     "kind": "method",
+     "sig": "fun queries(): Map<String, String>"
+    },
+    {
+     "name": "param",
+     "kind": "method",
+     "sig": "fun param(name: String): String?"
+    },
+    {
+     "name": "header",
+     "kind": "method",
+     "sig": "fun header(name: String): String?"
+    },
+    {
+     "name": "headers",
+     "kind": "method",
+     "sig": "fun headers(): Map<String, String>"
+    },
+    {
+     "name": "json",
+     "kind": "method",
+     "sig": "fun json(): Result<Json, String>"
+    },
+    {
+     "name": "form",
+     "kind": "method",
+     "sig": "fun form(): Map<String, String>"
+    }
+   ],
+   "statics": []
+  },
+  "HttpResponse": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "status",
+     "kind": "property",
+     "sig": "val status: Int"
+    },
+    {
+     "name": "body",
+     "kind": "property",
+     "sig": "val body: String"
+    },
+    {
+     "name": "bodyBytes",
+     "kind": "property",
+     "sig": "val bodyBytes: List<UInt8>"
+    },
+    {
+     "name": "isOk",
+     "kind": "method",
+     "sig": "fun isOk(): Bool"
+    },
+    {
+     "name": "header",
+     "kind": "method",
+     "sig": "fun header(name: String): String?"
+    },
+    {
+     "name": "headers",
+     "kind": "method",
+     "sig": "fun headers(): Map<String, String>"
+    },
+    {
+     "name": "json",
+     "kind": "method",
+     "sig": "fun json(): Result<Json, String>"
+    },
+    {
+     "name": "withHeader",
+     "kind": "method",
+     "sig": "fun withHeader(name: String, value: String): HttpResponse"
+    },
+    {
+     "name": "withStatus",
+     "kind": "method",
+     "sig": "fun withStatus(code: Int): HttpResponse"
+    }
+   ],
+   "statics": [
+    {
+     "name": "text",
+     "kind": "method",
+     "sig": "fun text(body: String, status: Int = …): HttpResponse"
+    },
+    {
+     "name": "html",
+     "kind": "method",
+     "sig": "fun html(body: String, status: Int = …): HttpResponse"
+    },
+    {
+     "name": "json",
+     "kind": "method",
+     "sig": "fun json(value: Json, status: Int = …): HttpResponse"
+    },
+    {
+     "name": "bytes",
+     "kind": "method",
+     "sig": "fun bytes(bytes: ref List<UInt8>, contentType: String, status: Int = …): HttpResponse"
+    },
+    {
+     "name": "status",
+     "kind": "method",
+     "sig": "fun status(code: Int): HttpResponse"
+    },
+    {
+     "name": "redirect",
+     "kind": "method",
+     "sig": "fun redirect(location: String, status: Int = …): HttpResponse"
+    }
+   ]
+  },
+  "HttpServer": {
+   "kind": "class",
+   "module": "net",
+   "ctor": "HttpServer()",
+   "members": [
+    {
+     "name": "port",
+     "kind": "property",
+     "sig": "val port: Int"
+    },
+    {
+     "name": "route",
+     "kind": "method",
+     "sig": "fun route(method: String, path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "post",
+     "kind": "method",
+     "sig": "fun post(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "put",
+     "kind": "method",
+     "sig": "fun put(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "patch",
+     "kind": "method",
+     "sig": "fun patch(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "delete",
+     "kind": "method",
+     "sig": "fun delete(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
+    },
+    {
+     "name": "setMaxBodySize",
+     "kind": "method",
+     "sig": "fun setMaxBodySize(bytes: Int)"
+    },
+    {
+     "name": "setLogging",
+     "kind": "method",
+     "sig": "fun setLogging(on: Bool)"
+    },
+    {
+     "name": "isRunning",
+     "kind": "method",
+     "sig": "fun isRunning(): Bool"
+    },
+    {
+     "name": "start",
+     "kind": "method",
+     "sig": "fun start(port: Int = …, host: String = …): Result<Int, String>"
+    },
+    {
+     "name": "listen",
+     "kind": "method",
+     "sig": "fun listen(port: Int = …, host: String = …): Result<Unit, String>"
+    },
+    {
+     "name": "stop",
+     "kind": "method",
+     "sig": "fun stop()"
+    }
+   ],
+   "statics": []
+  },
+  "Http": {
+   "kind": "object",
+   "module": "net",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(url: String): Result<HttpResponse, String>"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(url: String, headers: ref Map<String, String>): Result<HttpResponse, String>"
+    },
+    {
+     "name": "post",
+     "kind": "method",
+     "sig": "fun post(url: String, body: String, contentType: String = …): Result<HttpResponse, String>"
+    },
+    {
+     "name": "put",
+     "kind": "method",
+     "sig": "fun put(url: String, body: String, contentType: String = …): Result<HttpResponse, String>"
+    },
+    {
+     "name": "delete",
+     "kind": "method",
+     "sig": "fun delete(url: String): Result<HttpResponse, String>"
+    },
+    {
+     "name": "postJson",
+     "kind": "method",
+     "sig": "fun postJson(url: String, value: Json): Result<HttpResponse, String>"
+    },
+    {
+     "name": "putJson",
+     "kind": "method",
+     "sig": "fun putJson(url: String, value: Json): Result<HttpResponse, String>"
+    },
+    {
+     "name": "send",
+     "kind": "method",
+     "sig": "fun send(method: String, url: String, body: String?, headers: ref Map<String, String>): Result<HttpResponse, String>"
+    },
+    {
+     "name": "setTimeout",
+     "kind": "method",
+     "sig": "fun setTimeout(timeout: Duration)"
+    },
+    {
+     "name": "urlEncode",
+     "kind": "method",
+     "sig": "fun urlEncode(text: String): String"
+    },
+    {
+     "name": "urlDecode",
+     "kind": "method",
+     "sig": "fun urlDecode(text: String): String"
+    }
+   ]
+  },
+  "Fs": {
+   "kind": "object",
+   "module": "os",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "readText",
+     "kind": "method",
+     "sig": "fun readText(path: String): Result<String, String>"
+    },
+    {
+     "name": "writeText",
+     "kind": "method",
+     "sig": "fun writeText(path: String, text: String): Result<Unit, String>"
+    },
+    {
+     "name": "appendText",
+     "kind": "method",
+     "sig": "fun appendText(path: String, text: String): Result<Unit, String>"
+    },
+    {
+     "name": "readLines",
+     "kind": "method",
+     "sig": "fun readLines(path: String): Result<List<String>, String>"
+    },
+    {
+     "name": "writeLines",
+     "kind": "method",
+     "sig": "fun writeLines(path: String, lines: ref List<String>): Result<Unit, String>"
+    },
+    {
+     "name": "readBytes",
+     "kind": "method",
+     "sig": "fun readBytes(path: String): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "writeBytes",
+     "kind": "method",
+     "sig": "fun writeBytes(path: String, bytes: ref List<UInt8>): Result<Unit, String>"
+    },
+    {
+     "name": "exists",
+     "kind": "method",
+     "sig": "fun exists(path: String): Bool"
+    },
+    {
+     "name": "isFile",
+     "kind": "method",
+     "sig": "fun isFile(path: String): Bool"
+    },
+    {
+     "name": "isDir",
+     "kind": "method",
+     "sig": "fun isDir(path: String): Bool"
+    },
+    {
+     "name": "list",
+     "kind": "method",
+     "sig": "fun list(dir: String): Result<List<String>, String>"
+    },
+    {
+     "name": "walk",
+     "kind": "method",
+     "sig": "fun walk(dir: String): Result<List<String>, String>"
+    },
+    {
+     "name": "createDir",
+     "kind": "method",
+     "sig": "fun createDir(path: String): Result<Unit, String>"
+    },
+    {
+     "name": "remove",
+     "kind": "method",
+     "sig": "fun remove(path: String): Result<Unit, String>"
+    },
+    {
+     "name": "copy",
+     "kind": "method",
+     "sig": "fun copy(from: String, to: String): Result<Unit, String>"
+    },
+    {
+     "name": "move",
+     "kind": "method",
+     "sig": "fun move(from: String, to: String): Result<Unit, String>"
+    },
+    {
+     "name": "size",
+     "kind": "method",
+     "sig": "fun size(path: String): Result<Int, String>"
+    },
+    {
+     "name": "modified",
+     "kind": "method",
+     "sig": "fun modified(path: String): Result<DateTime, String>"
+    },
+    {
+     "name": "tempDir",
+     "kind": "method",
+     "sig": "fun tempDir(): String"
+    }
+   ]
+  },
+  "Path": {
+   "kind": "object",
+   "module": "os",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "join",
+     "kind": "method",
+     "sig": "fun join(vararg parts: String): String"
+    },
+    {
+     "name": "parent",
+     "kind": "method",
+     "sig": "fun parent(path: String): String?"
+    },
+    {
+     "name": "fileName",
+     "kind": "method",
+     "sig": "fun fileName(path: String): String?"
+    },
+    {
+     "name": "extension",
+     "kind": "method",
+     "sig": "fun extension(path: String): String?"
+    },
+    {
+     "name": "stem",
+     "kind": "method",
+     "sig": "fun stem(path: String): String?"
+    },
+    {
+     "name": "withExtension",
+     "kind": "method",
+     "sig": "fun withExtension(path: String, ext: String): String"
+    },
+    {
+     "name": "isAbsolute",
+     "kind": "method",
+     "sig": "fun isAbsolute(path: String): Bool"
+    },
+    {
+     "name": "absolute",
+     "kind": "method",
+     "sig": "fun absolute(path: String): String"
+    },
+    {
+     "name": "normalize",
+     "kind": "method",
+     "sig": "fun normalize(path: String): String"
+    },
+    {
+     "name": "separator",
+     "kind": "method",
+     "sig": "fun separator(): String"
+    },
+    {
+     "name": "parts",
+     "kind": "method",
+     "sig": "fun parts(path: String): List<String>"
+    }
+   ]
+  },
+  "Os": {
+   "kind": "object",
+   "module": "os",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "env",
+     "kind": "method",
+     "sig": "fun env(name: String): String?"
+    },
+    {
+     "name": "setEnv",
+     "kind": "method",
+     "sig": "fun setEnv(name: String, value: String)"
+    },
+    {
+     "name": "removeEnv",
+     "kind": "method",
+     "sig": "fun removeEnv(name: String)"
+    },
+    {
+     "name": "envAll",
+     "kind": "method",
+     "sig": "fun envAll(): Map<String, String>"
+    },
+    {
+     "name": "args",
+     "kind": "method",
+     "sig": "fun args(): List<String>"
+    },
+    {
+     "name": "programName",
+     "kind": "method",
+     "sig": "fun programName(): String"
+    },
+    {
+     "name": "cwd",
+     "kind": "method",
+     "sig": "fun cwd(): String"
+    },
+    {
+     "name": "setCwd",
+     "kind": "method",
+     "sig": "fun setCwd(path: String): Result<Unit, String>"
+    },
+    {
+     "name": "exit",
+     "kind": "method",
+     "sig": "fun exit(code: Int): Nothing"
+    },
+    {
+     "name": "platform",
+     "kind": "method",
+     "sig": "fun platform(): String"
+    },
+    {
+     "name": "arch",
+     "kind": "method",
+     "sig": "fun arch(): String"
+    },
+    {
+     "name": "pid",
+     "kind": "method",
+     "sig": "fun pid(): Int"
+    },
+    {
+     "name": "homeDir",
+     "kind": "method",
+     "sig": "fun homeDir(): String?"
+    },
+    {
+     "name": "lineSeparator",
+     "kind": "method",
+     "sig": "fun lineSeparator(): String"
+    }
+   ]
+  },
+  "ProcessOutput": {
+   "kind": "class",
+   "module": "os",
+   "ctor": null,
+   "members": [
+    {
+     "name": "exitCode",
+     "kind": "property",
+     "sig": "val exitCode: Int"
+    },
+    {
+     "name": "stdout",
+     "kind": "property",
+     "sig": "val stdout: String"
+    },
+    {
+     "name": "stderr",
+     "kind": "property",
+     "sig": "val stderr: String"
+    },
+    {
+     "name": "success",
+     "kind": "property",
+     "sig": "val success: Bool"
+    }
+   ],
+   "statics": []
+  },
+  "Process": {
+   "kind": "class",
+   "module": "os",
+   "ctor": null,
+   "members": [
+    {
+     "name": "pid",
+     "kind": "property",
+     "sig": "val pid: Int"
+    },
+    {
+     "name": "write",
+     "kind": "method",
+     "sig": "fun write(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "writeLine",
+     "kind": "method",
+     "sig": "fun writeLine(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "closeInput",
+     "kind": "method",
+     "sig": "fun closeInput()"
+    },
+    {
+     "name": "readLine",
+     "kind": "method",
+     "sig": "fun readLine(): String?"
+    },
+    {
+     "name": "readAll",
+     "kind": "method",
+     "sig": "fun readAll(): String"
+    },
+    {
+     "name": "wait",
+     "kind": "method",
+     "sig": "fun wait(): Int"
+    },
+    {
+     "name": "kill",
+     "kind": "method",
+     "sig": "fun kill()"
+    },
+    {
+     "name": "isRunning",
+     "kind": "method",
+     "sig": "fun isRunning(): Bool"
+    }
+   ],
+   "statics": [
+    {
+     "name": "run",
+     "kind": "method",
+     "sig": "fun run(command: String, args: ref List<String> = …, input: String? = …, cwd: String? = …): Result<ProcessOutput, String>"
+    },
+    {
+     "name": "shell",
+     "kind": "method",
+     "sig": "fun shell(line: String): Result<ProcessOutput, String>"
+    },
+    {
+     "name": "spawn",
+     "kind": "method",
+     "sig": "fun spawn(command: String, args: ref List<String> = …, cwd: String? = …): Result<Process, String>"
+    }
+   ]
+  },
+  "Cli": {
+   "kind": "class",
+   "module": "os",
+   "ctor": "Cli(name: String, about: String = …)",
+   "members": [
+    {
+     "name": "flag",
+     "kind": "method",
+     "sig": "fun flag(name: String, short: String = …, help: String = …): Cli"
+    },
+    {
+     "name": "option",
+     "kind": "method",
+     "sig": "fun option(name: String, short: String = …, help: String = …, default: String? = …): Cli"
+    },
+    {
+     "name": "positional",
+     "kind": "method",
+     "sig": "fun positional(name: String, help: String = …): Cli"
+    },
+    {
+     "name": "command",
+     "kind": "method",
+     "sig": "fun command(name: String, help: String = …): Cli"
+    },
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(args: ref List<String>): Result<CliArgs, String>"
+    },
+    {
+     "name": "help",
+     "kind": "method",
+     "sig": "fun help(): String"
+    }
+   ],
+   "statics": []
+  },
+  "CliArgs": {
+   "kind": "class",
+   "module": "os",
+   "ctor": null,
+   "members": [
+    {
+     "name": "flag",
+     "kind": "method",
+     "sig": "fun flag(name: String): Bool"
+    },
+    {
+     "name": "option",
+     "kind": "method",
+     "sig": "fun option(name: String): String?"
+    },
+    {
+     "name": "optionInt",
+     "kind": "method",
+     "sig": "fun optionInt(name: String): Int?"
+    },
+    {
+     "name": "positional",
+     "kind": "method",
+     "sig": "fun positional(name: String): String?"
+    },
+    {
+     "name": "rest",
+     "kind": "method",
+     "sig": "fun rest(): List<String>"
+    },
+    {
+     "name": "command",
+     "kind": "method",
+     "sig": "fun command(): String?"
+    }
+   ],
+   "statics": []
+  },
+  "Hash": {
+   "kind": "object",
+   "module": "sys",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "sha256",
+     "kind": "method",
+     "sig": "fun sha256(text: String): String"
+    },
+    {
+     "name": "sha256",
+     "kind": "method",
+     "sig": "fun sha256(bytes: ref List<UInt8>): String"
+    },
+    {
+     "name": "sha256Raw",
+     "kind": "method",
+     "sig": "fun sha256Raw(bytes: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "hmacSha256",
+     "kind": "method",
+     "sig": "fun hmacSha256(key: String, message: String): String"
+    },
+    {
+     "name": "blake3",
+     "kind": "method",
+     "sig": "fun blake3(text: String): String"
+    },
+    {
+     "name": "blake3",
+     "kind": "method",
+     "sig": "fun blake3(bytes: ref List<UInt8>): String"
+    },
+    {
+     "name": "fnv1a",
+     "kind": "method",
+     "sig": "fun fnv1a(text: String): Int"
+    },
+    {
+     "name": "fnv1a",
+     "kind": "method",
+     "sig": "fun fnv1a(bytes: ref List<UInt8>): Int"
+    },
+    {
+     "name": "crc32",
+     "kind": "method",
+     "sig": "fun crc32(text: String): Int"
+    },
+    {
+     "name": "crc32",
+     "kind": "method",
+     "sig": "fun crc32(bytes: ref List<UInt8>): Int"
+    },
+    {
+     "name": "constantTimeEquals",
+     "kind": "method",
+     "sig": "fun constantTimeEquals(a: String, b: String): Bool"
+    }
+   ]
+  },
+  "Base64": {
+   "kind": "object",
+   "module": "sys",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun encode(text: String): String"
+    },
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun encode(bytes: ref List<UInt8>): String"
+    },
+    {
+     "name": "encodeUrl",
+     "kind": "method",
+     "sig": "fun encodeUrl(text: String): String"
+    },
+    {
+     "name": "decode",
+     "kind": "method",
+     "sig": "fun decode(text: String): Result<String, String>"
+    },
+    {
+     "name": "decodeBytes",
+     "kind": "method",
+     "sig": "fun decodeBytes(text: String): Result<List<UInt8>, String>"
+    }
+   ]
+  },
+  "Hex": {
+   "kind": "object",
+   "module": "sys",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun encode(bytes: ref List<UInt8>): String"
+    },
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun encode(text: String): String"
+    },
+    {
+     "name": "decode",
+     "kind": "method",
+     "sig": "fun decode(text: String): Result<List<UInt8>, String>"
+    }
+   ]
+  },
+  "Logger": {
+   "kind": "class",
+   "module": "sys",
+   "ctor": "Logger(name: String)",
+   "members": [
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(key: String, value: String): Logger"
+    },
+    {
+     "name": "trace",
+     "kind": "method",
+     "sig": "fun trace(message: String)"
+    },
+    {
+     "name": "debug",
+     "kind": "method",
+     "sig": "fun debug(message: String)"
+    },
+    {
+     "name": "info",
+     "kind": "method",
+     "sig": "fun info(message: String)"
+    },
+    {
+     "name": "warn",
+     "kind": "method",
+     "sig": "fun warn(message: String)"
+    },
+    {
+     "name": "error",
+     "kind": "method",
+     "sig": "fun error(message: String)"
+    },
+    {
+     "name": "debug",
+     "kind": "method",
+     "sig": "fun debug(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "info",
+     "kind": "method",
+     "sig": "fun info(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "warn",
+     "kind": "method",
+     "sig": "fun warn(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "error",
+     "kind": "method",
+     "sig": "fun error(message: String, fields: ref Map<String, String>)"
+    }
+   ],
+   "statics": []
+  },
+  "Log": {
+   "kind": "object",
+   "module": "sys",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "setLevel",
+     "kind": "method",
+     "sig": "fun setLevel(level: String): Result<Unit, String>"
+    },
+    {
+     "name": "level",
+     "kind": "method",
+     "sig": "fun level(): String"
+    },
+    {
+     "name": "setJson",
+     "kind": "method",
+     "sig": "fun setJson(on: Bool)"
+    },
+    {
+     "name": "setTimestamps",
+     "kind": "method",
+     "sig": "fun setTimestamps(on: Bool)"
+    },
+    {
+     "name": "setStdout",
+     "kind": "method",
+     "sig": "fun setStdout(on: Bool)"
+    },
+    {
+     "name": "trace",
+     "kind": "method",
+     "sig": "fun trace(message: String)"
+    },
+    {
+     "name": "debug",
+     "kind": "method",
+     "sig": "fun debug(message: String)"
+    },
+    {
+     "name": "info",
+     "kind": "method",
+     "sig": "fun info(message: String)"
+    },
+    {
+     "name": "warn",
+     "kind": "method",
+     "sig": "fun warn(message: String)"
+    },
+    {
+     "name": "error",
+     "kind": "method",
+     "sig": "fun error(message: String)"
+    },
+    {
+     "name": "info",
+     "kind": "method",
+     "sig": "fun info(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "warn",
+     "kind": "method",
+     "sig": "fun warn(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "error",
+     "kind": "method",
+     "sig": "fun error(message: String, fields: ref Map<String, String>)"
+    },
+    {
+     "name": "logger",
+     "kind": "method",
+     "sig": "fun logger(name: String): Logger"
+    }
+   ]
+  },
+  "ThreadPool": {
+   "kind": "class",
+   "module": "sys",
+   "ctor": "ThreadPool(size: Int? = …)",
+   "members": [
+    {
+     "name": "size",
+     "kind": "property",
+     "sig": "val size: Int"
+    },
+    {
+     "name": "execute",
+     "kind": "method",
+     "sig": "fun execute(job: () -> Unit)"
+    },
+    {
+     "name": "waitAll",
+     "kind": "method",
+     "sig": "fun waitAll()"
+    },
+    {
+     "name": "pending",
+     "kind": "method",
+     "sig": "fun pending(): Int"
+    },
+    {
+     "name": "shutdown",
+     "kind": "method",
+     "sig": "fun shutdown()"
+    }
+   ],
+   "statics": []
+  },
+  "Once": {
+   "kind": "class",
+   "module": "sys",
+   "ctor": "Once()",
+   "members": [
+    {
+     "name": "call",
+     "kind": "method",
+     "sig": "fun call(action: () -> Unit)"
+    },
+    {
+     "name": "isDone",
+     "kind": "method",
+     "sig": "fun isDone(): Bool"
+    }
+   ],
+   "statics": []
+  },
+  "Duration": {
+   "kind": "class",
+   "module": "time",
+   "ctor": null,
+   "members": [
+    {
+     "name": "nanos",
+     "kind": "property",
+     "sig": "val nanos: Int"
+    },
+    {
+     "name": "micros",
+     "kind": "property",
+     "sig": "val micros: Int"
+    },
+    {
+     "name": "millis",
+     "kind": "property",
+     "sig": "val millis: Int"
+    },
+    {
+     "name": "seconds",
+     "kind": "property",
+     "sig": "val seconds: Int"
+    },
+    {
+     "name": "minutes",
+     "kind": "property",
+     "sig": "val minutes: Int"
+    },
+    {
+     "name": "hours",
+     "kind": "property",
+     "sig": "val hours: Int"
+    },
+    {
+     "name": "inSeconds",
+     "kind": "method",
+     "sig": "fun inSeconds(): Float"
+    },
+    {
+     "name": "inMillis",
+     "kind": "method",
+     "sig": "fun inMillis(): Float"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Duration): Duration"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Duration): Duration"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(n: Int): Duration"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(n: Int): Duration"
+    },
+    {
+     "name": "compareTo",
+     "kind": "method",
+     "sig": "fun compareTo(other: Duration): Int"
+    },
+    {
+     "name": "isNegative",
+     "kind": "method",
+     "sig": "fun isNegative(): Bool"
+    },
+    {
+     "name": "isZero",
+     "kind": "method",
+     "sig": "fun isZero(): Bool"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Duration"
+    }
+   ],
+   "statics": [
+    {
+     "name": "ofNanos",
+     "kind": "method",
+     "sig": "fun ofNanos(n: Int): Duration"
+    },
+    {
+     "name": "ofMicros",
+     "kind": "method",
+     "sig": "fun ofMicros(n: Int): Duration"
+    },
+    {
+     "name": "ofMillis",
+     "kind": "method",
+     "sig": "fun ofMillis(n: Int): Duration"
+    },
+    {
+     "name": "ofSeconds",
+     "kind": "method",
+     "sig": "fun ofSeconds(n: Int): Duration"
+    },
+    {
+     "name": "ofSeconds",
+     "kind": "method",
+     "sig": "fun ofSeconds(s: Float): Duration"
+    },
+    {
+     "name": "ofMinutes",
+     "kind": "method",
+     "sig": "fun ofMinutes(n: Int): Duration"
+    },
+    {
+     "name": "ofHours",
+     "kind": "method",
+     "sig": "fun ofHours(n: Int): Duration"
+    },
+    {
+     "name": "ofDays",
+     "kind": "method",
+     "sig": "fun ofDays(n: Int): Duration"
+    },
+    {
+     "name": "zero",
+     "kind": "method",
+     "sig": "fun zero(): Duration"
+    }
+   ]
+  },
+  "Instant": {
+   "kind": "class",
+   "module": "time",
+   "ctor": null,
+   "members": [
+    {
+     "name": "elapsed",
+     "kind": "method",
+     "sig": "fun elapsed(): Duration"
+    },
+    {
+     "name": "durationSince",
+     "kind": "method",
+     "sig": "fun durationSince(earlier: Instant): Duration"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(d: Duration): Instant"
+    }
+   ],
+   "statics": [
+    {
+     "name": "now",
+     "kind": "method",
+     "sig": "fun now(): Instant"
+    }
+   ]
+  },
+  "DateTime": {
+   "kind": "class",
+   "module": "time",
+   "ctor": null,
+   "members": [
+    {
+     "name": "year",
+     "kind": "property",
+     "sig": "val year: Int"
+    },
+    {
+     "name": "month",
+     "kind": "property",
+     "sig": "val month: Int"
+    },
+    {
+     "name": "day",
+     "kind": "property",
+     "sig": "val day: Int"
+    },
+    {
+     "name": "hour",
+     "kind": "property",
+     "sig": "val hour: Int"
+    },
+    {
+     "name": "minute",
+     "kind": "property",
+     "sig": "val minute: Int"
+    },
+    {
+     "name": "second",
+     "kind": "property",
+     "sig": "val second: Int"
+    },
+    {
+     "name": "millis",
+     "kind": "property",
+     "sig": "val millis: Int"
+    },
+    {
+     "name": "epochMillis",
+     "kind": "property",
+     "sig": "val epochMillis: Int"
+    },
+    {
+     "name": "epochSeconds",
+     "kind": "property",
+     "sig": "val epochSeconds: Int"
+    },
+    {
+     "name": "dayOfWeek",
+     "kind": "property",
+     "sig": "val dayOfWeek: Int"
+    },
+    {
+     "name": "dayOfYear",
+     "kind": "property",
+     "sig": "val dayOfYear: Int"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(d: Duration): DateTime"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(d: Duration): DateTime"
+    },
+    {
+     "name": "compareTo",
+     "kind": "method",
+     "sig": "fun compareTo(other: DateTime): Int"
+    },
+    {
+     "name": "plusDays",
+     "kind": "method",
+     "sig": "fun plusDays(n: Int): DateTime"
+    },
+    {
+     "name": "plusMonths",
+     "kind": "method",
+     "sig": "fun plusMonths(n: Int): DateTime"
+    },
+    {
+     "name": "plusYears",
+     "kind": "method",
+     "sig": "fun plusYears(n: Int): DateTime"
+    },
+    {
+     "name": "durationSince",
+     "kind": "method",
+     "sig": "fun durationSince(other: DateTime): Duration"
+    },
+    {
+     "name": "isBefore",
+     "kind": "method",
+     "sig": "fun isBefore(other: DateTime): Bool"
+    },
+    {
+     "name": "isAfter",
+     "kind": "method",
+     "sig": "fun isAfter(other: DateTime): Bool"
+    },
+    {
+     "name": "startOfDay",
+     "kind": "method",
+     "sig": "fun startOfDay(): DateTime"
+    },
+    {
+     "name": "date",
+     "kind": "method",
+     "sig": "fun date(): String"
+    },
+    {
+     "name": "time",
+     "kind": "method",
+     "sig": "fun time(): String"
+    },
+    {
+     "name": "toIso",
+     "kind": "method",
+     "sig": "fun toIso(): String"
+    },
+    {
+     "name": "format",
+     "kind": "method",
+     "sig": "fun format(pattern: String): String"
+    }
+   ],
+   "statics": [
+    {
+     "name": "now",
+     "kind": "method",
+     "sig": "fun now(): DateTime"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(year: Int, month: Int, day: Int, hour: Int = …, minute: Int = …, second: Int = …, millis: Int = …): DateTime"
+    },
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String): Result<DateTime, String>"
+    },
+    {
+     "name": "fromEpochMillis",
+     "kind": "method",
+     "sig": "fun fromEpochMillis(ms: Int): DateTime"
+    },
+    {
+     "name": "fromEpochSeconds",
+     "kind": "method",
+     "sig": "fun fromEpochSeconds(s: Int): DateTime"
+    }
+   ]
+  }
+ },
+ "functions": [
+  {
+   "name": "assertEq",
+   "sig": "fun <T> assertEq(actual: ref T, expected: ref T)"
+  },
+  {
+   "name": "assertNotEq",
+   "sig": "fun <T> assertNotEq(actual: ref T, other: ref T)"
+  },
+  {
+   "name": "assertTrue",
+   "sig": "fun assertTrue(condition: Bool, message: String = …)"
+  },
+  {
+   "name": "assertFalse",
+   "sig": "fun assertFalse(condition: Bool, message: String = …)"
+  },
+  {
+   "name": "assertClose",
+   "sig": "fun assertClose(actual: Float, expected: Float, tolerance: Float = …)"
+  },
+  {
+   "name": "assertFails",
+   "sig": "fun assertFails(action: () -> Unit): String"
+  },
+  {
+   "name": "fail",
+   "sig": "fun fail(message: String): Nothing"
+  }
+ ],
+ "extensions": [
+  {
+   "receiver": "String",
+   "name": "toRegex",
+   "kind": "method",
+   "sig": "fun String.toRegex(): Regex"
+  },
+  {
+   "receiver": "Int",
+   "name": "big",
+   "kind": "property",
+   "sig": "val Int.big: BigInt"
+  },
+  {
+   "receiver": "Int",
+   "name": "ns",
+   "kind": "property",
+   "sig": "val Int.ns: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "ms",
+   "kind": "property",
+   "sig": "val Int.ms: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "sec",
+   "kind": "property",
+   "sig": "val Int.sec: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "seconds",
+   "kind": "property",
+   "sig": "val Int.seconds: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "minutes",
+   "kind": "property",
+   "sig": "val Int.minutes: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "hours",
+   "kind": "property",
+   "sig": "val Int.hours: Duration"
+  },
+  {
+   "receiver": "Int",
+   "name": "days",
+   "kind": "property",
+   "sig": "val Int.days: Duration"
+  },
+  {
+   "receiver": "Float",
+   "name": "sec",
+   "kind": "property",
+   "sig": "val Float.sec: Duration"
+  }
+ ]
+}

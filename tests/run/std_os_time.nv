@@ -8,13 +8,13 @@ fun main() {
     println("${Fs.exists(file)} ${Fs.isDir(dir)} ${Fs.size(file)}")
     println(Fs.list(dir))
     println("${Path.fileName(file)} ${Path.extension(file)} ${Path.stem(file)}")
-    println(Path.normalize("a/b/../c/./d"))
+    println(Path.normalize("a/b/../c/./d") == Path.join("a", "c", "d"))
     Fs.remove(dir)!!
     println(Fs.exists(dir))
     println(Os.platform() == "linux" || Os.platform() == "macos" || Os.platform() == "windows")
     Os.setEnv("NOVA_TEST_VAR", "hi")
     println(Os.env("NOVA_TEST_VAR"))
-    val out = Process.run("echo", ["hello from echo"])!!
+    val out = Process.shell("echo hello from echo")!!
     println("${out.exitCode} ${out.stdout.trim()}")
     val cli = Cli("tool", "A test tool")
         .flag("verbose", "v", "talk more")

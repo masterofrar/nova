@@ -25,7 +25,7 @@ def run(cmd, stdin=None):
 
 def main():
     flt = sys.argv[1] if len(sys.argv) > 1 else ""
-    passed, failed = 0, []
+    passed, failed, skipped = 0, [], []
     examples = os.path.join(os.path.dirname(HERE), "examples")
     run_files = [os.path.join(HERE, "run", n) for n in sorted(os.listdir(os.path.join(HERE, "run")))]
     run_files += [os.path.join(examples, n) for n in sorted(os.listdir(examples))]
@@ -40,6 +40,9 @@ def main():
         if p.returncode == 0 and p.stdout == want:
             passed += 1
             print(f"  ok    {name}")
+        elif "SQLite library (libsqlite3) isn't installed" in p.stderr:
+            skipped.append(name)
+            print(f"  skip  {name} (SQLite isn't installed on this machine)")
         else:
             failed.append(name)
             print(f"  FAIL  {name}")
@@ -116,7 +119,7 @@ def main():
             failed.append("unit/" + fn)
             print(f"  FAIL  unit/{fn}\n{r.stdout}{r.stderr}")
     total = passed + len(failed)
-    print(f"\n{passed}/{total} passed")
+    print(f"\n{passed}/{total} passed" + (f" ({len(skipped)} skipped)" if skipped else ""))
     return 1 if failed else 0
 
 

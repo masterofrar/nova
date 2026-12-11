@@ -15,7 +15,7 @@ from .codegen import generate
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
 
@@ -211,7 +211,8 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False):
     env = dict(os.environ, CARGO_TARGET_DIR=target)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
-        if "sqlite" in CRATE_FEATURES and re.search(r"(cannot find|unable to find library) -?l?sqlite3", p.stdout + p.stderr):
+        if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
+                                                 r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
             print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
                   "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
                   "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",

@@ -1,25 +1,241 @@
 {
-  "main": { "prefix": "main", "body": ["fun main() {", "\t$0", "}"], "description": "Program entry point" },
-  "fun": { "prefix": "fun", "body": ["fun ${1:name}(${2:x}: ${3:Int}): ${4:Int} {", "\t$0", "}"], "description": "Function" },
-  "fune": { "prefix": "fune", "body": ["fun ${1:name}(${2:x}: ${3:Int}): ${4:Int} = $0"], "description": "Expression-bodied function" },
-  "class": { "prefix": "class", "body": ["class ${1:Name}(val ${2:id}: ${3:Int}) {", "\t$0", "}"], "description": "Class" },
-  "data": { "prefix": "data", "body": ["data class ${1:Name}(val ${2:id}: ${3:Int}, val ${4:name}: ${5:String})"], "description": "Data class" },
-  "abstract": { "prefix": "abstract", "body": ["abstract class ${1:Shape} {", "\tabstract fun ${2:area}(): ${3:Float}", "}"], "description": "Abstract class" },
-  "interface": { "prefix": "interface", "body": ["interface ${1:Name} {", "\tfun ${2:method}(): ${3:String}", "}"], "description": "Interface" },
-  "enum": { "prefix": "enum", "body": ["enum class ${1:Color} { ${2:Red, Green, Blue} }"], "description": "Enum" },
-  "when": { "prefix": "when", "body": ["when (${1:x}) {", "\t${2:value} -> $3", "\telse -> $0", "}"], "description": "when expression" },
-  "if": { "prefix": "if", "body": ["if (${1:condition}) {", "\t$0", "}"], "description": "if" },
-  "ife": { "prefix": "ife", "body": ["if (${1:condition}) {", "\t$2", "} else {", "\t$0", "}"], "description": "if / else" },
-  "for": { "prefix": "for", "body": ["for (${1:item} in ${2:items}) {", "\t$0", "}"], "description": "for loop" },
-  "fori": { "prefix": "fori", "body": ["for (${1:i} in 0 until ${2:n}) {", "\t$0", "}"], "description": "for loop over indexes" },
-  "while": { "prefix": "while", "body": ["while (${1:condition}) {", "\t$0", "}"], "description": "while loop" },
-  "result": { "prefix": "result", "body": ["fun ${1:parse}(${2:s}: String): Result<${3:Int}, String> {", "\t$0", "\treturn Ok(${4:0})", "}"], "description": "Function returning a Result" },
-  "spawn": { "prefix": "spawn", "body": ["val ${1:t} = spawn {", "\t$0", "}", "$1.join()"], "description": "Start a thread" },
-  "async": { "prefix": "asyncfun", "body": ["async fun ${1:load}(${2:id}: Int): ${3:String} {", "\t$0", "}"], "description": "async function" },
-  "taskScope": { "prefix": "taskScope", "body": ["val ${1:result} = taskScope {", "\tval ${2:a} = async { $3 }", "\tval ${4:b} = async { $5 }", "\t$2.await + $4.await", "}"], "description": "Structured concurrency scope" },
-  "channel": { "prefix": "channel", "body": ["val ${1:ch} = Channel<${2:Int}>()"], "description": "Channel" },
-  "select": { "prefix": "select", "body": ["select {", "\tonReceive(${1:ch}) { ${2:v} -> $0 }", "\tonTimeout(${3:1000}) { }", "}"], "description": "Wait on channels" },
-  "companion": { "prefix": "companion", "body": ["companion {", "\tfun ${1:create}(): ${2:Name} = ${2:Name}($0)", "}"], "description": "Static members" },
-  "operator": { "prefix": "operator", "body": ["operator fun ${1:plus}(o: ${2:Vec2}): ${2:Vec2} = $0"], "description": "Operator overload" },
-  "prop": { "prefix": "prop", "body": ["val ${1:name}: ${2:Int} get() = $0"], "description": "Computed property" }
+  "main": {
+    "prefix": "main",
+    "body": [
+      "fun main() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Program entry point"
+  },
+  "fun": {
+    "prefix": "fun",
+    "body": [
+      "fun ${1:name}(${2:x}: ${3:Int}): ${4:Int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "fune": {
+    "prefix": "fune",
+    "body": [
+      "fun ${1:name}(${2:x}: ${3:Int}): ${4:Int} = $0"
+    ],
+    "description": "Expression-bodied function"
+  },
+  "class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name}(val ${2:id}: ${3:Int}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Class"
+  },
+  "data": {
+    "prefix": "data",
+    "body": [
+      "data class ${1:Name}(val ${2:id}: ${3:Int}, val ${4:name}: ${5:String})"
+    ],
+    "description": "Data class"
+  },
+  "abstract": {
+    "prefix": "abstract",
+    "body": [
+      "abstract class ${1:Shape} {",
+      "\tabstract fun ${2:area}(): ${3:Float}",
+      "}"
+    ],
+    "description": "Abstract class"
+  },
+  "interface": {
+    "prefix": "interface",
+    "body": [
+      "interface ${1:Name} {",
+      "\tfun ${2:method}(): ${3:String}",
+      "}"
+    ],
+    "description": "Interface"
+  },
+  "enum": {
+    "prefix": "enum",
+    "body": [
+      "enum class ${1:Color} { ${2:Red, Green, Blue} }"
+    ],
+    "description": "Enum"
+  },
+  "when": {
+    "prefix": "when",
+    "body": [
+      "when (${1:x}) {",
+      "\t${2:value} -> $3",
+      "\telse -> $0",
+      "}"
+    ],
+    "description": "when expression"
+  },
+  "if": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if"
+  },
+  "ife": {
+    "prefix": "ife",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if / else"
+  },
+  "for": {
+    "prefix": "for",
+    "body": [
+      "for (${1:item} in ${2:items}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "for loop"
+  },
+  "fori": {
+    "prefix": "fori",
+    "body": [
+      "for (${1:i} in 0 until ${2:n}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "for loop over indexes"
+  },
+  "while": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "while loop"
+  },
+  "result": {
+    "prefix": "result",
+    "body": [
+      "fun ${1:parse}(${2:s}: String): Result<${3:Int}, String> {",
+      "\t$0",
+      "\treturn Ok(${4:0})",
+      "}"
+    ],
+    "description": "Function returning a Result"
+  },
+  "spawn": {
+    "prefix": "spawn",
+    "body": [
+      "val ${1:t} = spawn {",
+      "\t$0",
+      "}",
+      "$1.join()"
+    ],
+    "description": "Start a thread"
+  },
+  "async": {
+    "prefix": "asyncfun",
+    "body": [
+      "async fun ${1:load}(${2:id}: Int): ${3:String} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "async function"
+  },
+  "taskScope": {
+    "prefix": "taskScope",
+    "body": [
+      "val ${1:result} = taskScope {",
+      "\tval ${2:a} = async { $3 }",
+      "\tval ${4:b} = async { $5 }",
+      "\t$2.await + $4.await",
+      "}"
+    ],
+    "description": "Structured concurrency scope"
+  },
+  "channel": {
+    "prefix": "channel",
+    "body": [
+      "val ${1:ch} = Channel<${2:Int}>()"
+    ],
+    "description": "Channel"
+  },
+  "select": {
+    "prefix": "select",
+    "body": [
+      "select {",
+      "\tonReceive(${1:ch}) { ${2:v} -> $0 }",
+      "\tonTimeout(${3:1000}) { }",
+      "}"
+    ],
+    "description": "Wait on channels"
+  },
+  "companion": {
+    "prefix": "companion",
+    "body": [
+      "companion {",
+      "\tfun ${1:create}(): ${2:Name} = ${2:Name}($0)",
+      "}"
+    ],
+    "description": "Static members"
+  },
+  "operator": {
+    "prefix": "operator",
+    "body": [
+      "operator fun ${1:plus}(o: ${2:Vec2}): ${2:Vec2} = $0"
+    ],
+    "description": "Operator overload"
+  },
+  "prop": {
+    "prefix": "prop",
+    "body": [
+      "val ${1:name}: ${2:Int} get() = $0"
+    ],
+    "description": "Computed property"
+  },
+  "Test function": {
+    "prefix": "test",
+    "body": [
+      "@Test fun ${1:name}() {",
+      "\tassertEq(${2:actual}, ${3:expected})",
+      "}"
+    ],
+    "description": "A test run by `nova test`"
+  },
+  "Benchmark function": {
+    "prefix": "bench",
+    "body": [
+      "@Bench fun ${1:name}() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A benchmark run by `nova bench`"
+  },
+  "HTTP server": {
+    "prefix": "httpserver",
+    "body": [
+      "val server = HttpServer()",
+      "server.get(\"/${1:hello}\") { req ->",
+      "\tHttpResponse.json(Json.obj().set(\"message\", \"${2:hi}\"))",
+      "}",
+      "server.listen(${3:8080})!!"
+    ],
+    "description": "An HTTP server with one JSON route"
+  },
+  "Read a file": {
+    "prefix": "readfile",
+    "body": [
+      "val ${1:text} = Fs.readText(\"${2:path}\")?"
+    ],
+    "description": "Read a text file (propagating the error)"
+  }
 }

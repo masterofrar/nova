@@ -8,8 +8,12 @@ Language support for [Nova](../../README.md) `.nv` files:
 - Ctrl+click (or F12) to go to a definition
 - outline of classes, functions and properties
 - completion of keywords, built-ins and names in the file
-- snippets: `main`, `fun`, `class`, `data`, `when`, `for`, `spawn`, `taskScope`, `select` and more
-- **Run** (the ▶ button or Ctrl+F5), **Build** (Ctrl+Shift+B), **Show Generated Rust**, **Run Test Suite**
+- standard-library completion after a dot: `Fs.`, `Json.`, `Http.`, `5.` (durations), and the members of
+  variables such as `server.` or `req.`; hover a standard-library type to see its members
+- snippets: `main`, `fun`, `class`, `data`, `when`, `for`, `spawn`, `taskScope`, `select`, `test`, `bench`,
+  `httpserver`, `readfile` and more
+- **Run** (the ▶ button or Ctrl+F5), **Build** (Ctrl+Shift+B), **Show Generated Rust**, **Run Test Suite**,
+  **Run Tests in This File** (`nova test`) and **Run Benchmarks in This File** (`nova bench`)
 
 ## Setup
 

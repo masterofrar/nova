@@ -111,13 +111,13 @@
     },
     "types": {
       "patterns": [
-        { "name": "support.type.builtin.nova", "match": "\\b(Int|Float|Bool|Char|String|Unit|Nothing|Any|List|Map|Set|Pair|Triple|Result|Shared|Channel|Task|Thread|AtomicInt|AtomicBool|IntRange|StringBuilder|Rc|Weak|SharedRw|Ptr|CStr|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float32)\\b" },
+        { "name": "support.type.builtin.nova", "match": "\\b(Int|Float|Bool|Char|String|Unit|Nothing|Any|List|Map|Set|Pair|Triple|Result|Shared|Channel|Task|Thread|AtomicInt|AtomicBool|IntRange|StringBuilder|Rc|Weak|SharedRw|Ptr|CStr|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float32|Base64|BigInt|Cli|CliArgs|Csv|Database|DateTime|Decimal|Dns|Duration|Fs|Hash|Hex|Http|HttpRequest|HttpResponse|HttpServer|Instant|Json|Log|Logger|Math|Once|Os|Path|Process|ProcessOutput|Random|Regex|RegexMatch|Sqlite|SqliteConnection|Stats|TcpConnection|TcpListener|ThreadPool|Toml|UdpPacket|UdpSocket)\\b" },
         { "name": "entity.name.type.nova", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
       ]
     },
     "calls": {
       "patterns": [
-        { "name": "support.function.builtin.nova", "match": "\\b(println|print|readLine|panic|assert|maxOf|minOf|abs|sqrt|listOf|mutableListOf|emptyList|setOf|mutableSetOf|emptySet|mapOf|mutableMapOf|emptyMap|repeat|sleep|cpuCount|buildString|with|compareBy|compareByDescending|addressOf|nullPtr|sizeOf|alignOf|asm|Ok|Err)\\b(?=\\s*[({<])" },
+        { "name": "support.function.builtin.nova", "match": "\\b(println|print|readLine|panic|assert|maxOf|minOf|abs|sqrt|listOf|mutableListOf|emptyList|setOf|mutableSetOf|emptySet|mapOf|mutableMapOf|emptyMap|repeat|sleep|cpuCount|buildString|with|compareBy|compareByDescending|addressOf|nullPtr|sizeOf|alignOf|asm|Ok|Err|assertEq|assertNotEq|assertTrue|assertFalse|assertClose|assertFails|fail)\\b(?=\\s*[({<])" },
         { "name": "entity.name.function.call.nova", "match": "\\b[a-z_][A-Za-z0-9_]*\\b(?=\\s*(\\(|\\{))" }
       ]
     },

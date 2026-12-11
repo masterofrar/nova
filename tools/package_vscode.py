@@ -10,6 +10,8 @@ SRC = os.path.join(ROOT, "editors", "vscode")
 
 
 def main():
+    import subprocess
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gen_stdlib_index.py")], check=True)
     pkg = json.load(open(os.path.join(SRC, "package.json")))
     out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, f"{pkg['name']}-{pkg['version']}.vsix")
     manifest = f"""<?xml version="1.0" encoding="utf-8"?>

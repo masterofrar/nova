@@ -2,7 +2,7 @@ Ok([line one, line two])
 true true Ok(18)
 Ok([notes.txt])
 notes.txt txt notes
-a/c/d
+true
 false
 true
 hi

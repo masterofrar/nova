@@ -2,50 +2,128 @@
   "name": "nova-lang",
   "displayName": "Nova Language",
   "description": "Nova language support: syntax highlighting, errors as you type, hover types, go to definition, outline, snippets, and Run/Build commands.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "nova",
   "license": "MIT",
-  "engines": { "vscode": "^1.75.0" },
-  "categories": ["Programming Languages", "Snippets", "Linters"],
-  "keywords": ["nova", "systems programming", "kotlin", "rust"],
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "nova",
+    "systems programming",
+    "kotlin",
+    "rust"
+  ],
   "main": "./extension.js",
-  "activationEvents": ["onLanguage:nova"],
+  "activationEvents": [
+    "onLanguage:nova"
+  ],
   "contributes": {
     "languages": [
       {
         "id": "nova",
-        "aliases": ["Nova", "nova"],
-        "extensions": [".nv"],
+        "aliases": [
+          "Nova",
+          "nova"
+        ],
+        "extensions": [
+          ".nv"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
-      { "language": "nova", "scopeName": "source.nova", "path": "./syntaxes/nova.tmLanguage.json" }
+      {
+        "language": "nova",
+        "scopeName": "source.nova",
+        "path": "./syntaxes/nova.tmLanguage.json"
+      }
     ],
     "snippets": [
-      { "language": "nova", "path": "./snippets/nova.json" }
+      {
+        "language": "nova",
+        "path": "./snippets/nova.json"
+      }
     ],
     "commands": [
-      { "command": "nova.run", "title": "Nova: Run File", "icon": "$(play)" },
-      { "command": "nova.runRelease", "title": "Nova: Run File (optimized)" },
-      { "command": "nova.build", "title": "Nova: Build Executable" },
-      { "command": "nova.check", "title": "Nova: Check File for Errors" },
-      { "command": "nova.showRust", "title": "Nova: Show Generated Rust" },
-      { "command": "nova.runTests", "title": "Nova: Run Test Suite" }
+      {
+        "command": "nova.run",
+        "title": "Nova: Run File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "nova.runRelease",
+        "title": "Nova: Run File (optimized)"
+      },
+      {
+        "command": "nova.build",
+        "title": "Nova: Build Executable"
+      },
+      {
+        "command": "nova.check",
+        "title": "Nova: Check File for Errors"
+      },
+      {
+        "command": "nova.showRust",
+        "title": "Nova: Show Generated Rust"
+      },
+      {
+        "command": "nova.runTests",
+        "title": "Nova: Run Test Suite"
+      },
+      {
+        "command": "nova.test",
+        "title": "Nova: Run Tests in This File"
+      },
+      {
+        "command": "nova.bench",
+        "title": "Nova: Run Benchmarks in This File"
+      }
     ],
     "menus": {
       "editor/title/run": [
-        { "command": "nova.run", "when": "resourceLangId == nova", "group": "navigation" }
+        {
+          "command": "nova.run",
+          "when": "resourceLangId == nova",
+          "group": "navigation"
+        }
       ],
       "editor/context": [
-        { "command": "nova.run", "when": "resourceLangId == nova", "group": "nova@1" },
-        { "command": "nova.build", "when": "resourceLangId == nova", "group": "nova@2" },
-        { "command": "nova.showRust", "when": "resourceLangId == nova", "group": "nova@3" }
+        {
+          "command": "nova.run",
+          "when": "resourceLangId == nova",
+          "group": "nova@1"
+        },
+        {
+          "command": "nova.build",
+          "when": "resourceLangId == nova",
+          "group": "nova@2"
+        },
+        {
+          "command": "nova.showRust",
+          "when": "resourceLangId == nova",
+          "group": "nova@3"
+        }
       ]
     },
     "keybindings": [
-      { "command": "nova.run", "key": "ctrl+f5", "mac": "cmd+f5", "when": "editorLangId == nova" },
-      { "command": "nova.build", "key": "ctrl+shift+b", "mac": "cmd+shift+b", "when": "editorLangId == nova" }
+      {
+        "command": "nova.run",
+        "key": "ctrl+f5",
+        "mac": "cmd+f5",
+        "when": "editorLangId == nova"
+      },
+      {
+        "command": "nova.build",
+        "key": "ctrl+shift+b",
+        "mac": "cmd+shift+b",
+        "when": "editorLangId == nova"
+      }
     ],
     "configuration": {
       "title": "Nova",
