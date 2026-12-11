@@ -1,0 +1,10 @@
+Handle(id=2, tag=a)
+true
+free 3
+after remove
+x
+free 4
+free 5
+free 1
+free 2
+free 1

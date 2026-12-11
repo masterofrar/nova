@@ -1,0 +1,22 @@
+// deinit on data classes: copies, lists, removal
+data class Handle(val id: Int, val tag: String) {
+    deinit { println("free $id") }
+}
+class Pool {
+    var items: List<Handle> = []
+    mut fun add(h: Handle) { items.add(h) }
+}
+fun main() {
+    val a = Handle(1, "a")
+    val b = a.copy(id = 2)
+    println(b)
+    val c = a.copy()
+    println(c == a)
+    var p = Pool()
+    p.add(Handle(3, "pooled"))
+    p.items.removeAt(0)
+    println("after remove")
+    val hs = [Handle(4, "x"), Handle(5, "y")]
+    val first = hs[0]
+    println(first.tag)
+}

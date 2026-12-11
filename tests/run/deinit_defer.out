@@ -1,0 +1,27 @@
+open db
+using db
+work: cleanup
+close db
+Ok(42)
+open db
+using db
+work: cleanup
+close db
+Err(failed)
+chain done for 1
+Ok(10)
+chain done for 5
+Err(too big)
+body 1
+end of iteration 1
+end of iteration 2
+body 3
+end of iteration 3
+block left
+7
+made 9
+derived deinit 9
+base deinit 9
+open cache
+end of main
+close cache

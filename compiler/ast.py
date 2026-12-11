@@ -385,3 +385,8 @@ class ObjectExpr(Expr):
 @dataclass(eq=False)
 class JumpExpr(Expr):
     stmt: "Stmt"                    # return / break / continue used as an expression
+
+
+@dataclass(eq=False)
+class Defer(Stmt):
+    body: "Block"                   # runs when the enclosing block is left

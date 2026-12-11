@@ -244,6 +244,7 @@ class Checker:
             for fld in info.fields.values():
                 add(fld.getter)
                 add(fld.setter)
+            add(getattr(info, "deinit", None))
         for en in self.enums.values():
             for m in en.methods.values():
                 add(m)
@@ -484,6 +485,18 @@ class Checker:
                 if pmods:
                     self.make_getter(info, f, pmods, None, p.type, p.loc)
         for m in d.members:
+            if isinstance(m, A.FunDecl) and getattr(m, "is_deinit", False):
+                if getattr(info, "deinit", None) is not None:
+                    self.err("a class can have only one deinit", m.loc)
+                if info.is_interface:
+                    self.err("interfaces can't have a deinit", m.loc)
+                if "value" in info.modifiers:
+                    self.err("value classes are copied freely, so they can't have a deinit", m.loc)
+                if "object" in info.modifiers:
+                    self.err("objects live for the whole program, so they can't have a deinit", m.loc)
+                info.deinit = self.declare_fun(m, info)
+                info.has_deinit = True
+                continue
             if isinstance(m, A.PropDecl):
                 if m.name in info.fields:
                     self.err(f"property '{m.name}' is already defined", m.loc)
@@ -982,6 +995,8 @@ class Checker:
                 self.check_block(m.body)
         for m in info.methods.values():
             self.check_fun_body(m)
+        if getattr(info, "deinit", None) is not None:
+            self.check_fun_body(info.deinit)
 
     def check_fun_body(self, f: FunInfo):
         d = f.decl
@@ -1133,6 +1148,17 @@ class Checker:
             self.check_assign(s)
         elif isinstance(s, A.LocalFun):
             self.check_local_fun(s)
+        elif isinstance(s, A.Defer):
+            def jumps(n):
+                if isinstance(n, (A.Return, A.Break, A.Continue)):
+                    self.err("a defer block can't return, break or continue; it runs while the block is being left",
+                             n.loc)
+                if isinstance(n, A.Try):
+                    self.err("a defer block can't use `?`; handle the Result inside it", n.loc)
+            self.walk(s.body, jumps)
+            self.push_scope()
+            self.check_block(s.body)
+            self.pop_scope()
         elif isinstance(s, A.Destructure):
             self.check_destructure(s)
         elif isinstance(s, A.Return):
@@ -3096,6 +3122,14 @@ class Checker:
             if c.name == "copy" and self.ctx.cls is not None and self.ctx.cls.is_data:
                 e.callee = A.Member(c.loc, A.This(c.loc), "copy")
                 return self.check_method_call(e, e.callee, expected)
+            if c.name == "run" and len(e.args) == 1 and isinstance(e.args[0].value, A.Lambda) \
+                    and not e.args[0].value.params:
+                e.kind = "run_block"
+                lam = e.args[0].value
+                lam.inline_lambda = True
+                t = self.check_block(lam.body, value_needed=not stmt, expected=expected)
+                e.run_ty = t if not stmt else UNIT
+                return e.run_ty
             if c.name == "buildString":
                 if len(e.args) != 1 or not isinstance(e.args[0].value, A.Lambda):
                     self.err("write buildString { append(...) }", e.loc)

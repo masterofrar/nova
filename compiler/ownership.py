@@ -76,8 +76,15 @@ class Ownership:
 
     # ------------------------------------------------------------ statements
     def block(self, b, st):
+        defers = []
         for s in b.stmts:
+            if isinstance(s, A.Defer):
+                defers.append(s)
+                continue
             self.stmt(s, st)
+        for d in reversed(defers):
+            # a defer block runs when the block is left, after everything else in it
+            self.block(d.body, st)
 
     def stmt(self, s, st):
         if isinstance(s, A.VarDecl):

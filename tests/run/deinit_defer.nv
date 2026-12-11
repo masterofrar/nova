@@ -1,0 +1,44 @@
+// deinit runs when an object is destroyed (subclass first, then base); defer runs when a block is left
+class Resource(val name: String) {
+    init { println("open $name") }
+    fun use(): String = "using $name"
+    deinit { println("close $name") }
+}
+open class Base(val id: Int) { deinit { println("base deinit $id") } }
+class Derived(id: Int) : Base(id) { deinit { println("derived deinit $id") } }
+
+fun work(fail: Bool): Result<Int, String> {
+    defer { println("work: cleanup") }
+    val r = Resource("db")
+    println(r.use())
+    if (fail) return Err("failed")
+    return Ok(42)
+}
+fun step(x: Int): Result<Int, String> = if (x > 2) Err("too big") else Ok(x)
+fun chain(x: Int): Result<Int, String> {
+    defer { println("chain done for $x") }
+    val a = step(x)?
+    return Ok(a * 10)
+}
+fun main() {
+    println(work(false))
+    println(work(true))
+    println(chain(1))
+    println(chain(5))
+    for (i in 1..3) {
+        defer { println("end of iteration $i") }
+        if (i == 2) continue
+        println("body $i")
+    }
+    val total = run {
+        defer { println("block left") }
+        7
+    }
+    println(total)
+    run {
+        val d = Derived(9)
+        println("made ${d.id}")
+    }
+    val keep = Resource("cache")
+    println("end of main")
+}

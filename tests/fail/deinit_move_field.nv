@@ -1,0 +1,9 @@
+// expect: has a deinit, so its fields stay together
+class Conn(val log: List<String>) {
+    deinit { println("bye") }
+}
+fun main() {
+    val c = Conn(["a"])
+    val l = c.log
+    println(l)
+}

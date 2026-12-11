@@ -201,8 +201,14 @@ class Borrows:
     # ------------------------------------------------------------ statements
     def block(self, b):
         start = self.pos + 1
+        defers = []
         for s in b.stmts:
+            if isinstance(s, A.Defer):
+                defers.append(s)
+                continue
             self.stmt(s)
+        for d in reversed(defers):
+            self.block(d.body)
         if b.stmts and self.ends_in_return(b.stmts[-1]):
             # nothing after this block is reached from inside it
             end = self.pos

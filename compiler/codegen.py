@@ -107,6 +107,7 @@ class Gen:
         self.out = []
         self.ctx = Ctx()
         self.after_class = []
+        self.defer_frames = []      # stack of {"kind": "fn"|"block"|"loop", "label", "items"}
         self.lambda_depth = 0
 
     # ------------------------------------------------------------ helpers
@@ -244,6 +245,15 @@ class Gen:
                 self.gen_fun(d.info)
         for f in c.local_fun_list:
             self.gen_fun(f)
+        for info in c.classes.values():
+            if getattr(info, "deinit", None) is not None:
+                gp, ga = self.gparams(info), self.gparams(info, False)
+                self.emit(f"impl{gp} Drop for {info.name}{ga} {{")
+                self.emit("    fn drop(&mut self) {")
+                self.emit("        let this = self;")
+                self.gen_body(info.deinit, Ctx(cls=info, ret=UNIT), indent=2)
+                self.emit("    }")
+                self.emit("}")
         for line in self.after_class:
             self.emit(line)
         return "\n".join(self.out) + "\n"
@@ -768,6 +778,14 @@ class Gen:
     def gen_body(self, f: FunInfo, ctx, indent):
         saved = self.ctx
         self.ctx = ctx
+        self.defer_frames.append({"kind": "fn", "label": None, "items": []})
+        try:
+            self.gen_body_inner(f, ctx, indent)
+        finally:
+            self.defer_frames.pop()
+            self.ctx = saved
+
+    def gen_body_inner(self, f: FunInfo, ctx, indent):
         d = f.decl
         pad = "    " * indent
         if isinstance(d.body, A.Block):
@@ -780,27 +798,83 @@ class Gen:
                 self.emit(f"{pad}{code};")
             else:
                 self.emit(f"{pad}{self.coerce(code, d.body.ty, ret)}")
-        self.ctx = saved
 
     # ------------------------------------------------------------ statements
+    # ------------------------------------------------------------ defer
+    def deferred_code(self, frames, indent):
+        """The code of the defer blocks in these frames, innermost and latest first."""
+        out = []
+        for fr in reversed(frames):
+            for body in reversed(fr["items"]):
+                out.append(self.block_expr(body, None) + ";")
+        return out
+
+    def frames_until(self, stop):
+        """Frames left by a jump: stop(frame) marks the frame the jump lands in (exclusive)."""
+        got = []
+        for fr in reversed(self.defer_frames):
+            if fr["kind"] == "fn" or stop(fr):
+                break
+            got.append(fr)
+        return list(reversed(got))
+
+    def fn_defers(self):
+        return self.deferred_code(self.frames_until(lambda fr: False), 0)
+
+    def loop_defers(self, label):
+        frames = []
+        for fr in reversed(self.defer_frames):
+            if fr["kind"] == "fn":
+                break
+            if fr["kind"] == "loop" and (label is None or fr["label"] == label):
+                break
+            frames.append(fr)
+        return self.deferred_code(list(reversed(frames)), 0)
+
+    def diverges(self, s):
+        if isinstance(s, (A.Return, A.Break, A.Continue)):
+            return True
+        return isinstance(s, A.ExprStmt) and isinstance(s.expr, A.JumpExpr)
+
     def gen_block_stmts(self, b: A.Block, indent, value_ty=None):
         """Emit statements; if value_ty is given, the last ExprStmt is the block's value."""
+        frame = {"kind": "block", "label": None, "items": []}
+        self.defer_frames.append(frame)
+        try:
+            self.gen_block_stmts_inner(b, indent, value_ty, frame)
+        finally:
+            self.defer_frames.pop()
+
+    def gen_block_stmts_inner(self, b, indent, value_ty, frame):
         pad = "    " * indent
+        has_defer = any(isinstance(s, A.Defer) for s in b.stmts)
         for i, s in enumerate(b.stmts):
             last = i == len(b.stmts) - 1
+            if isinstance(s, A.Defer):
+                frame["items"].append(s.body)
+                continue
             if last and value_ty is not None and isinstance(s, A.ExprStmt) and getattr(s, "is_value", False):
                 self.emit(pad + self.marker(s.loc))
                 code = self.gen(s.expr)
                 if s.expr.ty is NOTHING:
                     self.emit(f"{pad}{code}")
+                elif frame["items"]:
+                    self.emit(f"{pad}let __dv = {self.coerce(code, s.expr.ty, value_ty)};")
+                    for line in self.deferred_code([frame], indent):
+                        self.emit(pad + line)
+                    self.emit(f"{pad}__dv")
                 else:
                     self.emit(f"{pad}{self.coerce(code, s.expr.ty, value_ty)}")
+                return
             else:
                 self.gen_stmt(s, indent)
                 sc = getattr(s, "after_smart", None)
                 if sc:
                     v, kind, target = sc
                     self.emit(f"{pad}let {self.smart_name(sc)} = ({self.smart_source(v, kind, target)}).unwrap();")
+        if frame["items"] and not (b.stmts and self.diverges(b.stmts[-1])):
+            for line in self.deferred_code([frame], indent):
+                self.emit(pad + line)
 
     def block_expr(self, b, value_ty, extra_bind=None):
         """Generate a block as a Rust expression `{ ... }` with value."""
@@ -850,19 +924,34 @@ class Gen:
         elif isinstance(s, A.Assign):
             self.gen_assign(s, pad)
         elif isinstance(s, A.Return):
+            ds = " ".join(self.fn_defers())
             if s.value is None:
-                self.emit(f"{pad}return;")
+                self.emit(f"{pad}{{ {ds} return; }}" if ds else f"{pad}return;")
             else:
                 code = self.gen(s.value)
                 if s.fun_ret in (UNIT,) or s.value.ty is UNIT:
-                    self.emit(f"{pad}{{ {code}; return; }}")
+                    self.emit(f"{pad}{{ {code}; {ds} return; }}")
+                elif ds:
+                    self.emit(f"{pad}{{ let __r = {self.coerce(code, s.value.ty, s.fun_ret)}; {ds} return __r; }}")
                 else:
                     self.emit(f"{pad}return {self.coerce(code, s.value.ty, s.fun_ret)};")
         elif isinstance(s, A.Break):
-            self.emit(f"{pad}break{(' ' + chr(39) + s.label) if s.label else ''};")
+            ds = " ".join(self.loop_defers(s.label))
+            self.emit(f"{pad}{{ {ds} break{(' ' + chr(39) + s.label) if s.label else ''}; }}")
         elif isinstance(s, A.Continue):
-            self.emit(f"{pad}continue{(' ' + chr(39) + s.label) if s.label else ''};")
-        elif isinstance(s, A.While):
+            ds = " ".join(self.loop_defers(s.label))
+            self.emit(f"{pad}{{ {ds} continue{(' ' + chr(39) + s.label) if s.label else ''}; }}")
+        elif isinstance(s, (A.While, A.For)):
+            self.defer_frames.append({"kind": "loop", "label": s.label, "items": []})
+            try:
+                self.gen_loop(s, pad, indent)
+            finally:
+                self.defer_frames.pop()
+        else:
+            self.emit(f"{pad}/* unsupported statement */")
+
+    def gen_loop(self, s, pad, indent):
+        if isinstance(s, A.While):
             lbl = f"'{s.label}: " if s.label else ""
             if s.do_while:
                 self.emit(f"{pad}{lbl}loop {{")
@@ -880,8 +969,6 @@ class Gen:
                 self.emit(f"{pad}}}")
         elif isinstance(s, A.For):
             self.gen_for(s, pad, indent)
-        else:
-            self.emit(f"{pad}/* unsupported statement */")
 
     def gen_for(self, s, pad, indent):
         lbl = f"'{s.label}: " if s.label else ""
@@ -1406,7 +1493,13 @@ class Gen:
         return self.gen(e.left)
 
     def g_Try(self, e, mode):
-        return f"({self.gen(e.expr)})?"
+        ds = " ".join(self.fn_defers())
+        if not ds:
+            return f"({self.gen(e.expr)})?"
+        if isinstance(strip_ref(e.expr.ty), NullableTy):
+            return f"(match {self.gen(e.expr)} {{ Some(__v) => __v, None => {{ {ds} return None; }} }})"
+        return (f"(match {self.gen(e.expr)} {{ Ok(__v) => __v, Err(__e) => {{ {ds} "
+                f"return Err(::std::convert::From::from(__e)); }} }})")
 
     def any_cast(self, obj_code, target, owned):
         """Option<&T> (or Option<T> when owned) from an Any value."""
@@ -1664,6 +1757,13 @@ class Gen:
 
     # ------------------------------------------------------------ lambdas
     def g_Lambda(self, e, mode, by_ref=None, move=False):
+        self.defer_frames.append({"kind": "fn", "label": None, "items": []})
+        try:
+            return self.g_Lambda_inner(e, mode, by_ref, move)
+        finally:
+            self.defer_frames.pop()
+
+    def g_Lambda_inner(self, e, mode, by_ref=None, move=False):
         """by_ref: list of bools; param i is received as &T (list helpers)."""
         ps = []
         binds = []
@@ -1796,6 +1896,9 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "build_string":
             return f"({self.scope_fn(e)}).to_str()"
+        if k == "run_block":
+            t = e.run_ty
+            return self.block_expr(e.args[0].value.body, t if t not in (UNIT, NOTHING) else None)
         if k == "fun":
             f = e.fun
             name = self.fname(f)

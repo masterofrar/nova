@@ -1,0 +1,7 @@
+// expect: was moved and can't be used again
+fun main() {
+    val xs = [1]
+    defer { println(xs) }
+    val ys = xs
+    println(ys)
+}

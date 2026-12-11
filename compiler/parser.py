@@ -264,6 +264,11 @@ class Parser:
         if in_class and t.is_kw("init"):
             self.next()
             return A.InitBlock(t.loc, self.parse_block())
+        if in_class and t.kind == "IDENT" and t.value == "deinit" and self.peek(1).is_sym("{"):
+            self.next()
+            f = A.FunDecl(t.loc, "deinit", [], None, self.parse_block(), modifiers={"mut"})
+            f.is_deinit = True
+            return f
         self.error(f"expected a declaration (fun, class, val, ...) but found {self.describe(t)}", start)
 
     def parse_accessors(self, pd):
@@ -666,6 +671,9 @@ class Parser:
             return self.parse_var_decl()
         if t.is_kw("fun"):
             return A.LocalFun(t.loc, self.parse_fun(set()))
+        if t.kind == "IDENT" and t.value == "defer" and (self.peek(1).is_sym("{")):
+            self.next()
+            return A.Defer(t.loc, self.parse_block())
         if t.is_kw("return"):
             self.next()
             val = None
