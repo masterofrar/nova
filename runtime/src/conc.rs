@@ -46,6 +46,8 @@ pub(crate) fn panics_deferred() -> bool {
     IN_TASK.with(|c| c.get()) || SCOPES.with(|s| !s.borrow().is_empty())
 }
 
+pub(crate) fn defer_panics(on: bool) { IN_TASK.with(|c| c.set(on)) }
+
 pub fn check_cancelled() {
     if let Some(s) = current_scope() {
         if s.cancelled.load(Ordering::SeqCst) { panic!("cancelled"); }

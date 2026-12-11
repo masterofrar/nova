@@ -98,6 +98,23 @@ def main():
             else:
                 failed.append("lib/mathlib")
                 print("  FAIL  lib/mathlib")
+    # `nova test`: every tests/unit/*_test.nv file passes; failing_expected.nv reports its failures
+    unitdir = os.path.join(HERE, "unit")
+    for fn in sorted(os.listdir(unitdir)) if os.path.isdir(unitdir) else []:
+        if not fn.endswith(".nv") or (flt and flt not in "unit/" + fn):
+            continue
+        r = subprocess.run([sys.executable, NOVA, "test", os.path.join(unitdir, fn)], capture_output=True, text=True)
+        if fn == "failing_expected.nv":
+            ok = r.returncode == 1 and "1 passed, 3 failed: badEq, badIndex, noFailure" in r.stdout \
+                and "expected: [1, 3]" in r.stdout
+        else:
+            ok = r.returncode == 0 and " passed in " in r.stdout
+        if ok:
+            passed += 1
+            print(f"  ok    unit/{fn}")
+        else:
+            failed.append("unit/" + fn)
+            print(f"  FAIL  unit/{fn}\n{r.stdout}{r.stderr}")
     total = passed + len(failed)
     print(f"\n{passed}/{total} passed")
     return 1 if failed else 0

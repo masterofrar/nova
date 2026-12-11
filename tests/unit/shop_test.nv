@@ -1,0 +1,46 @@
+// `nova test tests/unit/shop_test.nv` - an example test file.
+
+data class Item(val name: String, val price: Int, val qty: Int)
+
+fun total(items: ref List<Item>): Int = items.sumOf { it.price * it.qty }
+
+fun parseQty(text: String): Int {
+    val n = text.toIntOrNull() ?: panic("not a number: '$text'")
+    if (n < 0) panic("quantity can't be negative")
+    return n
+}
+
+@Test fun totalsAnOrder() {
+    val items = [Item("pen", 3, 2), Item("book", 12, 1)]
+    assertEq(total(items), 18)
+}
+
+@Test fun emptyOrderIsZero() {
+    assertEq(total([]), 0)
+}
+
+@Test fun rejectsBadQuantities() {
+    val msg = assertFails { parseQty("-1") }
+    assertTrue(msg.contains("negative"), "message was: $msg")
+    assertEq(parseQty("7"), 7)
+}
+
+@Test fun comparesLists() {
+    assertEq([1, 2, 3].map { it * 2 }, [2, 4, 6])
+    assertNotEq("a", "b")
+    assertClose(0.1 + 0.2, 0.3, 0.0000001)
+}
+
+@Test fun hashesAreStable() {
+    assertEq(Hash.sha256("nova").length, 64)
+    assertEq(Json.parse("[1,2]")!!.size(), 2)
+}
+
+@Bench fun sumThousand() {
+    var s = 0
+    for (i in 0 until 1000) s += i
+}
+
+@Bench fun sha256Short() {
+    val _ = Hash.sha256("benchmark input")
+}

@@ -1,0 +1,21 @@
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085
+7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3
+-6615550055289275125
+1095738169
+Tm92YSBsYW5ndWFnZSE=
+Ok(Nova language!)
+Pz8-Pg
+486921
+not hex: '2z'
+true
+INFO  server starting
+WARN  [db] slow query pool=main ms=250 table=users
+{"level":"error","logger":"db","msg":"connection lost","pool":"main"}
+unknown log level 'loud' (use trace, debug, info, warn, error or off)
+pool total 5050 on 4 threads
+once ran 1 time(s)

@@ -26,6 +26,8 @@ usage:
   nova build <file.nv> --lib [--release]
                                    compile the @export functions into a C library
                                    (shared + static) and write a C header <name>.h
+  nova test <file.nv> [filter...]  run the @Test functions (only those whose name contains a filter)
+  nova bench <file.nv> [filter...] time the @Bench functions (release build)
   nova check <file.nv> [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
@@ -42,7 +44,7 @@ def fail(errors):
     sys.exit(1)
 
 
-def front_end(path, lib=False):
+def front_end(path, lib=False, mode=None):
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
@@ -55,6 +57,7 @@ def front_end(path, lib=False):
         prog = parse(src, name)
         checker = Checker(prog)
         checker.lib_mode = lib
+        checker.run_mode = mode
         checker.run()
     except NovaErrors as es:
         fail(sorted(es.errors, key=lambda e: (e.loc.line, e.loc.col) if e.loc else (0, 0)))
@@ -248,6 +251,11 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False):
     return exe
 
 
+def checker_fname(f):
+    from .codegen import rid
+    return getattr(f, "rust_name", None) or rid(f.name)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -291,6 +299,16 @@ def main(argv=None):
         exe = cargo_build(path, rust, release="--release" in argv)
         args = [a for a in argv if a != "--release"]
         p = subprocess.run([exe] + args)
+        return p.returncode
+    if cmd in ("test", "bench"):
+        checker, _ = front_end(path, mode=cmd)
+        rust = generate(checker)
+        runner = "run_tests" if cmd == "test" else "run_benches"
+        entries = ", ".join(f'("{f.name}", {checker_fname(f)} as fn())' for f in checker.tests)
+        rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n"
+                 f'    std::process::exit(nova_rt::{runner}("{os.path.basename(path)}", &[{entries}]));\n}}\n')
+        exe = cargo_build(path, rust, release=(cmd == "bench" or "--release" in argv))
+        p = subprocess.run([exe] + [a for a in argv if a != "--release"])
         return p.returncode
     if cmd == "build" and "--lib" in argv:
         release = "--release" in argv

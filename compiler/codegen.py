@@ -788,7 +788,7 @@ class Gen:
             self.emit("}")
             return
         self.emit(self.marker(d.loc))
-        if f.name == "main" and not getattr(self.c, "lib_mode", False):
+        if f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None:
             ret = f.ret
             self.emit(f"fn main(){r} {{")
             self.emit("    nova_rt::install_panic_hook();")
@@ -928,6 +928,9 @@ class Gen:
                 self.emit(f"{pad}let mut {name}: {self.rty(t)};")
                 return
             code = self.gen(s.init)
+            if s.name == "_":
+                self.emit(f"{pad}let _ = {code};")
+                return
             if getattr(s, "auto_copy", False):
                 self.emit(f"{pad}let mut {name}: {self.rty(t)} = ({code}).clone();")
                 return
@@ -2257,6 +2260,8 @@ class Gen:
         if name == "parFor":
             return f"par_for({self.gen(args[0].value)}, {self.lam(e, 1, None)})"
         if name == "sleep":
+            if getattr(e, "sleep_duration", False):
+                return f"::std::thread::sleep(({self.gen(args[0].value)}).std())"
             return f"sleep_ms({self.gen(args[0].value)})"
         if name == "cpuCount":
             return "cpu_count()"

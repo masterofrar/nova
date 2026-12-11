@@ -1,0 +1,45 @@
+fun main() {
+    println(Hash.sha256("abc"))
+    println(Hash.sha256(""))
+    println(Hash.hmacSha256("key", "The quick brown fox jumps over the lazy dog"))
+    println(Hash.blake3("abc"))
+    println(Hash.blake3(""))
+    var big = mutableListOf<UInt8>()
+    for (i in 0 until 102400) big.add((i % 251).toUInt8())
+    println(Hash.blake3(big))
+    var mid = mutableListOf<UInt8>()
+    for (i in 0 until 3073) mid.add((i % 251).toUInt8())
+    println(Hash.blake3(mid))
+    println(Hash.fnv1a("hello"))
+    println(Hash.crc32("The quick brown fox jumps over the lazy dog"))
+    println(Base64.encode("Nova language!"))
+    println(Base64.decode("Tm92YSBsYW5ndWFnZSE="))
+    println(Base64.encodeUrl("??>>"))
+    println(Hex.encode("Hi!"))
+    println(Hex.decode("48692z").errorOrNull())
+    println(Hash.constantTimeEquals("token", "token"))
+
+    Log.setTimestamps(false)
+    Log.setStdout(true)
+    Log.info("server starting")
+    Log.debug("hidden at info level")
+    val log = Log.logger("db").with("pool", "main")
+    log.warn("slow query", mapOf("ms" to "250", "table" to "users"))
+    Log.setJson(true)
+    log.error("connection lost")
+    Log.setJson(false)
+    println(Log.setLevel("loud").errorOrNull())
+
+    val pool = ThreadPool(4)
+    val total = Shared(0)
+    for (i in 1..100) {
+        pool.execute { total.lock() += i }
+    }
+    pool.waitAll()
+    println("pool total ${total.lock()} on ${pool.size} threads")
+    pool.shutdown()
+    val once = Once()
+    val count = Shared(0)
+    for (i in 1..3) once.call { count.lock() += 1 }
+    println("once ran ${count.lock()} time(s)")
+}

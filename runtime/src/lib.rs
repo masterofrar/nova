@@ -16,6 +16,10 @@ pub mod stddata;
 pub use stddata::*;
 pub mod stdregex;
 pub use stdregex::*;
+pub mod stdhash;
+pub use stdhash::*;
+pub mod stdsys;
+pub use stdsys::*;
 
 // ---------------------------------------------------------------- Str
 
@@ -147,6 +151,9 @@ impl<F: ?Sized> PartialEq for NFn<F> { fn eq(&self, o: &Self) -> bool { ::std::s
 impl<T: Show + ?Sized> Show for &T { fn show(&self) -> String { (**self).show() } }
 impl<T: Show + ?Sized> Show for &mut T { fn show(&self) -> String { (**self).show() } }
 impl<T: Show + ?Sized> Show for Box<T> { fn show(&self) -> String { (**self).show() } }
+impl<T: Show + ?Sized> Show for std::sync::MutexGuard<'_, T> { fn show(&self) -> String { (**self).show() } }
+impl<T: Show + ?Sized> Show for std::sync::RwLockReadGuard<'_, T> { fn show(&self) -> String { (**self).show() } }
+impl<T: Show + ?Sized> Show for std::sync::RwLockWriteGuard<'_, T> { fn show(&self) -> String { (**self).show() } }
 impl<T: Show> Show for Option<T> {
     fn show(&self) -> String { match self { Some(v) => v.show(), None => "null".to_string() } }
 }
@@ -225,6 +232,14 @@ pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if conc::panics_deferred() { return; }   // reported where the task is awaited
+        if stdsys::capture_panic(panic_text(info)) { return; }   // a test is running: the runner reports it
+        eprintln!("error: {}", panic_text(info));
+    }));
+}
+
+/// The friendly text of a panic.
+pub fn panic_text(info: &std::panic::PanicHookInfo) -> String {
+    {
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() { s.to_string() }
             else if let Some(s) = info.payload().downcast_ref::<String>() { s.clone() }
             else { "unknown error".to_string() };
@@ -237,8 +252,8 @@ pub fn install_panic_hook() {
         } else if msg == "attempt to divide by zero" || msg == "attempt to calculate the remainder with a divisor of zero" {
             "division by zero".to_string()
         } else { msg };
-        eprintln!("error: {}", msg);
-    }));
+        msg
+    }
 }
 
 // ---------------------------------------------------------------- ranges

@@ -214,7 +214,10 @@ class Checker:
             elif isinstance(d, A.EnumDecl):
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
-        if getattr(self, "lib_mode", False):
+        mode = getattr(self, "run_mode", None)
+        if mode in ("test", "bench"):
+            self.collect_tests(decls, mode)
+        elif getattr(self, "lib_mode", False):
             if not any(getattr(f, "is_export", False) for f in self.funs.values()):
                 self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
         elif "main" not in self.funs:
@@ -230,6 +233,33 @@ class Checker:
         if self.errors:
             raise NovaErrors(self.errors)
         return self
+
+    def collect_tests(self, decls, mode):
+        """`nova test` / `nova bench`: find the @Test (or @Bench) functions of the file."""
+        want = "Test" if mode == "test" else "Bench"
+        found = []
+        for d in decls:
+            if not isinstance(d, A.FunDecl):
+                continue
+            names = [n for n, _ in getattr(d, "annotations", [])]
+            if "Test" not in names and "Bench" not in names:
+                continue
+            f = getattr(d, "info", None)
+            if f is None:
+                continue
+            what = "@Test" if "Test" in names else "@Bench"
+            if f.params or getattr(d, "type_params", None) or f.receiver is not None:
+                self.err(f"a {what} function takes no parameters", d.loc)
+                continue
+            if f.ret not in (UNIT, None) or "async" in f.modifiers:
+                self.err(f"a {what} function returns nothing (use assertions to check results)", d.loc)
+                continue
+            if want in names:
+                found.append(f)
+        if not found and not self.errors:
+            self.err(f"this file has no @{want} functions", self.prog.loc,
+                     hint=f"mark a function with @{want}, e.g. @{want} fun addsNumbers() {{ ... }}")
+        self.tests = found
 
     def all_functions(self):
         """Every function with a body: top-level, extension, local, methods, statics, enum methods."""
@@ -4200,8 +4230,11 @@ class Checker:
             return UNIT
         if name == "sleep":
             if nargs(1):
-                arg(0, INT)
-                self.expect_type(args[0].value, INT)
+                at = strip_ref(self.check_expr(args[0].value))
+                if isinstance(at, ClassTy) and getattr(at.info, "native", None) == "NDuration":
+                    e.sleep_duration = True
+                else:
+                    self.expect_type(args[0].value, INT)
             return UNIT
         if name in ("sizeOf", "alignOf"):
             nargs(0)

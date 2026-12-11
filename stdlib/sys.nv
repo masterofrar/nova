@@ -1,0 +1,87 @@
+// std.hash, std.log, std.sync (ThreadPool, Once) and std.test.
+
+@native("NHash")
+object Hash {
+    fun sha256(text: String): String
+    @native("sha256Bytes") fun sha256(bytes: ref List<UInt8>): String
+    fun sha256Raw(bytes: ref List<UInt8>): List<UInt8>
+    fun hmacSha256(key: String, message: String): String
+    fun blake3(text: String): String
+    @native("blake3Bytes") fun blake3(bytes: ref List<UInt8>): String
+    fun fnv1a(text: String): Int
+    @native("fnv1aBytes") fun fnv1a(bytes: ref List<UInt8>): Int
+    fun crc32(text: String): Int
+    @native("crc32Bytes") fun crc32(bytes: ref List<UInt8>): Int
+    fun constantTimeEquals(a: String, b: String): Bool
+}
+
+@native("NBase64")
+object Base64 {
+    fun encode(text: String): String
+    @native("encodeBytes") fun encode(bytes: ref List<UInt8>): String
+    fun encodeUrl(text: String): String
+    fun decode(text: String): Result<String, String>
+    fun decodeBytes(text: String): Result<List<UInt8>, String>
+}
+
+@native("NHex")
+object Hex {
+    fun encode(bytes: ref List<UInt8>): String
+    @native("encodeText") fun encode(text: String): String
+    fun decode(text: String): Result<List<UInt8>, String>
+}
+
+@native("NLogger")
+class Logger(name: String) {
+    fun with(key: String, value: String): Logger
+    fun trace(message: String)
+    fun debug(message: String)
+    fun info(message: String)
+    fun warn(message: String)
+    fun error(message: String)
+    @native("debugWith") fun debug(message: String, fields: ref Map<String, String>)
+    @native("infoWith") fun info(message: String, fields: ref Map<String, String>)
+    @native("warnWith") fun warn(message: String, fields: ref Map<String, String>)
+    @native("errorWith") fun error(message: String, fields: ref Map<String, String>)
+}
+
+@native("NLog")
+object Log {
+    fun setLevel(level: String): Result<Unit, String>
+    fun level(): String
+    fun setJson(on: Bool)
+    fun setTimestamps(on: Bool)
+    fun setStdout(on: Bool)
+    fun trace(message: String)
+    fun debug(message: String)
+    fun info(message: String)
+    fun warn(message: String)
+    fun error(message: String)
+    @native("infoWith") fun info(message: String, fields: ref Map<String, String>)
+    @native("warnWith") fun warn(message: String, fields: ref Map<String, String>)
+    @native("errorWith") fun error(message: String, fields: ref Map<String, String>)
+    fun logger(name: String): Logger
+}
+
+@native("NThreadPool")
+class ThreadPool(size: Int? = null) {
+    val size: Int
+    fun execute(job: () -> Unit)
+    fun waitAll()
+    fun pending(): Int
+    fun shutdown()
+}
+
+@native("NOnce")
+class Once() {
+    fun call(action: () -> Unit)
+    fun isDone(): Bool
+}
+
+@native fun <T> assertEq(actual: ref T, expected: ref T)
+@native fun <T> assertNotEq(actual: ref T, other: ref T)
+@native fun assertTrue(condition: Bool, message: String = "expected true")
+@native fun assertFalse(condition: Bool, message: String = "expected false")
+@native fun assertClose(actual: Float, expected: Float, tolerance: Float = 0.000000001)
+@native fun assertFails(action: () -> Unit): String
+@native fun fail(message: String): Nothing
