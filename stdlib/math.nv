@@ -1,0 +1,127 @@
+// std.math: math functions, a seeded random generator, BigInt, Decimal and basic statistics.
+
+@native("NMath")
+object Math {
+    val PI: Float = 3.141592653589793
+    val E: Float = 2.718281828459045
+    val TAU: Float = 6.283185307179586
+    fun sin(x: Float): Float
+    fun cos(x: Float): Float
+    fun tan(x: Float): Float
+    fun asin(x: Float): Float
+    fun acos(x: Float): Float
+    fun atan(x: Float): Float
+    fun atan2(y: Float, x: Float): Float
+    fun sinh(x: Float): Float
+    fun cosh(x: Float): Float
+    fun tanh(x: Float): Float
+    fun exp(x: Float): Float
+    fun ln(x: Float): Float
+    fun log10(x: Float): Float
+    fun log2(x: Float): Float
+    fun log(x: Float, base: Float): Float
+    fun pow(x: Float, y: Float): Float
+    @native("powInt") fun pow(x: Int, y: Int): Int
+    fun sqrt(x: Float): Float
+    fun cbrt(x: Float): Float
+    fun hypot(x: Float, y: Float): Float
+    fun floor(x: Float): Float
+    fun ceil(x: Float): Float
+    fun round(x: Float): Float
+    @native("roundTo") fun round(x: Float, digits: Int): Float
+    fun trunc(x: Float): Float
+    fun sign(x: Float): Float
+    fun isNaN(x: Float): Bool
+    fun isInfinite(x: Float): Bool
+    fun isFinite(x: Float): Bool
+    fun toRadians(degrees: Float): Float
+    fun toDegrees(radians: Float): Float
+    fun clamp(x: Float, lo: Float, hi: Float): Float
+    @native("clampInt") fun clamp(x: Int, lo: Int, hi: Int): Int
+    fun lerp(a: Float, b: Float, t: Float): Float
+    fun gcd(a: Int, b: Int): Int
+    fun lcm(a: Int, b: Int): Int
+    fun floorDiv(a: Int, b: Int): Int
+    fun floorMod(a: Int, b: Int): Int
+    fun isPrime(n: Int): Bool
+    fun factorial(n: Int): BigInt
+}
+
+@native("NRandom")
+class Random(seed: Int? = null) {
+    @native("nextBelow") fun nextInt(until: Int): Int
+    fun nextInt(from: Int, until: Int): Int
+    fun nextLong(): Int
+    fun nextFloat(): Float
+    @native("nextFloatIn") fun nextFloat(from: Float, until: Float): Float
+    fun nextBool(): Bool
+    fun nextGaussian(mean: Float = 0.0, stdDev: Float = 1.0): Float
+    fun <T> shuffle(items: mut ref List<T>)
+    fun <T> pick(items: ref List<T>): T?
+    fun <T> sample(items: ref List<T>, count: Int): List<T>
+    fun bytes(count: Int): List<UInt8>
+}
+
+@native("NBigInt")
+class BigInt {
+    operator fun plus(other: BigInt): BigInt
+    operator fun minus(other: BigInt): BigInt
+    operator fun times(other: BigInt): BigInt
+    operator fun div(other: BigInt): BigInt
+    operator fun rem(other: BigInt): BigInt
+    operator fun unaryMinus(): BigInt
+    operator fun compareTo(other: BigInt): Int
+    fun pow(exponent: Int): BigInt
+    fun abs(): BigInt
+    fun sign(): Int
+    fun isZero(): Bool
+    fun gcd(other: BigInt): BigInt
+    fun toInt(): Int?
+    fun toFloat(): Float
+    fun digitCount(): Int
+    companion {
+        fun of(value: Int): BigInt
+        fun parse(text: String): Result<BigInt, String>
+        fun zero(): BigInt
+        fun one(): BigInt
+    }
+}
+
+val Int.big: BigInt get() = BigInt.of(this)
+
+@native("NDecimal")
+class Decimal {
+    operator fun plus(other: Decimal): Decimal
+    operator fun minus(other: Decimal): Decimal
+    operator fun times(other: Decimal): Decimal
+    operator fun div(other: Decimal): Decimal
+    operator fun unaryMinus(): Decimal
+    operator fun compareTo(other: Decimal): Int
+    @native("divTo") fun div(other: Decimal, scale: Int): Decimal
+    fun setScale(scale: Int): Decimal
+    fun stripZeros(): Decimal
+    fun scale(): Int
+    fun abs(): Decimal
+    fun sign(): Int
+    fun isZero(): Bool
+    fun toFloat(): Float
+    fun toBigInt(): BigInt
+    companion {
+        fun of(value: Int): Decimal
+        fun ofFloat(value: Float): Result<Decimal, String>
+        fun parse(text: String): Result<Decimal, String>
+    }
+}
+
+@native("NStats")
+object Stats {
+    fun sum(values: ref List<Float>): Float
+    fun mean(values: ref List<Float>): Float
+    fun median(values: ref List<Float>): Float
+    fun min(values: ref List<Float>): Float
+    fun max(values: ref List<Float>): Float
+    fun percentile(values: ref List<Float>, p: Float): Float
+    fun variance(values: ref List<Float>): Float
+    fun stdDev(values: ref List<Float>): Float
+    fun correlation(a: ref List<Float>, b: ref List<Float>): Float
+}

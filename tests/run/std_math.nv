@@ -1,0 +1,32 @@
+fun main() {
+    println(Math.round(Math.sin(Math.PI / 6.0), 6))
+    println("${Math.pow(2, 10)} ${Math.pow(2.0, 0.5)} ${Math.gcd(84, 36)} ${Math.lcm(4, 6)}")
+    println("${Math.floorMod(-7, 3)} ${Math.floorDiv(-7, 3)} ${Math.isPrime(97)} ${Math.clamp(15, 0, 10)}")
+    val rng = Random(42)
+    val a = rng.nextInt(1, 7)
+    val rng2 = Random(42)
+    println(a == rng2.nextInt(1, 7))
+    var deck = [1, 2, 3, 4, 5, 6, 7, 8]
+    rng.shuffle(mut ref deck)
+    println(deck.size == 8 && deck.sum() == 36)
+    println(rng.pick(deck) != null)
+    val f = rng.nextFloat()
+    println(f >= 0.0 && f < 1.0)
+    val big = BigInt.parse("123456789012345678901234567890")!!
+    println(big * big)
+    println(Math.factorial(30))
+    println(2.big.pow(100))
+    println((2.big.pow(100) / 3.big) % 1000000007.big)
+    println(-big + 1.big)
+    println(big > 10.big)
+    println(BigInt.parse("12x").isErr())
+    val price = Decimal.parse("19.99")!!
+    val qty = Decimal.of(3)
+    println(price * qty)
+    println(Decimal.parse("0.1")!! + Decimal.parse("0.2")!! == Decimal.parse("0.3")!!)
+    println(Decimal.of(1) / Decimal.of(3))
+    println(Decimal.of(10).div(Decimal.of(4), 2))
+    println(Decimal.parse("2.345")!!.setScale(2))
+    val xs = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    println("${Stats.mean(xs)} ${Stats.median(xs)} ${Math.round(Stats.stdDev(xs), 4)} ${Stats.percentile(xs, 90.0)}")
+}

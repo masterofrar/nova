@@ -10,6 +10,8 @@ pub mod stdtime;
 pub use stdtime::*;
 pub mod stdos;
 pub use stdos::*;
+pub mod stdmath;
+pub use stdmath::*;
 
 // ---------------------------------------------------------------- Str
 
