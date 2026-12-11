@@ -5,3 +5,7 @@ edition = "2024"
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+# Links the system SQLite library (libsqlite3). Turned on automatically when a program uses Sqlite.
+sqlite = []

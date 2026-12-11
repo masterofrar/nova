@@ -1,0 +1,9 @@
+Ok(1)
+last id 2
+{"id":2,"name":"bob","age":25,"score":null}
+{"id":1,"name":"ann","age":31,"score":9.5}
+1
+SQL error: no such table: nope
+the SQL has 1 '?' parameter(s) but 0 value(s) were given
+2
+1

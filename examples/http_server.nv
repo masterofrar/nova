@@ -1,0 +1,130 @@
+// A small JSON API: a to-do list kept in memory.
+//
+//   nova run examples/http_server.nv            starts on a free port, tests itself with the
+//                                               built-in HTTP client, then stops
+//   nova run examples/http_server.nv --serve    keeps serving on http://localhost:8080
+
+data class Todo(val id: Int, val title: String, val done: Bool)
+
+fun todoJson(t: ref Todo): Json =
+    Json.obj().set("id", t.id).set("title", t.title).set("done", t.done)
+
+fun listJson(todos: ref List<Todo>): Json {
+    var arr = Json.array()
+    for (t in todos) arr = arr.add(todoJson(t))
+    return arr
+}
+
+fun error(status: Int, message: String): HttpResponse =
+    HttpResponse.json(Json.obj().set("error", message), status)
+
+fun buildServer(store: Shared<MutableList<Todo>>, nextId: AtomicInt): HttpServer {
+    val server = HttpServer()
+
+    server.get("/health") { HttpResponse.json(Json.obj().set("status", "ok")) }
+
+    // GET /todos?done=true|false
+    server.get("/todos") { req ->
+        val want = req.query("done")
+        val all = store.lock().copy()
+        val picked = when (want) {
+            null -> all
+            "true" -> all.filter { it.done }
+            "false" -> all.filter { !it.done }
+            else -> return@get error(400, "done must be true or false")
+        }
+        HttpResponse.json(listJson(picked))
+    }
+
+    server.get("/todos/:id") { req ->
+        val id = req.param("id")?.toIntOrNull() ?: return@get error(400, "id must be a number")
+        val found = store.lock().firstOrNull { it.id == id }
+        if (found == null) error(404, "no todo with id $id") else HttpResponse.json(todoJson(found))
+    }
+
+    server.post("/todos") { req ->
+        val body = req.json()
+        if (body.isErr()) return@post error(400, "body must be JSON")
+        val title = body!!["title"]?.asString()?.trim()
+        if (title == null || title.isEmpty()) return@post error(422, "title is required")
+        val todo = Todo(nextId.incrementAndGet(), title, false)
+        store.lock().add(todo.copy())
+        HttpResponse.json(todoJson(todo), 201).withHeader("Location", "/todos/${todo.id}")
+    }
+
+    server.patch("/todos/:id") { req ->
+        val id = req.param("id")?.toIntOrNull() ?: return@patch error(400, "id must be a number")
+        val done = req.json().getOrNull()?.get("done")?.asBool() ?: return@patch error(422, "done (true/false) is required")
+        // withLock holds the lock for the whole block, so the find-and-update is atomic
+        val updated = store.withLock { items ->
+            val i = items.indexOfFirst { it.id == id }
+            if (i < 0) return@withLock null
+            items[i] = items[i].copy(done = done)
+            items[i].copy()
+        }
+        if (updated == null) error(404, "no todo with id $id") else HttpResponse.json(todoJson(updated))
+    }
+
+    server.delete("/todos/:id") { req ->
+        val id = req.param("id")?.toIntOrNull() ?: return@delete error(400, "id must be a number")
+        val removed = store.lock().removeIf { it.id == id }
+        if (removed) HttpResponse.status(204) else error(404, "no todo with id $id")
+    }
+    return server
+}
+
+var failures = 0
+
+fun check(what: String, ok: Bool) {
+    println((if (ok) "  pass  " else "  FAIL  ") + what)
+    if (!ok) failures += 1
+}
+
+fun selfTest(base: String) {
+    println("testing the server with the built-in client")
+    val health = Http.get("$base/health")!!
+    check("GET /health is 200 with JSON", health.status == 200 && health.header("content-type") == "application/json")
+    check("health body says ok", health.json()!!["status"]?.asString() == "ok")
+
+    val list = Http.get("$base/todos")!!.json()!!
+    check("starts with one todo", list.size() == 1)
+
+    val created = Http.postJson("$base/todos", Json.obj().set("title", "ship the stdlib"))!!
+    check("POST /todos is 201", created.status == 201)
+    check("POST returns the new todo", created.json()!!["title"]?.asString() == "ship the stdlib")
+    check("POST sets Location", created.header("Location") == "/todos/2")
+
+    check("POST without a title is 422", Http.postJson("$base/todos", Json.obj())!!.status == 422)
+    check("POST with bad JSON is 400", Http.post("$base/todos", "{oops", "application/json")!!.status == 400)
+
+    val one = Http.get("$base/todos/2")!!
+    check("GET /todos/2 finds it", one.status == 200 && one.json()!!["id"]?.asInt() == 2)
+    check("GET /todos/99 is 404", Http.get("$base/todos/99")!!.status == 404)
+    check("GET /todos/abc is 400", Http.get("$base/todos/abc")!!.status == 400)
+
+    val patched = Http.send("PATCH", "$base/todos/2", "{\"done\": true}", mapOf("Content-Type" to "application/json"))!!
+    check("PATCH marks it done", patched.json()!!["done"]?.asBool() == true)
+    check("?done=true filters", Http.get("$base/todos?done=true")!!.json()!!.size() == 2)
+    check("?done=maybe is 400", Http.get("$base/todos?done=maybe")!!.status == 400)
+
+    check("DELETE /todos/1 is 204", Http.delete("$base/todos/1")!!.status == 204)
+    check("deleting again is 404", Http.delete("$base/todos/1")!!.status == 404)
+    check("unknown path is 404", Http.get("$base/nope")!!.status == 404)
+    check("wrong method is 405", Http.put("$base/health", "x")!!.status == 405)
+    check("one todo left", Http.get("$base/todos")!!.json()!!.size() == 1)
+}
+
+fun main() {
+    val store = Shared(mutableListOf(Todo(1, "write the parser", true)))
+    val server = buildServer(store, AtomicInt(1))
+    if (Os.args().contains("--serve")) {
+        server.setLogging(true)
+        server.listen(8080)!!
+        return
+    }
+    val port = server.start()!!
+    selfTest("http://127.0.0.1:$port")
+    server.stop()
+    println(if (failures == 0) "all checks passed" else "$failures check(s) failed")
+    if (failures > 0) Os.exit(1)
+}

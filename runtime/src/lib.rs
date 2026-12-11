@@ -20,6 +20,12 @@ pub mod stdhash;
 pub use stdhash::*;
 pub mod stdsys;
 pub use stdsys::*;
+pub mod stdnet;
+pub use stdnet::*;
+#[cfg(feature = "sqlite")]
+pub mod stdsqlite;
+#[cfg(feature = "sqlite")]
+pub use stdsqlite::*;
 
 // ---------------------------------------------------------------- Str
 

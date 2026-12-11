@@ -1,0 +1,17 @@
+fun main() {
+    val db = Sqlite.open(":memory:")!!
+    db.executeScript("""
+        create table users (id integer primary key, name text not null, age integer, score real);
+        create index users_name on users(name);
+    """)!!
+    println(db.execute("insert into users (name, age, score) values (?, ?, ?)", Json.of("ann"), Json.of(31), Json.of(9.5)))
+    db.execute("insert into users (name, age, score) values (?, ?, ?)", Json.of("bob"), Json.of(25), Json.ofNull())!!
+    println("last id ${db.lastInsertId()}")
+    for (row in db.query("select id, name, age, score from users order by age")!!) println(row)
+    println(db.queryOne("select count(*) as n from users where age > ?", Json.of(30))!!?.get("n"))
+    println(db.query("select * from nope").errorOrNull())
+    println(db.execute("insert into users (name) values (?)").errorOrNull())
+    println(db.execute("update users set age = age + 1")!!)
+    val generic: Database = db
+    println(generic.query("select name from users where name like ?", Json.of("a%"))!!.size)
+}

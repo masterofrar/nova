@@ -1,0 +1,43 @@
+fun main() {
+    Log.setTimestamps(false)
+    Log.setStdout(true)
+    val hits = AtomicInt(0)
+    val server = HttpServer()
+    server.get("/boom") { panic("handler exploded") }
+    server.get("/hello/:name") { req ->
+        hits.incrementAndGet()
+        HttpResponse.text("hi ${req.param("name")}, q=${req.query("q")}")
+    }
+    server.get("/files/*path") { req -> HttpResponse.text("file " + (req.param("path") ?: "")) }
+    server.post("/echo") { req -> HttpResponse.text(req.body).withHeader("X-Len", "${req.body.length}") }
+    val port = server.start()!!
+    val base = "http://127.0.0.1:$port"
+
+    val boom = Http.get("$base/boom")!!
+    println("panic -> ${boom.status}")
+    println(Http.get("$base/hello/n%C3%B6va?q=a+b%26c")!!.body)
+    println(Http.get("$base/files/a/b/c.txt")!!.body)
+    val echoed = Http.post("$base/echo", "x".repeat(100000))!!
+    println("echo ${echoed.body.length} ${echoed.header("x-len")}")
+
+    // malformed request on a raw connection
+    val raw = TcpConnection.connect("127.0.0.1", port)!!
+    raw.write("NONSENSE\r\n\r\n")!!
+    println(raw.readLine())
+    raw.close()
+
+    // two requests on one keep-alive connection
+    val ka = TcpConnection.connect("127.0.0.1", port)!!
+    ka.write("GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")!!
+    val all = ka.readAll()
+    println("keep-alive responses: ${all.split("HTTP/1.1 200").size - 1}")
+
+    // 40 concurrent clients
+    val okCount = AtomicInt(0)
+    val tasks = (1..40).map { i -> spawn { if (Http.get("$base/hello/c$i")!!.status == 200) okCount.incrementAndGet() } }
+    tasks.joinAll()
+    println("concurrent: ${okCount.get()} ok")
+    println("hits ${hits.get()}")
+    server.stop()
+    println("stopped: ${!server.isRunning()} ${Http.get("$base/hello/z").isErr()}")
+}

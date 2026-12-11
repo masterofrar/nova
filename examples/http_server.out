@@ -1,0 +1,21 @@
+testing the server with the built-in client
+  pass  GET /health is 200 with JSON
+  pass  health body says ok
+  pass  starts with one todo
+  pass  POST /todos is 201
+  pass  POST returns the new todo
+  pass  POST sets Location
+  pass  POST without a title is 422
+  pass  POST with bad JSON is 400
+  pass  GET /todos/2 finds it
+  pass  GET /todos/99 is 404
+  pass  GET /todos/abc is 400
+  pass  PATCH marks it done
+  pass  ?done=true filters
+  pass  ?done=maybe is 400
+  pass  DELETE /todos/1 is 204
+  pass  deleting again is 404
+  pass  unknown path is 404
+  pass  wrong method is 405
+  pass  one todo left
+all checks passed

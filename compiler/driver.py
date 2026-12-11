@@ -109,19 +109,23 @@ def crate_dir(path):
     return os.path.join(BUILD_ROOT, "crates", f"{stem}_{h}"), f"nv_{stem}"
 
 
+CRATE_FEATURES = set()     # optional runtime features the program uses (set by generate_for)
+
+
 def write_crate(path, rust, release, lib=False):
     d, pkg = crate_dir(path)
     if lib:
         d, pkg = d + "_lib", pkg + "_lib"
     os.makedirs(os.path.join(d, "src"), exist_ok=True)
     lib_section = '[lib]\ncrate-type = ["cdylib", "staticlib"]\npath = "src/lib.rs"\n' if lib else ""
+    features = f", features = {json.dumps(sorted(CRATE_FEATURES))}" if CRATE_FEATURES else ""
     toml = f"""[package]
 name = "{pkg}"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nova_rt = {{ path = {json.dumps(RUNTIME)} }}
+nova_rt = {{ path = {json.dumps(RUNTIME)}{features} }}
 
 {lib_section}
 [profile.dev]
@@ -207,6 +211,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False):
     env = dict(os.environ, CARGO_TARGET_DIR=target)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
+        if "sqlite" in CRATE_FEATURES and re.search(r"(cannot find|unable to find library) -?l?sqlite3", p.stdout + p.stderr):
+            print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
+                  "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
+                  "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",
+                  file=sys.stderr)
+            sys.exit(1)
         rust_lines = rust.split("\n")
         name = os.path.basename(path)
         errors = []
@@ -249,6 +259,13 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False):
         return outdir, pkg
     exe = os.path.join(outdir, pkg + (".exe" if os.name == "nt" else ""))
     return exe
+
+
+def generate_for(checker):
+    """Generate Rust and remember which optional runtime features (cargo features) it needs."""
+    CRATE_FEATURES.clear()
+    CRATE_FEATURES.update(getattr(checker, "used_features", set()))
+    return generate(checker)
 
 
 def checker_fname(f):
@@ -295,14 +312,14 @@ def main(argv=None):
         return 0
     if cmd == "run":
         checker, _ = front_end(path)
-        rust = generate(checker)
+        rust = generate_for(checker)
         exe = cargo_build(path, rust, release="--release" in argv)
         args = [a for a in argv if a != "--release"]
         p = subprocess.run([exe] + args)
         return p.returncode
     if cmd in ("test", "bench"):
         checker, _ = front_end(path, mode=cmd)
-        rust = generate(checker)
+        rust = generate_for(checker)
         runner = "run_tests" if cmd == "test" else "run_benches"
         entries = ", ".join(f'("{f.name}", {checker_fname(f)} as fn())' for f in checker.tests)
         rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n"
@@ -313,7 +330,7 @@ def main(argv=None):
     if cmd == "build" and "--lib" in argv:
         release = "--release" in argv
         checker, _ = front_end(path, lib=True)
-        rust = generate(checker)
+        rust = generate_for(checker)
         outdir, pkg = cargo_build(path, rust, release, lib=True)
         stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
         made = []
@@ -337,7 +354,7 @@ def main(argv=None):
             i = argv.index("-o")
             out = argv[i + 1]
         checker, _ = front_end(path)
-        rust = generate(checker)
+        rust = generate_for(checker)
         exe = cargo_build(path, rust, release)
         out = out or os.path.splitext(os.path.basename(path))[0] + (".exe" if os.name == "nt" else "")
         shutil.copy2(exe, out)

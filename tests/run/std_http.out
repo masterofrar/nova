@@ -1,0 +1,10 @@
+ERROR [http] handler for GET /boom failed: handler exploded
+panic -> 500
+hi növa, q=a b&c
+file a/b/c.txt
+echo 100000 100000
+HTTP/1.1 400 Bad Request
+keep-alive responses: 2
+concurrent: 40 ok
+hits 43
+stopped: true true

@@ -108,7 +108,7 @@ class Parser:
             self.error(f"expected '{s}' but found {self.describe(t)}")
         return self.next()
 
-    SOFT_KEYWORDS = {"step", "until", "downTo", "union"}
+    SOFT_KEYWORDS = {"step", "until", "downTo", "union", "open"}
 
     def expect_ident(self, what="a name"):
         t = self.peek()
@@ -258,6 +258,7 @@ class Parser:
                 return v
             if in_class:
                 pd = A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
+                pd.annotations = anns
                 self.parse_accessors(pd)
                 return pd
             return A.TopVal(v.loc, v, const=False)
@@ -691,11 +692,18 @@ class Parser:
             return A.Defer(t.loc, self.parse_block())
         if t.is_kw("return"):
             self.next()
+            label = None
+            if self.raw().is_sym("@"):
+                # return@name value  -- leave the lambda that was passed to `name`
+                self.next()
+                label = self.expect_ident("a label after 'return@'").value
             val = None
             nt = self.raw()
             if not (nt.kind in ("NEWLINE", "EOF") or nt.is_sym("}") or nt.is_sym(";")):
                 val = self.parse_expr()
-            return A.Return(t.loc, val)
+            r = A.Return(t.loc, val)
+            r.label = label
+            return r
         if t.is_kw("break") or t.is_kw("continue"):
             self.next()
             lbl = None

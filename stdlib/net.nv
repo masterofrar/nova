@@ -1,0 +1,120 @@
+// std.net and std.http: TCP, UDP, DNS, and an HTTP/1.1 client and server (plain HTTP; TLS comes later).
+
+@native("NDns")
+object Dns {
+    fun lookup(host: String): Result<List<String>, String>
+}
+
+@native("NTcpConnection")
+class TcpConnection {
+    val peerAddress: String
+    fun setTimeout(timeout: Duration?)
+    fun readLine(): String?
+    fun read(maxBytes: Int = 65536): List<UInt8>
+    fun readAll(): String
+    fun write(text: String): Result<Unit, String>
+    fun writeLine(text: String): Result<Unit, String>
+    fun writeBytes(bytes: ref List<UInt8>): Result<Unit, String>
+    fun close()
+    companion {
+        fun connect(host: String, port: Int, timeout: Duration? = null): Result<TcpConnection, String>
+    }
+}
+
+@native("NTcpListener")
+class TcpListener {
+    val localPort: Int
+    fun accept(): Result<TcpConnection, String>
+    companion {
+        fun bind(host: String, port: Int): Result<TcpListener, String>
+    }
+}
+
+@native("NUdpPacket")
+class UdpPacket {
+    val text: String
+    val bytes: List<UInt8>
+    val host: String
+    val port: Int
+}
+
+@native("NUdpSocket")
+class UdpSocket {
+    val localPort: Int
+    fun send(text: String, host: String, port: Int): Result<Unit, String>
+    @native("sendBytes") fun send(bytes: ref List<UInt8>, host: String, port: Int): Result<Unit, String>
+    fun receive(maxBytes: Int = 65536): Result<UdpPacket, String>
+    fun setTimeout(timeout: Duration?)
+    companion {
+        fun bind(host: String, port: Int): Result<UdpSocket, String>
+    }
+}
+
+@native("NHttpRequest")
+class HttpRequest {
+    val method: String
+    val path: String
+    val body: String
+    val bodyBytes: List<UInt8>
+    val remoteAddress: String
+    fun query(name: String): String?
+    fun queries(): Map<String, String>
+    fun param(name: String): String?
+    fun header(name: String): String?
+    fun headers(): Map<String, String>
+    fun json(): Result<Json, String>
+    fun form(): Map<String, String>
+}
+
+@native("NHttpResponse")
+class HttpResponse {
+    @native("statusCode") val status: Int
+    val body: String
+    val bodyBytes: List<UInt8>
+    fun isOk(): Bool
+    fun header(name: String): String?
+    fun headers(): Map<String, String>
+    @native("bodyJson") fun json(): Result<Json, String>
+    fun withHeader(name: String, value: String): HttpResponse
+    fun withStatus(code: Int): HttpResponse
+    companion {
+        fun text(body: String, status: Int = 200): HttpResponse
+        fun html(body: String, status: Int = 200): HttpResponse
+        fun json(value: Json, status: Int = 200): HttpResponse
+        fun bytes(bytes: ref List<UInt8>, contentType: String, status: Int = 200): HttpResponse
+        fun status(code: Int): HttpResponse
+        fun redirect(location: String, status: Int = 302): HttpResponse
+    }
+}
+
+@native("NHttpServer")
+class HttpServer() {
+    val port: Int
+    fun route(method: String, path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun get(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun post(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun put(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun patch(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun delete(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun setMaxBodySize(bytes: Int)
+    fun setLogging(on: Bool)
+    fun isRunning(): Bool
+    fun start(port: Int = 0, host: String = "127.0.0.1"): Result<Int, String>
+    fun listen(port: Int = 8080, host: String = "0.0.0.0"): Result<Unit, String>
+    fun stop()
+}
+
+@native("NHttp")
+object Http {
+    fun get(url: String): Result<HttpResponse, String>
+    @native("getWith") fun get(url: String, headers: ref Map<String, String>): Result<HttpResponse, String>
+    fun post(url: String, body: String, contentType: String = "text/plain; charset=utf-8"): Result<HttpResponse, String>
+    fun put(url: String, body: String, contentType: String = "text/plain; charset=utf-8"): Result<HttpResponse, String>
+    fun delete(url: String): Result<HttpResponse, String>
+    fun postJson(url: String, value: Json): Result<HttpResponse, String>
+    fun putJson(url: String, value: Json): Result<HttpResponse, String>
+    fun send(method: String, url: String, body: String?, headers: ref Map<String, String>): Result<HttpResponse, String>
+    fun setTimeout(timeout: Duration)
+    fun urlEncode(text: String): String
+    fun urlDecode(text: String): String
+}

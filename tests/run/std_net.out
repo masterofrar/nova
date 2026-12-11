@@ -1,0 +1,6 @@
+true
+echo: HELLO TCP
+ping from port true
+true
+https:// needs TLS, which the standard library doesn't include yet; use http://
+a%20b%26c%3Dd%2F%C3%A9

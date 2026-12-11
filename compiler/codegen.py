@@ -247,6 +247,9 @@ class Gen:
             if info.is_interface:
                 self.gen_interface(info)
         for info in c.classes.values():
+            feat = getattr(info, "feature", None)
+            if feat and feat not in c.used_features:
+                continue        # an optional runtime feature (e.g. sqlite) this program doesn't use
             if not info.is_interface:
                 self.gen_class(info)
         for name, d in c.topvals.items():
@@ -931,6 +934,9 @@ class Gen:
             if s.name == "_":
                 self.emit(f"{pad}let _ = {code};")
                 return
+            if getattr(s, "auto_copy", False) == "option":
+                self.emit(f"{pad}let mut {name}: {self.rty(t)} = ({code}).cloned();")
+                return
             if getattr(s, "auto_copy", False):
                 self.emit(f"{pad}let mut {name}: {self.rty(t)} = ({code}).clone();")
                 return
@@ -1336,10 +1342,11 @@ class Gen:
         if k == "object_value_member":
             return self.gen(e.as_object)
         if k == "native_prop":
+            nn = getattr(e, "native_name", e.name)
             if e.safe:
-                return self.safe_call(e, lambda recv: f"{recv}.{e.name}()") if False else \
-                    f"({self.place(e.obj)}).as_ref().map(|__o| __o.{e.name}())"
-            return f"({self.place(e.obj)}).{e.name}()"
+                how = "and_then" if getattr(e, "safe_flat", False) else "map"
+                return f"({self.place(e.obj)}).as_ref().{how}(|__o| __o.{nn}())"
+            return f"({self.place(e.obj)}).{nn}()"
         if k == "num_const":
             return e.code
         if k == "ext_prop":
@@ -1463,6 +1470,8 @@ class Gen:
             if sc:
                 v, kind, target = sc
                 pat_src = self.smart_source(v, kind, target)
+                if op == "||":
+                    return f"(match {pat_src} {{ Some({self.smart_name(sc)}) => {self.gen(e.right)}, None => true }})"
                 return f"(match {pat_src} {{ Some({self.smart_name(sc)}) => {self.gen(e.right)}, None => false }})"
             return f"({left} {op} {self.gen(e.right)})"
         if op == "in":
@@ -2593,7 +2602,8 @@ class Gen:
                 return f"{self.place_mut(e.recv)}.pop().expect(\"list is empty\")"
             if name in ("removeIf", "retainAll"):
                 neg = "!" if name == "removeIf" else ""
-                return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; {self.place_mut(e.recv)}.retain(|__x| {neg}__f(__x)); }}"
+                return (f"{{ let mut __f = {self.lam(e, 0, by_ref)}; let __v = &mut {self.place_mut(e.recv)}; let __n = __v.len(); "
+                        f"__v.retain(|__x| {neg}__f(__x)); __v.len() != __n }}")
             if name == "clear":
                 return f"{self.place_mut(e.recv)}.clear()"
             if name == "contains":
@@ -2639,6 +2649,8 @@ class Gen:
                 return f"lcount(&{r}, {self.lam(e, 0, by_ref)})"
             if name == "find":
                 return clone_opt(f"lfind(&{r}, {self.lam(e, 0, by_ref)})")
+            if name == "findLast":
+                return clone_opt(f"lfind_last(&{r}, {self.lam(e, 0, by_ref)})")
             if name == "sum":
                 return f"lsum_i(&{r})" if el is INT else f"lsum_f(&{r})"
             if name == "sumOf":

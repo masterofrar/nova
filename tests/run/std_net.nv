@@ -1,0 +1,28 @@
+fun main() {
+    println(Dns.lookup("localhost")!!.contains("127.0.0.1"))
+
+    // TCP echo
+    val listener = TcpListener.bind("127.0.0.1", 0)!!
+    val port = listener.localPort
+    val server = spawn {
+        val c = listener.accept()!!
+        val line = c.readLine() ?: ""
+        c.writeLine("echo: " + line.uppercase())!!
+        c.close()
+    }
+    val client = TcpConnection.connect("127.0.0.1", port, 2.sec)!!
+    client.writeLine("hello tcp")!!
+    println(client.readLine())
+    server.await()
+
+    // UDP
+    val a = UdpSocket.bind("127.0.0.1", 0)!!
+    val b = UdpSocket.bind("127.0.0.1", 0)!!
+    b.setTimeout(2.sec)
+    a.send("ping", "127.0.0.1", b.localPort)!!
+    val pkt = b.receive()!!
+    println("${pkt.text} from port ${pkt.port == a.localPort}")
+    println(TcpConnection.connect("127.0.0.1", 1, 1.sec).isErr())
+    println(Http.get("https://example.com").errorOrNull())
+    println(Http.urlEncode("a b&c=d/é"))
+}

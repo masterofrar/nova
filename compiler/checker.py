@@ -594,6 +594,9 @@ class Checker:
                 if not hasattr(info, "native_props"):
                     info.native_props = {}
                 info.native_props[m.name] = self.resolve_type(m.type, info.tvars) if m.type else ERROR
+                if not hasattr(info, "native_prop_names"):
+                    info.native_prop_names = {}
+                info.native_prop_names[m.name] = self.native_info(m) or m.name
                 continue
             if isinstance(m, A.FunDecl) and getattr(m, "is_deinit", False):
                 if getattr(info, "deinit", None) is not None:
@@ -1325,8 +1328,31 @@ class Checker:
             self.check_destructure(s)
         elif isinstance(s, A.Return):
             ctx = self.ctx
+            label = getattr(s, "label", None)
+            if label is not None:
+                if not ctx.is_lambda or getattr(ctx, "lambda_label", None) != label:
+                    self.err(f"`return@{label}` must be inside the lambda passed to '{label}'", s.loc,
+                             hint="it leaves the innermost lambda, so the label is the function that lambda was given to")
+                    if s.value is not None:
+                        self.check_expr(s.value)
+                    return
+                ret = ctx.ret
+                ctx.lambda_returns.append(s)
+                if s.value is None:
+                    if ret not in (None, UNIT):
+                        self.err(f"this lambda must return a {ret}", s.loc)
+                else:
+                    t = self.check_expr(s.value, ret)
+                    if ret is None:
+                        ctx.inferred_ret.append(t)
+                    elif ret is UNIT:
+                        pass
+                    else:
+                        self.expect_assignable(s.value, ret)
+                return
             if ctx.is_lambda:
-                self.err("`return` is not allowed inside a lambda; the last expression is its result", s.loc)
+                self.err("`return` is not allowed inside a lambda; the last expression is its result", s.loc,
+                         hint="to leave the lambda early, write `return@name value` where name is the function it was passed to")
                 return
             ret = ctx.ret
             s.fun_ret = ret
@@ -1387,6 +1413,11 @@ class Checker:
                     # a borrow into a temporary (e.g. list.filter{..}.first()) would dangle: keep a copy
                     s.auto_copy = True
                     t = t.inner
+                elif isinstance(t, NullableTy) and isinstance(t.inner, RefTy) and not t.inner.mut \
+                        and isinstance(s.init, A.Call) and not self.is_dyn_type(t.inner.inner) \
+                        and self.borrows_temporary(s.init):
+                    s.auto_copy = "option"
+                    t = NullableTy(t.inner.inner)
         s.decl_ty = t
         closure_init = False
         if isinstance(s.init, A.Lambda) and not top:
@@ -1409,6 +1440,10 @@ class Checker:
                          "for objects use `val x = Shared(...)`", s.loc)
             self.topvals[s.name] = s
 
+    def is_dyn_type(self, t):
+        """Interfaces and open classes are used through trait objects, which can't be copied blindly."""
+        return isinstance(t, ClassTy) and (t.info.is_interface or getattr(t.info, "polymorphic", False))
+
     def borrows_temporary(self, e):
         while True:
             if isinstance(e, (A.Name, A.This)):
@@ -1421,6 +1456,10 @@ class Checker:
                 e = e.expr
             elif isinstance(e, A.Call) and getattr(e, "kind", None) == "builtin_method" and getattr(e, "recv", None) is not None:
                 r = e.recv
+                rt = strip_ref(getattr(r, "ty", None))
+                if isinstance(e.callee, A.Member) and e.callee.name in ("lock", "read", "write") \
+                        and isinstance(rt, ConcTy) and rt.kind in ("Shared", "SharedRw"):
+                    return True   # a lock guard lives only until the end of the statement
                 if not isinstance(r, (A.Name, A.This, A.Member, A.Index, A.NotNull)) and not isinstance(r.ty, RefTy):
                     return True   # the receiver is a freshly made value, e.g. list.filter { }
                 e = r
@@ -2483,7 +2522,9 @@ class Checker:
             self.check_expr(e.left, BOOL)
             self.expect_type(e.left, BOOL)
             # smart cast: `x != null && x.foo`, `x is T && x.foo`
-            sc = self.smart_cast_of(e.left) if op == "&&" else None
+            sc = self.smart_cast_of(e.left) if op == "&&" else self.negative_smart_cast_of(e.left)
+            if sc and op == "||" and sc[1] != "nonnull":
+                sc = None
             if sc:
                 self.push_scope()
                 self.apply_smart(sc)
@@ -2816,8 +2857,12 @@ class Checker:
         return None
 
     def negative_smart_cast_of(self, cond):
+        """What holds when cond is false: `x == null` false means x is not null; `a || b` false means
+        both a and b are false."""
         if isinstance(cond, A.Binary) and cond.op == "==" and getattr(cond, "null_cmp", False):
             return self.smart_cast_of(self._as_neq(cond))
+        if isinstance(cond, A.Binary) and cond.op == "||":
+            return self.negative_smart_cast_of(cond.left) or self.negative_smart_cast_of(cond.right)
         return None
 
     def _as_neq(self, cond):
@@ -3139,6 +3184,8 @@ class Checker:
                      ext_recv=saved_ctx.ext_recv if saved_ctx else None)
         ctx.fun = saved_ctx.fun if saved_ctx else None
         ctx.unsafe = getattr(saved_ctx, "unsafe", False) if saved_ctx else False
+        ctx.lambda_label = getattr(lam, "label", None)
+        ctx.lambda_returns = []
         self.ctx = ctx
         self.push_scope()
         tys = []
@@ -3155,11 +3202,21 @@ class Checker:
         self.ctx = saved_ctx
         if ret is None:
             ret = strip_ref(body_t) if (isinstance(body_t, RefTy) and is_cheap(body_t.inner)) else body_t
+            for t in ctx.inferred_ret:
+                if ret is NOTHING:
+                    ret = t
+                elif t is not NOTHING and ret not in (UNIT, ERROR) and not self.assignable(t, ret):
+                    ret = self.join(ret, t, lam.loc)
+            for r in ctx.lambda_returns:
+                if r.value is not None and ret not in (UNIT, NOTHING, ERROR):
+                    self.expect_assignable(r.value, ret)
         elif ret is not UNIT and lam.body.stmts and isinstance(lam.body.stmts[-1], A.ExprStmt):
             last = lam.body.stmts[-1].expr
             self.expect_assignable(last, ret)
         lam.param_tys = tys
         lam.ret_ty = ret
+        for r in ctx.lambda_returns:
+            r.fun_ret = ret
         return FnTy(tys, ret)
 
     # ------------------------------------------------------------ members
@@ -3267,6 +3324,7 @@ class Checker:
             ("map", "size"): INT,
         }
         if isinstance(bt, ClassTy) and name in getattr(bt.info, "native_props", {}):
+            e.native_name = bt.info.native_prop_names.get(name, name)
             e.kind = "native_prop"
             return bt.info.native_props[name]
         if bt in (STRING, SBUILDER) and name == "length":
@@ -3350,6 +3408,12 @@ class Checker:
     # ------------------------------------------------------------ calls
     def x_Call(self, e, expected, stmt):
         c = e.callee
+        # lambdas passed to `name(...)` can be left early with `return@name`
+        cname = c.name if isinstance(c, (A.Name, A.Member)) else None
+        if cname:
+            for a in e.args:
+                if isinstance(a.value, A.Lambda) and getattr(a.value, "label", None) is None:
+                    a.value.label = cname
         if isinstance(c, A.Name):
             v = self.scope.lookup(c.name)
             if v is not None and v.kind == "localfun":
@@ -3761,8 +3825,9 @@ class Checker:
         return None
 
     def call_fun(self, e, f: FunInfo, expected):
+        if e.loc is not None and not str(e.loc.file).startswith("<"):
+            self.note_feature(f)        # only calls in the program itself turn on optional features
         if getattr(f, "native", None) is not None:
-            self.note_feature(f)
             saved = getattr(self, "_native_call", False)
             self._native_call = True
             try:
@@ -4756,7 +4821,7 @@ class Checker:
                 self.lam_arg(e, 0, [lp], BOOL)
                 self.check_mutable_arg(e.recv)
                 e.builtin = "removeIf" if name in ("removeIf", "removeAll") else "retainAll"
-                return UNIT
+                return BOOL
             if name == "clear":
                 want(0)
                 return UNIT
@@ -4772,8 +4837,11 @@ class Checker:
                 self.lam_arg(e, 0, [lp], BOOL)
                 e.builtin = name + "_pred"
                 return lp
-            if name in ("firstOrNull", "lastOrNull"):
-                want(0)
+            if name in ("firstOrNull", "lastOrNull") and n == 0:
+                return nullable(lp)
+            if name in ("lastOrNull", "findLast"):
+                self.lam_arg(e, 0, [lp], BOOL)
+                e.builtin = "findLast"
                 return nullable(lp)
             if name in ("get",):
                 if want(1):

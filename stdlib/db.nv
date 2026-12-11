@@ -1,0 +1,42 @@
+// std.db: a database interface and a SQLite driver (uses the system libsqlite3).
+// Values go in and come out as Json: Json.of("text"), Json.of(42), Json.of(1.5), Json.of(true), Json.ofNull().
+
+interface Database {
+    fun execute(sql: String, vararg params: Json): Result<Int, String>
+    fun query(sql: String, vararg params: Json): Result<List<Json>, String>
+    fun queryOne(sql: String, vararg params: Json): Result<Json?, String>
+    fun executeScript(sql: String): Result<Unit, String>
+    fun lastInsertId(): Int
+}
+
+@native("NSqlite")
+@feature("sqlite")
+class SqliteConnection {
+    fun execute(sql: String, params: List<Json>): Result<Int, String>
+    fun query(sql: String, params: List<Json>): Result<List<Json>, String>
+    fun queryOne(sql: String, params: List<Json>): Result<Json?, String>
+    fun executeScript(sql: String): Result<Unit, String>
+    fun lastInsertId(): Int
+    companion {
+        fun open(path: String): Result<SqliteConnection, String>
+        fun version(): String
+    }
+}
+
+/// SQLite through the Database interface. Use ":memory:" for an in-memory database.
+@feature("sqlite")
+class Sqlite(private val conn: SqliteConnection) : Database {
+    override fun execute(sql: String, vararg params: Json): Result<Int, String> = conn.execute(sql, params)
+    override fun query(sql: String, vararg params: Json): Result<List<Json>, String> = conn.query(sql, params)
+    override fun queryOne(sql: String, vararg params: Json): Result<Json?, String> = conn.queryOne(sql, params)
+    override fun executeScript(sql: String): Result<Unit, String> = conn.executeScript(sql)
+    override fun lastInsertId(): Int = conn.lastInsertId()
+
+    companion {
+        fun open(path: String): Result<Sqlite, String> {
+            val c = SqliteConnection.open(path)?
+            return Ok(Sqlite(c))
+        }
+        fun version(): String = SqliteConnection.version()
+    }
+}
