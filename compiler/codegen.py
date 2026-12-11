@@ -1007,7 +1007,9 @@ class Gen:
             it = f"({self.place(s.iterable)}).iter()"
         else:
             src = self.place(s.iterable)
-            if is_cheap(s.elem_ty):
+            if getattr(s, "mut_iter", False):
+                it = f"({self.place_mut(s.iterable)}).iter_mut()"
+            elif is_cheap(s.elem_ty):
                 it = f"({src}).iter().cloned()"
             else:
                 it = f"({src}).iter()"

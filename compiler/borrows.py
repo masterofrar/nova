@@ -294,9 +294,12 @@ class Borrows:
             if roots:
                 h = Holder("loop", None, roots, p, s, None)
                 h.iter_text = short(s.iterable)
+                h.exclusive = getattr(s, "mut_iter", False)
                 self.holders.append(h)
             for vi in (getattr(s, "var_info", None), getattr(s, "key_info", None), getattr(s, "val_info", None),
                        getattr(s, "index_info", None)):
+                if getattr(s, "mut_iter", False):
+                    break       # the loop itself holds the collection; writes go through the element
                 if vi is not None and roots and borrowish(vi.ty):
                     self.add_holder(Holder("local", vi, roots, p, s, vi.name))
             self.block(s.body)
@@ -590,6 +593,11 @@ class Borrows:
             if h.kind == "closure":
                 self.check_closure(h)
                 continue
+            if h.kind == "loop" and getattr(h, "exclusive", False):
+                for p, v, node in self.reads:
+                    if h.decl_pos < p <= h.end and any(r is v for r, _ in h.roots) and v is not getattr(h.node, "var_info", None):
+                        self.err(f"'{v.name}' can't be used inside this loop: the loop changes its elements",
+                                 node.loc, hint="read what you need into a local before the loop")
             for p, roots, node, kind in self.writes:
                 if p <= h.decl_pos:
                     continue

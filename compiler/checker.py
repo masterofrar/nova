@@ -1593,6 +1593,13 @@ class Checker:
         elif isinstance(it, ListTy):
             elem = it.elem if is_cheap(it.elem) else RefTy(it.elem)
             s.iter_kind = "list"
+            if not is_cheap(it.elem) and not isinstance(it, SetTy) and s.index_var is None \
+                    and isinstance(s.iterable, (A.Name, A.Member, A.Index, A.This)) \
+                    and self.loop_writes(s.body, s.var) and self.writable_recv(s.iterable):
+                # `for (p in people) p.age += 1` changes the elements in place
+                elem = RefTy(it.elem, True)
+                s.mut_iter = True
+                self.check_mutable_arg(s.iterable)
         elif isinstance(it, MapTy):
             self.err("iterate a map with `for ((k, v) in m)`, `for (k in m.keys)` or `for (v in m.values)`",
                      s.iterable.loc)
@@ -2120,6 +2127,38 @@ class Checker:
             return self.check_block(e.block, value_needed=not stmt, expected=expected)
         finally:
             self.ctx.unsafe = saved
+
+    def loop_writes(self, body, name):
+        """Does a loop body change the loop variable's object (p.x = .., p.items.add(..), p.mutMethod())?"""
+        if getattr(self, "_mut_names", None) is None:
+            names = {"add", "addAll", "insert", "removeAt", "remove", "removeLast", "clear", "set", "sort",
+                     "sortBy", "sortDescending", "sortByDescending", "sortWith", "removeIf", "retainAll", "put",
+                     "append", "appendLine"}
+            for info in self.classes.values():
+                for m in info.methods.values():
+                    if m.is_mut:
+                        names.add(m.name)
+            self._mut_names = names
+        found = []
+
+        def root(e):
+            n = 0
+            while isinstance(e, (A.Member, A.Index)):
+                e = e.obj
+                n += 1
+            return e, n
+
+        def visit(n):
+            if isinstance(n, A.Assign):
+                r, depth = root(n.target)
+                if isinstance(r, A.Name) and r.name == name and depth > 0:
+                    found.append(n)
+            elif isinstance(n, A.Call) and isinstance(n.callee, A.Member) and n.callee.name in self._mut_names:
+                r, depth = root(n.callee.obj)
+                if isinstance(r, A.Name) and r.name == name:
+                    found.append(n)
+        self.walk(body, visit)
+        return bool(found)
 
     def static_funs(self, info):
         out = []

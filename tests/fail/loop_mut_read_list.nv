@@ -1,0 +1,3 @@
+// expect: can't be used inside this loop: the loop changes its elements
+data class P(var n: Int)
+fun main() { var ps = [P(1)]; for (p in ps) { p.n += ps.size } }

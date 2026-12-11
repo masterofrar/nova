@@ -1,0 +1,4 @@
+[Item(name=a, qty=11, tags=[seen]), Item(name=b, qty=12, tags=[seen])]
+[2.0, 6.0]
+13
+14

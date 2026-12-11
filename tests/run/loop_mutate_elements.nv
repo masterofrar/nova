@@ -1,0 +1,16 @@
+// loops that change their elements in place (p.x = ..., p.list.add(...), mut methods)
+data class Item(val name: String, var qty: Int, var tags: List<String>)
+open class Shape(var scale: Float) { open fun grow() { } mut fun bump() { scale *= 2.0 } }
+class Sq(s: Float) : Shape(s)
+fun main() {
+    var items = [Item("a", 1, []), Item("b", 2, [])]
+    for (it in items) {
+        it.qty += 10
+        it.tags.add("seen")
+    }
+    println(items)
+    var shapes: List<Shape> = [Shape(1.0), Sq(3.0)]
+    for (s in shapes) s.bump()
+    println(shapes.map { it.scale })
+    for (it in items) { println(it.qty + items.size) }
+}
