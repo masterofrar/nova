@@ -54,7 +54,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.2.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.3.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -286,6 +286,102 @@ hint: pass it with `ref b` to lend it instead, or make a copy with `.copy()`
 Numbers, `Bool`, `Char`, `String` and enums are cheap values. They are copied
 automatically and never move.
 
+A borrow lasts until its last use. While it lasts, the value it borrows from can't be
+changed or moved, and Nova says so before anything is compiled:
+
+```kotlin
+val first = items[0]           // `first` borrows from `items`
+items.add(Item("new"))         // error: 'items' can't be changed while 'first' still borrows from it
+println(first)
+
+for (x in xs) xs.add(x)        // error: 'xs' can't be changed while the loop over 'xs' is running
+for (p in people) p.age += 1   // fine: the loop changes its elements in place
+
+var count = 0
+val inc = { count += 1 }       // a lambda that changes a local borrows it until its last call
+inc(); println(count); inc()   // error: 'count' can't be read here: the lambda 'inc' changes it ...
+```
+
+The same rules cover `f(ref x, mut ref x)`, fields moved out of an object
+(`val l = obj.list` then using `obj`), lambdas passed to a call that changes the
+same value, and smart casts. Methods can take their object by value with `consume fun`:
+
+```kotlin
+class Builder {
+    var parts: List<String> = []
+    consume fun with(p: String): Builder { parts.add(p); return this }
+    consume fun build(): String = parts.joinToString(" ")
+}
+val s = Builder().with("hello").with("nova").build()
+```
+
+### Cleanup: deinit and defer
+
+```kotlin
+class File(val name: String) {
+    deinit { println("closing $name") }       // runs when the last owner is gone
+}
+
+fun work(): Result<Int, String> {
+    defer { println("cleanup") }              // runs when the block is left: normally, by
+    val n = step()?                           // return, break, continue or `?`
+    return Ok(n)
+}
+```
+
+A subclass's `deinit` runs before its base class's. `defer` blocks run in reverse order,
+before the block's objects are destroyed; a panic skips `defer` but still runs `deinit`.
+
+### Sharing
+
+| Need | Nova type | Notes |
+|---|---|---|
+| several owners, one thread | `Rc<T>` | `rc.read { it.x }`, `rc.update { it.x = 1 }`, `get()`, `set()`, `refCount()` |
+| back-references that don't keep a value alive (trees, graphs) | `Weak<T>` | `rc.weak()`, `w.get(): Rc<T>?`, `Weak<T>()` |
+| several owners, many threads | `Shared<T>` | `lock()`, `withLock { }`, `get()`, `set()` |
+| many readers, few writers, many threads | `SharedRw<T>` | `read { }`, `write { }` |
+| counters and flags | `AtomicInt`, `AtomicBool` | |
+
+```kotlin
+class TreeNode(val name: String) {
+    var children: List<Rc<TreeNode>> = []
+    var parent: Weak<TreeNode> = Weak<TreeNode>()    // a strong parent link would leak the tree
+}
+```
+
+`Rc` and `Weak` stay on one thread: Nova rejects them in `spawn`, `async`, channels,
+`Shared` and parallel helpers. Overlapping `read`/`update` of the same `Rc` value (for
+example, updating it from inside its own `read { }`) stops the program with a clear error.
+
+### Unsafe code and C interop
+
+```kotlin
+@link("m")                                   // optional: a C library to link (Linux/macOS)
+extern "C" fun cos(x: Float): Float
+extern "C" fun strlen(s: CStr): UInt64       // a String is passed as a C string
+extern "C" fun getenv(name: CStr): CStr      // a returned C string becomes String?
+
+@repr(C)
+class Point(var x: Int32, var y: Int32)      // C struct layout
+
+fun main() {
+    val n = unsafe { strlen("hello") }       // calling C is unsafe
+    var x: Int32 = 10
+    val p: Ptr<Int32> = addressOf(x)         // taking an address is safe
+    unsafe { p.write(p.read() + 1) }         // using the pointer is not
+    println(sizeOf<Point>())
+}
+```
+
+- `unsafe { }` blocks and `unsafe fun` mark code that can break memory safety. Calling C,
+  calling an `unsafe fun`, reading or writing through a `Ptr` (`read`, `write`, `p[i]`,
+  `offset`, `readVolatile`, `writeVolatile`) and `asm("...")` need it.
+- C number types: `Int8`, `Int16`, `Int32`, `UInt8` … `UInt64`, `Float32`, with
+  `toInt32()`, `toInt()` and friends. `Int` is 64-bit, `Float` is a C `double`.
+- Every build checks for number overflow and stops with an error instead of wrapping.
+- `@export fun` plus `nova build lib.nv --lib` makes a C library (shared and static) and a
+  header `lib.h`. See `examples/clib`.
+
 ### Lambdas and collections
 
 ```kotlin
@@ -373,8 +469,8 @@ If a task inside `taskScope` fails, its sibling tasks are cancelled at their nex
 
 Nova compiles ahead of time, in these stages:
 
-1. **lexer → parser → type checker → ownership checker.** These stages are Nova's own
-   checks. They catch mistakes and report them in Nova's terms.
+1. **lexer → parser → type checker → ownership checker → borrow checker.** These stages
+   are Nova's own checks. They catch mistakes and report them in Nova's terms.
 2. **Rust code generator.** It writes a Rust program that's equivalent to the Nova program.
 3. **cargo / rustc.** Rust compiles that program to native code. Rust's own checks act as a
    second safety net.
@@ -390,10 +486,12 @@ Inheritance is lowered to Rust in four steps:
 `nova emit-rust file.nv` shows the generated code.
 
 ```
-compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  codegen.py  driver.py
+compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  borrows.py  codegen.py
+            cheader.py  driver.py
 runtime/    nova_rt Rust crate: strings, printing, ranges, maps, list helpers, concurrency (conc.rs)
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime errors)
-examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency)
+examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
+            clib (a C program calling a Nova library)
 ```
 
 ## Roadmap
@@ -401,7 +499,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | Stage | Contents | Status |
 |---|---|---|
 | 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums with members, unions, sealed and nested classes, objects, anonymous objects, value classes, secondary constructors, Any, lambdas and function values, local functions, collections (List, Map, Set, Pair), destructuring, generics with bounds, extensions, Result, properties, operators, infix functions, scope functions, static members, overloading, visibility | **done** |
-| 2. Safety | full ownership checker, `Rc`/`Weak`, `deinit`, `defer`, `unsafe`, C interop | started: moves, loop moves, borrow mutability |
+| 2. Safety | ownership and borrow checker (moves, partial moves, borrow lifetimes, loops, lambdas, calls), `consume fun`, `Rc`/`Weak`, `SharedRw`, `AtomicBool`, Send checks, `deinit`, `defer`, `unsafe`, `Ptr<T>`, `extern "C"`, C number types, `@repr(C)`, `@export` + `nova build --lib`, overflow checks | **done** |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
 | 5. Standard library | files, JSON, regex, time, TCP, HTTP, SQLite | planned |
@@ -416,6 +514,9 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 
+- `defer` doesn't run when the program panics (`deinit` does).
+- Lambdas that are stored (in a property, list or map, or returned) keep copies of the
+  local values they use.
 - Open, abstract and overriding properties must be `val`. Overriding properties that hold
   objects return a copy.
 - Local functions can't use the enclosing function's variables (pass them as parameters),
