@@ -1,0 +1,39 @@
+// Rc and Weak: a tree with parent back-links is freed when the last owner goes; SharedRw; AtomicBool
+class TreeNode(val name: String) {
+    var children: List<Rc<TreeNode>> = []
+    var parent: Weak<TreeNode> = Weak<TreeNode>()
+    deinit { println("free $name") }
+}
+fun addChild(parent: Rc<TreeNode>, name: String): Rc<TreeNode> {
+    val child = Rc(TreeNode(name))
+    child.update { it.parent = parent.weak() }
+    parent.update { it.children.add(child) }
+    return child
+}
+fun path(node: Rc<TreeNode>): String {
+    val up = node.read { it.parent.get() }
+    val me = node.read { it.name }
+    return if (up == null) me else path(up) + "/" + me
+}
+fun main() {
+    val root = Rc(TreeNode("root"))
+    val docs = addChild(root, "docs")
+    val img = addChild(docs, "img")
+    println(path(img))
+    println("root has ${root.read { it.children.size }} child, docs is shared by ${docs.refCount()}")
+    val alias = docs
+    println(alias.sameAs(docs))
+    val w = img.weak()
+    println(w.isAlive())
+    val counter = Rc(0)
+    counter.update { it += 1 }
+    counter.set(counter.get() + 10)
+    println(counter.get())
+    val cfg = SharedRw(["a"])
+    cfg.write { it.add("b") }
+    println(cfg.read { it.size })
+    val flag = AtomicBool(false)
+    println(flag.compareAndSet(false, true))
+    println(flag.get())
+    println("dropping the tree")
+}

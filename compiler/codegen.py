@@ -175,10 +175,12 @@ class Gen:
             return "Option<()>"
         if t is RANGE:
             return "IntRange"
+        if t is ABOOL:
+            return "NAtomicBool"
         if t is ATOMIC:
             return "AtomicInt"
         if isinstance(t, ConcTy):
-            k = "Task" if t.kind in ("Task", "Thread") else t.kind
+            k = {"Task": "Task", "Thread": "Task", "Rc": "NRc", "Weak": "NWeak"}.get(t.kind, t.kind)
             return f"{k}<{self.rty(t.inner)}>"
         if isinstance(t, ClassTy):
             info = t.info
@@ -1073,6 +1075,9 @@ class Gen:
             return
         lhs = self.place_mut(tgt)
         tt = s.target_ty
+        if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy) \
+                and tgt.var.kind == "param" and op != "=":
+            lhs = f"(*{lhs})"
         if op == "=":
             val = self.coerce(self.gen(s.value), s.value.ty, tt)
             if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy) \
@@ -2122,6 +2127,13 @@ class Gen:
             return "cpu_count()"
         if name == "AtomicInt":
             return f"AtomicInt::new({self.gen(args[0].value) if args else '0'})"
+        if name == "AtomicBool":
+            return f"NAtomicBool::new({self.gen(args[0].value) if args else 'false'})"
+        if name in ("Rc", "SharedRw"):
+            v = self.coerce(self.gen(args[0].value), args[0].value.ty, e.inner_ty)
+            return f"{'NRc' if name == 'Rc' else 'SharedRw'}::new({v})"
+        if name == "Weak":
+            return f"NWeak::<{self.rty(e.inner_ty)}>::new()"
         if name == "Shared":
             v = self.coerce(self.gen(args[0].value), args[0].value.ty, e.inner_ty)
             return f"Shared::new({v})"
@@ -2552,6 +2564,29 @@ class Gen:
                 return f"!{r}.is_empty()"
             if name == "clear":
                 return f"{self.place_mut(e.recv)}.clear()"
+        if bt is ABOOL:
+            m = {"get": "get", "set": "set", "getAndSet": "get_and_set", "compareAndSet": "compare_and_set"}
+            if name in m:
+                return f"{r}.{m[name]}({', '.join(a(i) for i in range(len(args)))})"
+        if isinstance(bt, ConcTy) and bt.kind in ("Rc", "SharedRw", "Weak"):
+            if name == "cell_read":
+                return f"{r}.read({self.lam(e, 0, None)})"
+            if name == "cell_write":
+                return f"{r}.write({self.lam(e, 0, None)})"
+            if name == "get" and bt.kind == "Weak":
+                return f"{r}.upgrade()"
+            if name == "get":
+                return f"{r}.get()"
+            if name == "set":
+                return f"{r}.set({self.coerce(a(0), args[0].value.ty, bt.inner)})"
+            if name == "weak":
+                return f"{r}.downgrade()"
+            if name == "refCount":
+                return f"{r}.count()"
+            if name == "sameAs":
+                return f"{r}.same_as(&{self.place(args[0].value)})"
+            if name == "isAlive":
+                return f"{r}.is_alive()"
         if bt is ATOMIC:
             m = {"get": "get", "set": "set", "add": "add", "incrementAndGet": "increment_and_get",
                  "decrementAndGet": "decrement_and_get", "compareAndSet": "compare_and_set"}

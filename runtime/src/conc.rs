@@ -283,3 +283,95 @@ pub fn par_for(r: crate::IntRange, f: impl Fn(i64) + Sync) {
     let idx: Vec<i64> = r.to_list();
     lpar_map(&idx, |i| f(*i));
 }
+
+
+// ---------------------------------------------------------------- Rc / Weak / SharedRw / AtomicBool
+
+/// A cell with RefCell rules (many readers or one writer, checked at run time) whose flag is
+/// atomic, so a conflicting access panics instead of racing. Nova keeps Rc on one thread.
+pub struct NCell<T> { state: std::sync::atomic::AtomicIsize, value: std::cell::UnsafeCell<T> }
+unsafe impl<T: Send> Send for NCell<T> {}
+unsafe impl<T: Send + Sync> Sync for NCell<T> {}
+
+struct ReadGuard<'a>(&'a std::sync::atomic::AtomicIsize);
+impl Drop for ReadGuard<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
+struct WriteGuard<'a>(&'a std::sync::atomic::AtomicIsize);
+impl Drop for WriteGuard<'_> { fn drop(&mut self) { self.0.store(0, Ordering::SeqCst); } }
+
+impl<T> NCell<T> {
+    pub fn new(v: T) -> Self { NCell { state: std::sync::atomic::AtomicIsize::new(0), value: std::cell::UnsafeCell::new(v) } }
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        loop {
+            let s = self.state.load(Ordering::SeqCst);
+            if s < 0 { panic!("this Rc value is being changed (update {{ }}) and can't be read at the same time"); }
+            if self.state.compare_exchange(s, s + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break; }
+        }
+        let _g = ReadGuard(&self.state);
+        f(unsafe { &*self.value.get() })
+    }
+    pub fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if self.state.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            panic!("this Rc value is already in use (read or update) and can't be changed at the same time");
+        }
+        let _g = WriteGuard(&self.state);
+        f(unsafe { &mut *self.value.get() })
+    }
+}
+
+/// Nova `Rc<T>`: several owners on one thread. The value is destroyed with its last owner.
+pub struct NRc<T>(Arc<NCell<T>>);
+impl<T> Clone for NRc<T> { fn clone(&self) -> Self { NRc(self.0.clone()) } }
+impl<T> NRc<T> {
+    pub fn new(v: T) -> Self { NRc(Arc::new(NCell::new(v))) }
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R { self.0.read(f) }
+    pub fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { self.0.write(f) }
+    pub fn set(&self, v: T) { self.0.write(|x| *x = v) }
+    pub fn downgrade(&self) -> NWeak<T> { NWeak(Some(Arc::downgrade(&self.0))) }
+    pub fn count(&self) -> i64 { Arc::strong_count(&self.0) as i64 }
+    pub fn same_as(&self, o: &NRc<T>) -> bool { Arc::ptr_eq(&self.0, &o.0) }
+}
+impl<T: Clone> NRc<T> { pub fn get(&self) -> T { self.0.read(|x| x.clone()) } }
+impl<T: Show> Show for NRc<T> { fn show(&self) -> String { self.0.read(|x| x.show()) } }
+impl<T> PartialEq for NRc<T> { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+/// Nova `Weak<T>`: a reference that doesn't keep the value alive (breaks cycles).
+pub struct NWeak<T>(Option<std::sync::Weak<NCell<T>>>);
+impl<T> Clone for NWeak<T> { fn clone(&self) -> Self { NWeak(self.0.clone()) } }
+impl<T> NWeak<T> {
+    pub fn new() -> Self { NWeak(None) }
+    pub fn upgrade(&self) -> Option<NRc<T>> { self.0.as_ref().and_then(|w| w.upgrade()).map(NRc) }
+    pub fn is_alive(&self) -> bool { self.0.as_ref().map_or(false, |w| w.strong_count() > 0) }
+}
+impl<T> Show for NWeak<T> { fn show(&self) -> String { if self.is_alive() { "Weak(alive)".into() } else { "Weak(gone)".into() } } }
+impl<T> PartialEq for NWeak<T> {
+    fn eq(&self, o: &Self) -> bool {
+        match (&self.0, &o.0) { (Some(a), Some(b)) => std::sync::Weak::ptr_eq(a, b), (None, None) => true, _ => false }
+    }
+}
+
+/// Nova `SharedRw<T>`: many readers or one writer, across threads.
+pub struct SharedRw<T>(Arc<std::sync::RwLock<T>>);
+impl<T> Clone for SharedRw<T> { fn clone(&self) -> Self { SharedRw(self.0.clone()) } }
+impl<T> SharedRw<T> {
+    pub fn new(v: T) -> Self { SharedRw(Arc::new(std::sync::RwLock::new(v))) }
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R { let g = self.0.read().unwrap_or_else(|e| e.into_inner()); f(&g) }
+    pub fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { let mut g = self.0.write().unwrap_or_else(|e| e.into_inner()); f(&mut g) }
+    pub fn set(&self, v: T) { self.write(|x| *x = v) }
+}
+impl<T: Clone> SharedRw<T> { pub fn get(&self) -> T { self.read(|x| x.clone()) } }
+impl<T: Show> Show for SharedRw<T> { fn show(&self) -> String { format!("SharedRw({})", self.read(|x| x.show())) } }
+impl<T> PartialEq for SharedRw<T> { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+/// Nova `AtomicBool`.
+#[derive(Clone)]
+pub struct NAtomicBool(Arc<AtomicBool>);
+impl NAtomicBool {
+    pub fn new(v: bool) -> Self { NAtomicBool(Arc::new(AtomicBool::new(v))) }
+    pub fn get(&self) -> bool { self.0.load(Ordering::SeqCst) }
+    pub fn set(&self, v: bool) { self.0.store(v, Ordering::SeqCst) }
+    pub fn get_and_set(&self, v: bool) -> bool { self.0.swap(v, Ordering::SeqCst) }
+    pub fn compare_and_set(&self, e: bool, n: bool) -> bool {
+        self.0.compare_exchange(e, n, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+}
+impl Show for NAtomicBool { fn show(&self) -> String { self.get().to_string() } }

@@ -1,0 +1,3 @@
+// expect: async function runs on another thread
+async fun work(r: Rc<Int>): Int = r.get()
+fun main() { println(work(Rc(1)).await()) }

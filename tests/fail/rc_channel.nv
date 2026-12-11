@@ -1,0 +1,6 @@
+// expect: can't go into a Channel or to another thread
+class Node(val v: Int) { var next: Rc<Node>? = null }
+fun main() {
+    val ch = Channel<Node>()
+    println(ch.isClosed())
+}

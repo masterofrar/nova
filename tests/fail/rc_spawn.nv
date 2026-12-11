@@ -1,0 +1,6 @@
+// expect: runs on another thread: it holds an Rc
+fun main() {
+    val r = Rc(1)
+    val t = spawn { r.get() }
+    println(t.join())
+}

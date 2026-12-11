@@ -182,6 +182,7 @@ class ConcTy(Ty):
 
 
 ATOMIC = Prim("AtomicInt")
+ABOOL = Prim("AtomicBool")
 COMPARABLE = Prim("Comparable")   # bound only: values can be ordered with < > and sorted
 EQUATABLE = Prim("Equatable")     # bound only: values can be compared with ==
 
@@ -241,9 +242,9 @@ def is_copy(t):
 def is_cheap(t):
     """Types that are copied (cloned) implicitly on read, so they never 'move'."""
     t = strip_ref(t)
-    if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC or t is ANY:
+    if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC or t is ABOOL or t is ANY:
         return True
-    if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel"):
+    if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel", "Rc", "Weak", "SharedRw"):
         return True
     if isinstance(t, FnTy):
         return True     # stored functions are shared (reference counted)

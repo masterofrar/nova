@@ -55,10 +55,11 @@ BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "
                 "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
                 "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with", "StringBuilder",
-                "compareBy", "compareByDescending"}
+                "compareBy", "compareByDescending", "Rc", "Weak", "SharedRw", "AtomicBool"}
 
 
 RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
+                  "Rc", "Weak", "SharedRw", "AtomicBool",
                   "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any",
                   # names the generated Rust relies on
                   "Show", "Str", "NMap", "Vec", "Option", "Some", "None", "Ok", "Err", "Rc", "Arc", "Self",
@@ -335,9 +336,11 @@ class Checker:
             t = RANGE
         elif tr.name == "AtomicInt":
             t = ATOMIC
+        elif tr.name == "AtomicBool":
+            t = ABOOL
         elif tr.name in ("Comparable", "Equatable") and tr.name not in self.classes:
             t = COMPARABLE if tr.name == "Comparable" else EQUATABLE
-        elif tr.name in ("Shared", "Channel", "Task", "Thread"):
+        elif tr.name in ("Shared", "Channel", "Task", "Thread", "Rc", "Weak", "SharedRw"):
             if len(tr.args) != 1:
                 self.err(f"{tr.name} needs one type argument, e.g. {tr.name}<Int>", tr.loc)
                 t = ConcTy(tr.name, ERROR)
@@ -411,6 +414,12 @@ class Checker:
                 if isinstance(p.ty, RefTy):
                     self.err(f"an async function runs on another thread, so it can't borrow '{p.name}'; "
                              "take an owned value or a Shared", d.loc)
+                elif self.not_send(p.ty):
+                    self.err(f"an async function runs on another thread, so '{p.name}' can't be a {p.ty}: "
+                             f"{self.not_send(p.ty)}", d.loc, hint="use Shared instead of Rc across threads")
+            if ret is not None and self.not_send(ret):
+                self.err(f"an async function's result crosses threads, so it can't be a {ret}: {self.not_send(ret)}",
+                         d.loc)
             if ret is None:
                 self.err("an async function needs a declared return type", d.loc)
         if d.receiver:
@@ -1313,7 +1322,9 @@ class Checker:
                         tt = v.ty
                         if not getattr(binding, "reassign_ok", False):
                             self.scope.vars[v.name] = v
-                    if not v.mutable:
+                    if isinstance(v.ty, RefTy) and v.ty.mut and v.kind == "param":
+                        pass        # writes through a `mut ref`
+                    elif not v.mutable:
                         self.err(f"'{v.name}' is a `val` and can't be reassigned", s.loc,
                                  hint=f"declare it with `var {v.name}`")
                     elif v.smart:
@@ -1919,6 +1930,46 @@ class Checker:
                 r = r.inner
         e.scope_ret = r
         return r
+
+    def not_send(self, t, seen=None):
+        """Why a value of type t can't move to another thread, or None."""
+        seen = seen if seen is not None else set()
+        t = strip_ref(t)
+        if isinstance(t, ConcTy):
+            if t.kind in ("Rc", "Weak"):
+                return f"it holds an {t.kind}" if t.kind == "Rc" else "it holds a Weak"
+            return None if t.kind in ("Shared", "SharedRw", "Channel") else self.not_send(t.inner, seen)
+        if isinstance(t, NullableTy):
+            return self.not_send(t.inner, seen)
+        if isinstance(t, ListTy):
+            return self.not_send(t.elem, seen)
+        if isinstance(t, MapTy):
+            return self.not_send(t.k, seen) or self.not_send(t.v, seen)
+        if isinstance(t, ClassTy):
+            if id(t.info) in seen:
+                return None
+            seen.add(id(t.info))
+            for a in t.args:
+                r = self.not_send(a, seen)
+                if r:
+                    return r
+            for f in t.info.fields.values():
+                if f.stored and f.ty is not None:
+                    r = self.not_send(f.ty, seen)
+                    if r:
+                        return f"its property '{f.name}' {r[3:] if r.startswith('it ') else r}"
+            for k in t.info.descendants():
+                if id(k) not in seen:
+                    r = self.not_send(ClassTy(k), seen)
+                    if r:
+                        return r
+        return None
+
+    def check_send(self, t, loc, where):
+        why = self.not_send(t)
+        if why:
+            self.err(f"a {t} can't go into {where} or to another thread: {why}", loc,
+                     hint="Rc and Weak are for one thread; use Shared (or SharedRw) to share between threads")
 
     def static_funs(self, info):
         out = []
@@ -3862,6 +3913,43 @@ class Checker:
                 arg(0, INT)
                 self.expect_type(args[0].value, INT)
             return ATOMIC
+        if name == "AtomicBool":
+            if nargs(0, 1) and args:
+                arg(0, BOOL)
+                self.expect_type(args[0].value, BOOL)
+            return ABOOL
+        if name in ("Rc", "SharedRw"):
+            if not nargs(1):
+                return ERROR
+            et = strip_ref(expected)
+            exp = self.rt(e.type_args[0]) if e.type_args else (
+                et.inner if isinstance(et, ConcTy) and et.kind == name else None)
+            t = arg(0, exp)
+            if exp is not None:
+                self.expect_assignable(args[0].value, exp)
+                inner = exp
+            else:
+                if isinstance(t, RefTy) and not is_cheap(t.inner):
+                    self.err(f"{name}() takes ownership of its value; this one is borrowed (use .copy())", args[0].value.loc)
+                inner = strip_ref(t)
+            if name == "SharedRw":
+                self.check_send(inner, args[0].value.loc, "a SharedRw")
+            e.inner_ty = inner
+            return ConcTy(name, inner)
+        if name == "Weak":
+            nargs(0)
+            et = strip_ref(expected)
+            if e.type_args:
+                inner = self.rt(e.type_args[0])
+            elif isinstance(et, ConcTy) and et.kind == "Weak":
+                inner = et.inner
+            elif isinstance(et, NullableTy) and isinstance(et.inner, ConcTy) and et.inner.kind == "Weak":
+                inner = et.inner.inner
+            else:
+                self.err("write Weak<Type>() for an empty weak reference, or rc.weak() to make one", e.loc)
+                return ERROR
+            e.inner_ty = inner
+            return ConcTy("Weak", inner)
         if name == "Shared":
             if not nargs(1):
                 return ERROR
@@ -3875,6 +3963,7 @@ class Checker:
                 if isinstance(t, RefTy) and not is_cheap(t.inner):
                     self.err("Shared() takes ownership of its value; this one is borrowed (use .copy())", args[0].value.loc)
                 inner = strip_ref(t)
+            self.check_send(inner, args[0].value.loc, "a Shared")
             e.inner_ty = inner
             return ConcTy("Shared", inner)
         if name == "Channel":
@@ -3889,6 +3978,7 @@ class Checker:
             if nargs(0, 1) and args:
                 arg(0, INT)
                 self.expect_type(args[0].value, INT)
+            self.check_send(inner, e.loc, "a Channel")
             e.inner_ty = inner
             return ConcTy("Channel", inner)
         if name == "select":
@@ -3956,6 +4046,10 @@ class Checker:
                              f"pass an owned value, a copy, or a Shared", n.loc)
                 elif v not in caps:
                     caps.append(v)
+                    why = self.not_send(v.ty)
+                    if why:
+                        self.err(f"'{v.name}' can't be used inside {what}, which runs on another thread: {why}",
+                                 n.loc, hint="Rc and Weak are for one thread; use Shared to share between threads")
             elif isinstance(n, A.This) or (isinstance(n, A.Name) and getattr(n, "kind", None) == "field"):
                 self.err(f"`this` can't be used inside {what}; copy the values you need into local variables first", n.loc)
         self.walk(lam.body, visit)
@@ -4458,6 +4552,62 @@ class Checker:
                     arg(0, INT)
                     arg(1, INT)
                 return BOOL
+        if bt is ABOOL:
+            if name == "get":
+                want(0)
+                return BOOL
+            if name == "set":
+                if want(1):
+                    arg(0, BOOL)
+                return UNIT
+            if name == "getAndSet":
+                if want(1):
+                    arg(0, BOOL)
+                return BOOL
+            if name == "compareAndSet":
+                if want(2):
+                    arg(0, BOOL)
+                    arg(1, BOOL)
+                return BOOL
+        if isinstance(bt, ConcTy) and bt.kind in ("Rc", "SharedRw"):
+            inner = bt.inner
+            reader = "read"
+            writer = "update" if bt.kind == "Rc" else "write"
+            if name in (reader, writer):
+                ft = self.lam_arg(e, 0, [RefTy(inner, name == writer)], None)
+                r = ft.ret
+                if isinstance(r, RefTy):
+                    if is_cheap(r.inner):
+                        r = r.inner
+                    else:
+                        self.err(f"{name} {{ }} can't return a borrowed value; use .copy()", e.loc)
+                e.builtin = "cell_" + ("read" if name == reader else "write")
+                return r
+            if name == "get":
+                want(0)
+                return inner
+            if name == "set":
+                if want(1):
+                    arg(0, inner)
+                return UNIT
+            if bt.kind == "Rc":
+                if name == "weak":
+                    want(0)
+                    return ConcTy("Weak", inner)
+                if name == "refCount":
+                    want(0)
+                    return INT
+                if name == "sameAs":
+                    if want(1):
+                        arg(0, bt)
+                    return BOOL
+        if isinstance(bt, ConcTy) and bt.kind == "Weak":
+            if name == "get":
+                want(0)
+                return NullableTy(ConcTy("Rc", bt.inner))
+            if name == "isAlive":
+                want(0)
+                return BOOL
         if isinstance(bt, ConcTy):
             inner = bt.inner
             if bt.kind == "Shared":
@@ -4505,6 +4655,7 @@ class Checker:
             want(0)
             return ListTy(bt.elem.inner)
         if isinstance(bt, ListTy) and name in ("parMap", "parForEach", "parFilter"):
+            self.check_send(bt.elem, e.loc, f"{name} (it runs on several threads)")
             el = bt.elem
             lp = el if is_cheap(el) else RefTy(el)
             if name == "parMap":
