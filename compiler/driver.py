@@ -124,9 +124,11 @@ nova_rt = {{ path = {json.dumps(RUNTIME)} }}
 [profile.dev]
 debug = false
 opt-level = 0
+overflow-checks = true
 
 [profile.release]
 opt-level = 3
+overflow-checks = true
 """
     tp = os.path.join(d, "Cargo.toml")
     if not os.path.exists(tp) or open(tp).read() != toml:

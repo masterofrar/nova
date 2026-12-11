@@ -2669,7 +2669,8 @@ class Checker:
             if nsc:
                 self.apply_smart(nsc)
             if isinstance(e.els, A.Block):
-                t2 = self.check_block(e.els, value_needed=not stmt, expected=expected)
+                t2 = self.check_block(e.els, value_needed=not stmt,
+                                      expected=expected if expected is not None else (t1 if t1 in CNUMS else None))
             else:
                 t2 = self.check_expr(e.els, expected, stmt)
             self.pop_scope()
@@ -2779,7 +2780,8 @@ class Checker:
             self.push_scope()
             if sc:
                 self.apply_smart(sc)
-            bt = self.check_block(br.body, value_needed=not stmt, expected=expected)
+            hint = expected if expected is not None else (result if result in CNUMS else None)
+            bt = self.check_block(br.body, value_needed=not stmt, expected=hint)
             self.pop_scope()
             if not stmt:
                 result = self.join(result, bt, br.loc or e.loc)
@@ -4288,8 +4290,16 @@ class Checker:
                 inside.add(n.var)
 
         self.walk(lam.body, collect)
+        reported = set()
 
         def visit(n):
+            if isinstance(n, A.Name) and getattr(n, "kind", None) == "var" and n.var not in inside \
+                    and n.var.kind != "global" and n.var not in reported:
+                why = self.not_send(n.var.ty)
+                if why and n.var.name not in [p.name for p in lam.params]:
+                    reported.add(n.var)
+                    self.err(f"{what} runs on several threads, so it can't use '{n.var.name}': {why}", n.loc,
+                             hint="Rc and Weak are for one thread; use Shared to share between threads")
             if isinstance(n, A.Assign):
                 t = n.target
                 while isinstance(t, (A.Member, A.Index)):

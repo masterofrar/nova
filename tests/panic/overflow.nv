@@ -1,0 +1,6 @@
+// expect-runtime: number overflow
+fun main() {
+    val n: UInt8 = 200
+    val m: UInt8 = 100
+    println(n + m)
+}

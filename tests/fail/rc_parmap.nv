@@ -1,0 +1,5 @@
+// expect: runs on several threads, so it can't use 'r'
+fun main() {
+    val r = Rc(1)
+    println([1, 2].parMap { it + r.get() })
+}

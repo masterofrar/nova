@@ -218,6 +218,15 @@ pub fn install_panic_hook() {
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() { s.to_string() }
             else if let Some(s) = info.payload().downcast_ref::<String>() { s.clone() }
             else { "unknown error".to_string() };
+        let msg = if msg.starts_with("attempt to ") && msg.ends_with(" with overflow") {
+            let op = msg.trim_start_matches("attempt to ").trim_end_matches(" with overflow");
+            format!("number overflow: the result of this {} doesn't fit in its type", match op {
+                "add" => "addition", "subtract" => "subtraction", "multiply" => "multiplication",
+                "divide" => "division", "negate" => "negation", "calculate the remainder" => "remainder",
+                "shift left" | "shift right" => "shift", _ => "operation" })
+        } else if msg == "attempt to divide by zero" || msg == "attempt to calculate the remainder with a divisor of zero" {
+            "division by zero".to_string()
+        } else { msg };
         eprintln!("error: {}", msg);
     }));
 }

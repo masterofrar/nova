@@ -1,0 +1,18 @@
+// fixed-size numbers for C interop: Int32, UInt8, Float32 ... and conversions
+fun main() {
+    val x: Int32 = 5
+    val y: Int32 = 7
+    println(if (x < y) x * y else 0)
+    val f: Float32 = 1.5
+    val g: Float32 = 2
+    println(f * g)
+    println(f.toFloat() + 1.0)
+    val xs: List<Int32> = [1, 2, 3]
+    println(xs.map { it.toInt() * 2 })
+    val b: UInt8 = 255
+    println(b.toInt() + 1)
+    println((300).toUInt8())
+    println(Int.MAX_VALUE.toInt32())
+    val big: UInt64 = 18446744073709551615
+    println(big)
+}
