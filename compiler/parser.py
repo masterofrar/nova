@@ -239,8 +239,10 @@ class Parser:
                 self.skip_nl()
             self.pop_nl()
             self.expect_sym("}")
-            return A.ClassDecl(t.loc, name_tok.value, "class", [], None, [], [],
-                               [A.Companion(t.loc, members)], {"object"} | mods)
+            od = A.ClassDecl(t.loc, name_tok.value, "class", [], None, [], [],
+                             [A.Companion(t.loc, members)], {"object"} | mods)
+            od.annotations = anns
+            return od
         if t.is_kw("union"):
             return self.parse_union()
         if t.kind == "IDENT" and t.value == "typealias" and top:
@@ -1285,6 +1287,16 @@ def parse(src: str, file: str = "<input>", prelude=True):
     if prelude:
         if _prelude_cache is None:
             _prelude_cache = Parser(tokenize(PRELUDE, "<prelude>")).parse_program().decls
+            import os
+            std = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
+            if os.path.isdir(std):
+                for fn in sorted(os.listdir(std)):
+                    if fn.endswith(".nv"):
+                        with open(os.path.join(std, fn), encoding="utf-8") as fh:
+                            text = fh.read()
+                        from .diagnostics import register_source
+                        register_source(f"<std/{fn}>", text)
+                        _prelude_cache += Parser(tokenize(text, f"<std/{fn}>")).parse_program().decls
         import copy
         mine = {getattr(d, "name", None) for d in prog.decls}
         prog.decls = [d for d in copy.deepcopy(_prelude_cache) if d.name not in mine] + prog.decls

@@ -188,6 +188,8 @@ class Gen:
         if isinstance(t, ConcTy):
             k = {"Task": "Task", "Thread": "Task", "Rc": "NRc", "Weak": "NWeak"}.get(t.kind, t.kind)
             return f"{k}<{self.rty(t.inner)}>"
+        if isinstance(t, ClassTy) and getattr(t.info, "native", None):
+            return t.info.native
         if isinstance(t, ClassTy):
             info = t.info
             if info.polymorphic:
@@ -251,7 +253,8 @@ class Gen:
             self.gen_topval(d)
         self.gen_ffi()
         for d in c.prog.decls:
-            if isinstance(d, A.FunDecl) and not getattr(d.info, "is_extern", False):
+            if isinstance(d, A.FunDecl) and not getattr(d.info, "is_extern", False) \
+                    and getattr(d.info, "native", None) is None:
                 self.gen_fun(d.info)
         for f in c.local_fun_list:
             self.gen_fun(f)
@@ -450,6 +453,12 @@ class Gen:
         self.emit()
 
     def gen_class(self, info: ClassInfo):
+        if getattr(info, "native", None):
+            # standard-library type implemented in the runtime; only its statics live here
+            for sname, sm in info.statics.items():
+                if isinstance(sm, A.VarDecl):
+                    self.gen_static(f"{info.name}__{sname}", sm)
+            return
         name = info.name
         derives = "Clone"
         eq_class = (info.is_data or "value" in info.modifiers) and self.c.class_eq_ok(info)
@@ -1323,6 +1332,11 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "object_value_member":
             return self.gen(e.as_object)
+        if k == "native_prop":
+            if e.safe:
+                return self.safe_call(e, lambda recv: f"{recv}.{e.name}()") if False else \
+                    f"({self.place(e.obj)}).as_ref().map(|__o| __o.{e.name}())"
+            return f"({self.place(e.obj)}).{e.name}()"
         if k == "num_const":
             return e.code
         if k == "ext_prop":
@@ -2002,6 +2016,8 @@ class Gen:
             return self.block_expr(e.args[0].value.body, t if t not in (UNIT, NOTHING) else None)
         if k == "fun" and getattr(e.fun, "is_extern", False):
             return self.extern_call(e)
+        if k == "fun" and getattr(e.fun, "native", None) is not None:
+            return f"{e.fun.native or e.fun.name}({self.gen_args(e.resolved)})"
         if k == "fun":
             f = e.fun
             name = self.fname(f)
@@ -2028,7 +2044,11 @@ class Gen:
             return f"{e.enum.name}::__entries()"
         if k == "static_call":
             f = e.fun
+            if getattr(f, "native", None) is not None:
+                return f"{f.static_of.native}::{f.native or f.name}({self.gen_args(e.resolved)})"
             return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"
+        if k == "ctor" and getattr(e.cls, "native", None):
+            return f"{e.cls.native}::new({self.gen_args(e.resolved)})"
         if k == "ctor":
             info = e.cls
             targs = ""
@@ -2049,6 +2069,12 @@ class Gen:
             binds = " ".join(f"let __a{i} = {a};" for i, a in enumerate(args))
             names = ", ".join(f"__a{i}" for i in range(len(args)))
             return f"{{ {binds} ({callee})({names}) }}"
+        if k == "method" and getattr(e.fun, "native", None) is not None:
+            m = e.fun
+            name = m.native or m.name
+            if getattr(e.callee, "safe", False):
+                return self.safe_call(e, lambda recv: f"{recv}.{name}({self.gen_args(e.resolved)})")
+            return f"({self.place(e.recv)}).{name}({self.gen_args(e.resolved)})"
         if k == "method":
             m = e.fun
             dyn = m.owner is not None and m.owner.polymorphic

@@ -1,0 +1,39 @@
+fun main() {
+    val dir = Path.join(Fs.tempDir(), "nova_std_test_${Os.pid()}")
+    Fs.createDir(dir)!!
+    val file = Path.join(dir, "notes.txt")
+    Fs.writeText(file, "line one\n")!!
+    Fs.appendText(file, "line two\n")!!
+    println(Fs.readLines(file))
+    println("${Fs.exists(file)} ${Fs.isDir(dir)} ${Fs.size(file)}")
+    println(Fs.list(dir))
+    println("${Path.fileName(file)} ${Path.extension(file)} ${Path.stem(file)}")
+    println(Path.normalize("a/b/../c/./d"))
+    Fs.remove(dir)!!
+    println(Fs.exists(dir))
+    println(Os.platform() == "linux" || Os.platform() == "macos" || Os.platform() == "windows")
+    Os.setEnv("NOVA_TEST_VAR", "hi")
+    println(Os.env("NOVA_TEST_VAR"))
+    val out = Process.run("echo", ["hello from echo"])!!
+    println("${out.exitCode} ${out.stdout.trim()}")
+    val cli = Cli("tool", "A test tool")
+        .flag("verbose", "v", "talk more")
+        .option("out", "o", "output file", "a.out")
+    val sub = cli.command("build", "build things")
+    sub.positional("target", "what to build")
+    val a = cli.parse(["-v", "build", "app", "--out", "x.bin"])!!
+    println("${a.flag("verbose")} ${a.command()} ${a.positional("target")} ${a.option("out")}")
+    println(cli.parse(["--bogus"]).errorOrNull()?.lines()?.first())
+    val start = Instant.now()
+    val d = 1500.ms
+    println(d)
+    println(2.sec + 250.ms)
+    println(d < 2.sec)
+    val dt = DateTime.of(2026, 12, 11, 14, 5, 9)
+    println(dt)
+    println(dt.format("EEEE d MMMM yyyy, HH:mm"))
+    println(dt.plusDays(30).date())
+    println(DateTime.parse("2026-12-11T17:05:09+03:00"))
+    println(DateTime.parse("nope").isErr())
+    println(start.elapsed() < 10.sec)
+}

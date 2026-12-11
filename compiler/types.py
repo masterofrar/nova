@@ -270,6 +270,8 @@ def is_cheap(t):
         return True
     if isinstance(t, FnTy):
         return True     # stored functions are shared (reference counted)
+    if isinstance(t, ClassTy) and getattr(t.info, "native", None):
+        return True     # standard-library objects are shared handles
     if isinstance(t, ClassTy) and "value" in t.info.modifiers:
         return True
     if isinstance(t, NullableTy):

@@ -1,0 +1,103 @@
+// std.fs, std.path, std.os: files, paths, environment, processes and command-line parsing.
+
+@native("NFs")
+object Fs {
+    fun readText(path: String): Result<String, String>
+    fun writeText(path: String, text: String): Result<Unit, String>
+    fun appendText(path: String, text: String): Result<Unit, String>
+    fun readLines(path: String): Result<List<String>, String>
+    fun writeLines(path: String, lines: ref List<String>): Result<Unit, String>
+    fun readBytes(path: String): Result<List<UInt8>, String>
+    fun writeBytes(path: String, bytes: ref List<UInt8>): Result<Unit, String>
+    fun exists(path: String): Bool
+    fun isFile(path: String): Bool
+    fun isDir(path: String): Bool
+    fun list(dir: String): Result<List<String>, String>
+    fun walk(dir: String): Result<List<String>, String>
+    fun createDir(path: String): Result<Unit, String>
+    fun remove(path: String): Result<Unit, String>
+    fun copy(from: String, to: String): Result<Unit, String>
+    @native("rename") fun move(from: String, to: String): Result<Unit, String>
+    fun size(path: String): Result<Int, String>
+    fun modified(path: String): Result<DateTime, String>
+    fun tempDir(): String
+}
+
+@native("NPath")
+object Path {
+    fun join(vararg parts: String): String
+    fun parent(path: String): String?
+    fun fileName(path: String): String?
+    fun extension(path: String): String?
+    fun stem(path: String): String?
+    fun withExtension(path: String, ext: String): String
+    fun isAbsolute(path: String): Bool
+    fun absolute(path: String): String
+    fun normalize(path: String): String
+    fun separator(): String
+    fun parts(path: String): List<String>
+}
+
+@native("NOs")
+object Os {
+    fun env(name: String): String?
+    fun setEnv(name: String, value: String)
+    fun removeEnv(name: String)
+    fun envAll(): Map<String, String>
+    fun args(): List<String>
+    fun programName(): String
+    fun cwd(): String
+    fun setCwd(path: String): Result<Unit, String>
+    fun exit(code: Int): Nothing
+    fun platform(): String
+    fun arch(): String
+    fun pid(): Int
+    fun homeDir(): String?
+    fun lineSeparator(): String
+}
+
+@native("NProcessOutput")
+class ProcessOutput {
+    val exitCode: Int
+    val stdout: String
+    val stderr: String
+    val success: Bool
+}
+
+@native("NProcess")
+class Process {
+    val pid: Int
+    fun write(text: String): Result<Unit, String>
+    fun writeLine(text: String): Result<Unit, String>
+    fun closeInput()
+    fun readLine(): String?
+    fun readAll(): String
+    fun wait(): Int
+    fun kill()
+    fun isRunning(): Bool
+    companion {
+        fun run(command: String, args: ref List<String> = [], input: String? = null, cwd: String? = null): Result<ProcessOutput, String>
+        fun shell(line: String): Result<ProcessOutput, String>
+        fun spawn(command: String, args: ref List<String> = [], cwd: String? = null): Result<Process, String>
+    }
+}
+
+@native("NCli")
+class Cli(name: String, about: String = "") {
+    fun flag(name: String, short: String = "", help: String = ""): Cli
+    fun option(name: String, short: String = "", help: String = "", default: String? = null): Cli
+    fun positional(name: String, help: String = ""): Cli
+    fun command(name: String, help: String = ""): Cli
+    fun parse(args: ref List<String>): Result<CliArgs, String>
+    fun help(): String
+}
+
+@native("NCliArgs")
+class CliArgs {
+    fun flag(name: String): Bool
+    fun option(name: String): String?
+    fun optionInt(name: String): Int?
+    fun positional(name: String): String?
+    fun rest(): List<String>
+    fun command(): String?
+}

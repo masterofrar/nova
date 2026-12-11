@@ -86,6 +86,7 @@ class Checker:
         self.scope = None
         self.expr_lambdas = []
         self.aliases = {}
+        self.used_features = set()
         self.local_fun_list = []
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
@@ -106,6 +107,12 @@ class Checker:
                 if d.name in self.classes or d.name in PRIMS:
                     self.err(f"'{d.name}' is already defined", d.loc)
                 ci = ClassInfo(d.name, d, d.kind, set(d.modifiers))
+                nat = self.native_info(d)
+                if nat is not None:
+                    ci.native = nat or d.name          # a standard-library type written in Rust
+                for an, aa in getattr(d, "annotations", []):
+                    if an == "feature" and aa and isinstance(aa[0].value, A.StrLit):
+                        ci.feature = aa[0].value.value
                 for (tn, bound) in d.type_params:
                     tv = TVar(tn)
                     ci.tparams.append(tv)
@@ -463,6 +470,12 @@ class Checker:
                 f.ret = NullableTy(STRING)
             elif ret is not None and not self.ffi_type_ok(ret, ret=True):
                 self.err(f"a {ret} can't come back from C", d.loc)
+        elif self.native_info(d) is not None or (owner is not None and getattr(owner, "native", None) and d.body is None) \
+                or (getattr(self, "_native_owner", None) is not None and d.body is None):
+            f.native = self.native_info(d) or d.name
+            for p, pi in zip(d.params, params):
+                if isinstance(pi.ty, FnTy):
+                    pi.ty.pos = None        # the runtime keeps the function: pass a stored function
         elif d.body is None and owner is None and d.receiver is None:
             self.err(f"function '{d.name}' has no body (only extern \"C\" functions are declared without one)", d.loc)
         if "export" in anns:
@@ -545,6 +558,13 @@ class Checker:
                 if pmods:
                     self.make_getter(info, f, pmods, None, p.type, p.loc)
         for m in d.members:
+            if isinstance(m, A.PropDecl) and getattr(info, "native", None):
+                if m.init is not None or m.mutable:
+                    self.err("properties of a native class are read-only values provided by the runtime", m.loc)
+                if not hasattr(info, "native_props"):
+                    info.native_props = {}
+                info.native_props[m.name] = self.resolve_type(m.type, info.tvars) if m.type else ERROR
+                continue
             if isinstance(m, A.FunDecl) and getattr(m, "is_deinit", False):
                 if getattr(info, "deinit", None) is not None:
                     self.err("a class can have only one deinit", m.loc)
@@ -607,8 +627,14 @@ class Checker:
                     self.err("generic classes can't have a companion in this version", m.loc)
                 for sm in m.members:
                     if isinstance(sm, A.FunDecl):
-                        sf = self.declare_fun(sm, None)
+                        self._native_owner = info if getattr(info, "native", None) else None
+                        try:
+                            sf = self.declare_fun(sm, None)
+                        finally:
+                            self._native_owner = None
                         sf.static_of = info
+                        if getattr(info, "native", None) and sm.body is None:
+                            sf.native = self.native_info(sm) or sm.name
                         sf.modifiers.add("static")
                         if not hasattr(info, "static_overloads"):
                             info.static_overloads = {}
@@ -629,7 +655,11 @@ class Checker:
                 if m.name in info.methods:
                     self.add_overload(info.methods, info.overloads, f, m, "method")
                     continue
-                if m.body is None and not ("abstract" in m.modifiers or info.is_interface):
+                if m.body is None and getattr(info, "native", None):
+                    pass        # implemented in the runtime
+                elif m.body is not None and getattr(info, "native", None):
+                    self.err("methods of a native class are written in Rust; use an extension function", m.loc)
+                if m.body is None and not ("abstract" in m.modifiers or info.is_interface or getattr(info, "native", None)):
                     self.err(f"method '{m.name}' has no body; mark it `abstract` or add a body", m.loc)
                 if "abstract" in m.modifiers and not info.is_abstract:
                     self.err(f"abstract method '{m.name}' in non-abstract class '{info.name}'", m.loc,
@@ -680,6 +710,8 @@ class Checker:
     def type_eq_ok(self, t):
         """Can values of t be compared with `==`?"""
         t = strip_ref(t)
+        if isinstance(t, ClassTy) and getattr(t.info, "native", None):
+            return True
         if isinstance(t, ClassTy):
             if self.has_compare(t.info):
                 return True
@@ -1081,6 +1113,8 @@ class Checker:
         elif d.base_args:
             pass
         for m in d.members:
+            if isinstance(m, A.PropDecl) and m.name not in info.fields:
+                continue            # native properties
             if isinstance(m, A.PropDecl):
                 f = info.fields[m.name]
                 if m.init is not None:
@@ -2502,6 +2536,8 @@ class Checker:
                     if not self.satisfies(tt, EQUATABLE):
                         self.err(f"values of {tt} can't be compared with `==`; declare <{tt}: Equatable>", e.loc)
                     break
+                if isinstance(tt, ClassTy) and getattr(tt.info, "native", None):
+                    break
                 if isinstance(tt, ClassTy) and not (tt.info.is_data or "value" in tt.info.modifiers or self.has_compare(tt.info)):
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
                     break
@@ -3192,6 +3228,9 @@ class Checker:
             ("list", "size"): INT,
             ("map", "size"): INT,
         }
+        if isinstance(bt, ClassTy) and name in getattr(bt.info, "native_props", {}):
+            e.kind = "native_prop"
+            return bt.info.native_props[name]
         if bt in (STRING, SBUILDER) and name == "length":
             e.kind = "builtin_prop"
             return INT
@@ -3660,12 +3699,42 @@ class Checker:
         subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
-        self.check_args(e.args, m.params, e.loc, f"'{m.name}'", subst)
+        saved_native = getattr(self, "_native_call", False)
+        self._native_call = getattr(m, "native", None) is not None
+        try:
+            self.check_args(e.args, m.params, e.loc, f"'{m.name}'", subst)
+        finally:
+            self._native_call = saved_native
         e.resolved = self.resolve_args(e.args, m.params, subst)
         e.subst = subst
         return self.subst(self.fun_ret(m, e.loc), subst)
 
+    def native_info(self, d):
+        for name, args in getattr(d, "annotations", []):
+            if name == "native":
+                if args and isinstance(args[0].value, A.StrLit):
+                    return args[0].value.value
+                return ""
+        return None
+
     def call_fun(self, e, f: FunInfo, expected):
+        if getattr(f, "native", None) is not None:
+            self.note_feature(f)
+            saved = getattr(self, "_native_call", False)
+            self._native_call = True
+            try:
+                return self.call_fun_inner(e, f, expected)
+            finally:
+                self._native_call = saved
+        return self.call_fun_inner(e, f, expected)
+
+    def note_feature(self, f):
+        owner = getattr(f, "static_of", None) or f.owner
+        feat = getattr(owner, "feature", None) if owner is not None else None
+        if feat:
+            self.used_features.add(feat)
+
+    def call_fun_inner(self, e, f: FunInfo, expected):
         if getattr(f, "is_extern", False):
             self.need_unsafe(f"calling the C function '{f.name}'", e.loc)
         elif "unsafe" in f.modifiers:
@@ -3827,7 +3896,7 @@ class Checker:
                 if a.ref is None:
                     if isinstance(at, RefTy):
                         pass   # passing along a borrow
-                    elif is_cheap(pt.inner):
+                    elif is_cheap(pt.inner) or (getattr(self, "_native_call", False) and not pt.mut):
                         a.auto_ref = True
                     else:
                         self.err(f"parameter '{p.name}' borrows its argument; write `{'mut ref' if pt.mut else 'ref'} {self.short(a.value)}`",
