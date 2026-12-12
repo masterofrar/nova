@@ -279,5 +279,66 @@
       "const fun ${1:name}(${2:n}: Int): Int = ${3:n}"
     ],
     "description": "A function the compiler can run"
+  },
+  "Platform-specific function": {
+    "prefix": "expect",
+    "description": "expect/actual: one declaration, an implementation per OS",
+    "body": [
+      "expect fun ${1:name}(): ${2:String}",
+      "",
+      "@platform(Windows)",
+      "actual fun $1(): $2 = ${3:TODO()}",
+      "",
+      "@platform(Linux, MacOS)",
+      "actual fun $1(): $2 = ${4:TODO()}"
+    ]
+  },
+  "when (os)": {
+    "prefix": "whenos",
+    "description": "Compile-time choice by operating system",
+    "body": [
+      "when (os) {",
+      "    Windows -> ${1}",
+      "    MacOS -> ${2}",
+      "    Linux -> ${3}",
+      "}"
+    ]
+  },
+  "when (arch)": {
+    "prefix": "whenarch",
+    "description": "Compile-time choice by CPU architecture",
+    "body": [
+      "when (arch) {",
+      "    X86_64 -> ${1}",
+      "    Arm64 -> ${2}",
+      "    else -> ${3}",
+      "}"
+    ]
+  },
+  "SIMD loop": {
+    "prefix": "simd",
+    "description": "Process a list 8 floats at a time with a scalar tail",
+    "body": [
+      "var acc = Float32x8.splat(0.0.toFloat32())",
+      "var i = 0",
+      "while (i + 8 <= ${1:xs}.size) {",
+      "    acc = acc + Float32x8.load($1, i)",
+      "    i += 8",
+      "}",
+      "var total = acc.sum()",
+      "while (i < $1.size) { total += $1[i]; i += 1 }"
+    ]
+  },
+  "CPU feature function": {
+    "prefix": "targetFeature",
+    "description": "A function compiled for extra CPU features, called after a Cpu.has check",
+    "body": [
+      "@targetFeature(\"${1:avx2}\")",
+      "fun ${2:fastPath}(${3}): ${4:Unit} {",
+      "    $0",
+      "}",
+      "",
+      "// call it: if (Cpu.has(\"$1\")) unsafe { $2(...) } else ..."
+    ]
   }
 }

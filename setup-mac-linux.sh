@@ -38,7 +38,7 @@ echo "=== Running shapes.nv ==="
 if command -v code >/dev/null 2>&1; then
   echo
   echo "=== Installing the Nova extension for VS Code ==="
-  code --install-extension editors/nova-lang-0.5.0.vsix --force
+  code --install-extension editors/nova-lang-0.6.0.vsix --force
 fi
 echo
 echo "Nova is ready. Run your own program with:  ./nova run yourfile.nv"

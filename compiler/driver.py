@@ -16,7 +16,7 @@ from . import targets as T
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
 
@@ -35,7 +35,7 @@ usage:
   nova targets                     list the CPU / OS targets and what this machine can build
   nova version
 
-  --target <name>  with run, build, test, bench or emit-rust: build for another OS or CPU, e.g.
+  --target <name>  with run, build, test, bench, check or emit-rust: build for another OS or CPU, e.g.
                    linux-arm64, windows-arm64, macos-arm64, linux-x64, windows-x64, macos-x64,
                    macos-universal (build only)
 """.format(v=VERSION)
@@ -253,6 +253,13 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
         out = p.stdout + p.stderr
+        if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
+                                                 r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
+            print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
+                  "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
+                  "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",
+                  file=sys.stderr)
+            sys.exit(1)
         if cross and re.search(r"linking with .* failed|LNK\d{4}|cannot find -l|undefined reference|ld returned", out):
             hint = {"windows": "in the Visual Studio Installer, add \"MSVC ARM64 build tools\" (or x64 tools) to C++ Build Tools",
                     "macos": "install Xcode's command line tools: xcode-select --install",
@@ -260,13 +267,6 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             print(f"error: linking the {tgt.name} program failed\nhint: {hint}", file=sys.stderr)
             if os.environ.get("NOVA_DEBUG"):
                 sys.stderr.write(out[-4000:])
-            sys.exit(1)
-        if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
-                                                 r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
-            print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
-                  "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
-                  "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",
-                  file=sys.stderr)
             sys.exit(1)
         rust_lines = rust.split("\n")
         name = os.path.basename(path)
@@ -389,8 +389,8 @@ def main(argv=None):
                 result = {"diagnostics": d, "symbols": [], "outline": []} if want else d
             print(json.dumps(result))
             return 0
-        front_end(path)
-        print("ok: no errors")
+        front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt)
+        print("ok: no errors" + (f" for {tgt if tgt == T.UNIVERSAL else tgt.name}" if explicit_target else ""))
         return 0
     if cmd == "emit-rust":
         checker, _ = front_end(path, target=tgt)
@@ -448,6 +448,8 @@ def main(argv=None):
         rust = generate_for(checker)
         exe = cargo_build(path, rust, release, tgt=tgt)
         stem = os.path.splitext(os.path.basename(path))[0]
+        if out and tgt.exe_ext and not out.lower().endswith(tgt.exe_ext):
+            out += tgt.exe_ext
         out = out or stem + (f"-{tgt.name}" if explicit_target else "") + tgt.exe_ext
         shutil.copy2(exe, out)
         print(f"built {out}" + (f" for {tgt.name} ({tgt.triple})" if explicit_target else ""))

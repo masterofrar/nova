@@ -1,0 +1,159 @@
+# Nova CI: the whole test suite on real x86-64 and ARM64 machines for Linux, Windows and macOS,
+# plus cross builds (x86-64 -> ARM64 under QEMU, Windows ARM64, macOS universal) and tier-2 RISC-V.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------- tier 1, native
+  test:
+    name: ${{ matrix.target }} (native)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,     target: linux-x64,     arch: x86-64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64,   arch: ARM64 }
+          - { os: windows-2025,     target: windows-x64,   arch: x86-64 }
+          - { os: windows-11-arm,   target: windows-arm64, arch: ARM64 }
+          - { os: macos-15-intel,   target: macos-x64,     arch: x86-64 }
+          - { os: macos-15,         target: macos-arm64,   arch: ARM64 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: SQLite (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Targets this machine can build
+        run: python nova targets
+      - name: Test suite
+        run: python tests/run_tests.py
+      - name: Release build is native code for ${{ matrix.arch }}
+        shell: bash
+        run: |
+          python nova build examples/hello.nv --release -o hello
+          exe=hello; [ -f hello.exe ] && exe=hello.exe
+          python tools/exe_arch.py "$exe" --expect "${{ matrix.arch }}"
+          ./"$exe"
+      - name: SIMD + CPU features in an optimized build
+        shell: bash
+        run: |
+          python nova build tests/run/platform_simd.nv --release -o simd
+          exe=simd; [ -f simd.exe ] && exe=simd.exe
+          ./"$exe" > simd.txt
+          diff --strip-trailing-cr tests/run/platform_simd.out simd.txt
+
+  # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
+  cross-linux-arm64:
+    name: linux-arm64 (cross from x86-64, run under QEMU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Cross linker, ARM64 libc and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - run: python nova targets
+      - name: Test suite, every program built for ARM64 and run under QEMU
+        run: python tests/run_tests.py --target linux-arm64
+      - name: Output file is ARM64
+        run: |
+          python nova build examples/hello.nv --target linux-arm64
+          python tools/exe_arch.py hello-linux-arm64 --expect ARM64
+
+  # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
+  cross-windows-arm64:
+    name: windows-arm64 (cross from x86-64)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Build for ARM64 and check the file
+        shell: bash
+        run: |
+          python nova build examples/hello.nv --target windows-arm64
+          python tools/exe_arch.py hello-windows-arm64.exe --expect ARM64
+          python nova build tests/run/platform_simd.nv --target windows-arm64 --release
+          python tools/exe_arch.py platform_simd-windows-arm64.exe --expect ARM64
+      - uses: actions/upload-artifact@v5
+        with:
+          name: hello-windows-arm64
+          path: hello-windows-arm64.exe
+
+  # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
+  macos-universal:
+    name: macos-universal (lipo)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: Build a universal binary
+        run: |
+          python nova build examples/hello.nv --target macos-universal
+          lipo -info hello-macos-universal
+          python tools/exe_arch.py hello-macos-universal --expect ARM64,x86-64
+          ./hello-macos-universal
+      - name: The x86-64 half runs under Rosetta
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
+          python nova run examples/hello.nv --target macos-x64
+
+  # ---------------------------------------------------------------- tier 2 (allowed to fail)
+  tier2:
+    name: ${{ matrix.target }} (tier 2, QEMU)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-riscv64, triple: riscv64gc-unknown-linux-gnu,    apt: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross,  arch: RISC-V }
+          - { target: linux-armv7,   triple: armv7-unknown-linux-gnueabihf, apt: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross, arch: ARM32 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }} qemu-user
+      - run: python tests/run_tests.py platform --target ${{ matrix.target }}
+      - run: python tests/run_tests.py --target ${{ matrix.target }}
+      - run: |
+          python nova build examples/hello.nv --target ${{ matrix.target }}
+          python tools/exe_arch.py hello-${{ matrix.target }} --expect ${{ matrix.arch }}

@@ -7,7 +7,10 @@ tests/fail/*.nv  must be rejected; the first line is `// expect: <text>` and tha
                  must appear in the compiler's error output
 Also fails if a fail-test is rejected by rustc instead of Nova's own checker.
 
-usage: python3 tests/run_tests.py [name-filter]
+usage: python3 tests/run_tests.py [name-filter] [--target NAME]
+
+--target runs every program for another target (for example linux-arm64 under QEMU);
+see `nova targets`.
 """
 import os
 import subprocess
@@ -19,12 +22,30 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 NOVA = os.path.join(os.path.dirname(HERE), "nova")
 
 
+TARGET = []
+
+
 def run(cmd, stdin=None):
-    return subprocess.run(cmd, capture_output=True, text=True, input=stdin, timeout=300)
+    # run the `nova` script through Python so this also works on Windows
+    if cmd and cmd[0] == NOVA:
+        cmd = [sys.executable] + cmd + TARGET
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          input=stdin, timeout=600)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 def main():
-    flt = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[1:]
+    if "--target" in args:
+        i = args.index("--target")
+        TARGET.extend(["--target", args[i + 1]])
+        del args[i:i + 2]
+        print(f"target: {args and args[0] or 'all tests'} for {TARGET[1]}")
+    flt = args[0] if args else ""
     passed, failed, skipped = 0, [], []
     examples = os.path.join(os.path.dirname(HERE), "examples")
     run_files = [os.path.join(HERE, "run", n) for n in sorted(os.listdir(os.path.join(HERE, "run")))]
@@ -33,9 +54,9 @@ def main():
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
             continue
-        want = open(path[:-3] + ".out").read()
+        want = read(path[:-3] + ".out")
         stdin_path = path[:-3] + ".in"
-        stdin = open(stdin_path).read() if os.path.exists(stdin_path) else None
+        stdin = read(stdin_path) if os.path.exists(stdin_path) else None
         p = run([NOVA, "run", path], stdin)
         if p.returncode == 0 and p.stdout == want:
             passed += 1
@@ -54,7 +75,7 @@ def main():
         if not name.endswith(".nv") or flt not in name:
             continue
         path = os.path.join(HERE, "fail", name)
-        first = open(path).readline()
+        first = read(path).split("\n", 1)[0]
         expect = first.split("expect:", 1)[1].strip() if "expect:" in first else ""
         p = run([NOVA, "check", path])
         ok = p.returncode != 0 and expect in p.stderr
@@ -69,7 +90,7 @@ def main():
         if not name.endswith(".nv") or flt not in name:
             continue
         path = os.path.join(HERE, "panic", name)
-        first = open(path).readline()
+        first = read(path).split("\n", 1)[0]
         expect = first.split("expect-runtime:", 1)[1].strip()
         p = run([NOVA, "run", path])
         if p.returncode != 0 and f"error: {expect}" in p.stderr:
@@ -81,7 +102,7 @@ def main():
             print("    --- got ---\n" + "\n".join("    " + l for l in (p.stderr + p.stdout).splitlines()[:20]))
     # a Nova library called from C (needs a C compiler; skipped when there is none)
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if "lib" in "lib" + flt and (flt == "" or flt in "lib/mathlib") and cc and os.name != "nt":
+    if "lib" in "lib" + flt and (flt == "" or flt in "lib/mathlib") and cc and os.name != "nt" and not TARGET:
         libdir = os.path.join(HERE, "lib")
         with tempfile.TemporaryDirectory() as tmp:
             b = subprocess.run([sys.executable, NOVA, "build", os.path.join(libdir, "mathlib.nv"), "--lib"],
@@ -94,7 +115,7 @@ def main():
                 if ok:
                     env = dict(os.environ, LD_LIBRARY_PATH=tmp, DYLD_LIBRARY_PATH=tmp)
                     r = subprocess.run([os.path.join(tmp, "demo")], cwd=tmp, capture_output=True, text=True, env=env)
-                    ok = r.stdout == open(os.path.join(libdir, "main.out")).read()
+                    ok = r.stdout == read(os.path.join(libdir, "main.out"))
             if ok:
                 passed += 1
                 print("  ok    lib/mathlib (C program calling a Nova library)")
@@ -106,7 +127,8 @@ def main():
     for fn in sorted(os.listdir(unitdir)) if os.path.isdir(unitdir) else []:
         if not fn.endswith(".nv") or (flt and flt not in "unit/" + fn):
             continue
-        r = subprocess.run([sys.executable, NOVA, "test", os.path.join(unitdir, fn)], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, NOVA, "test", os.path.join(unitdir, fn)] + TARGET,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         if fn == "failing_expected.nv":
             ok = r.returncode == 1 and "1 passed, 3 failed: badEq, badIndex, noFailure" in r.stdout \
                 and "expected: [1, 3]" in r.stdout

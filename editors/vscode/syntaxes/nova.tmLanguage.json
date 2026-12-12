@@ -102,7 +102,7 @@
     "keywords": {
       "patterns": [
         { "name": "keyword.control.nova", "match": "\\b(if|else|when|while|for|do|in|return|break|continue|is|as|until|downTo|step|select|defer|yield|yieldAll)\\b" },
-        { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set|value|infix|const|constructor|out|consume|unsafe|extern|deinit|context)\\b" },
+        { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set|value|infix|const|constructor|out|consume|unsafe|extern|deinit|context|expect|actual)\\b" },
         { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import|typealias)\\b" },
         { "name": "constant.language.nova", "match": "\\b(true|false|null)\\b" },
         { "name": "variable.language.nova", "match": "\\b(this|super|it|field)\\b" },

@@ -52,7 +52,12 @@ fun main() {
     println(Hex.encode(bytes))
     println("${bytes.readInt32(0, ByteOrder.BigEndian)} ${bytes.readInt32(4, ByteOrder.LittleEndian)} ${bytes.readFloat64(8, ByteOrder.BigEndian)}")
     println(bytes.readInt32(0, ByteOrder.LittleEndian) == 2018915346)
-    println(Platform.pointerBits() == 64 && Platform.isLittleEndian())
+    val bits = when (arch) {
+        Arm32 -> 32
+        X86 -> 32
+        else -> 64
+    }
+    println(Platform.pointerBits() == bits && Platform.isLittleEndian())
     val osName = when (os) {
         Windows -> "Windows"
         MacOS -> "MacOS"
@@ -65,10 +70,12 @@ fun main() {
     }
     println(Platform.osName() == osName && Platform.archName() == archName)
     println(Platform.target().startsWith(Platform.os()))
+    // every 64-bit x86 CPU has SSE2 and every ARM64 CPU has NEON
     val baseline = when (arch) {
-        Arm64 -> "neon"
-        else -> "sse2"
+        Arm64 -> Cpu.has("neon")
+        X86_64 -> Cpu.has("sse2")
+        else -> !Cpu.has("avx2")
     }
-    println(Cpu.has(baseline))
+    println(baseline)
     println(Cpu.count() > 0)
 }

@@ -20,13 +20,14 @@ fun main() {
 }
 ```
 
-**Status: prototype, Stages 1 to 5 done.** The core language works, including C#/Java-style
+**Status: prototype, Stages 1 to 5 done, plus cross-platform builds for x86-64 and ARM64.** The core language works, including C#/Java-style
 inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop),
 concurrency (threads, channels, parallel loops, async/await), and reflection and compile-time
 features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, tagged templates,
 context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
 regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, SQLite and a test
-runner. More tooling comes next (see the roadmap below).
+runner. One source file builds for Linux, Windows and macOS on x86-64 and ARM64
+(see [Platforms and CPUs](#platforms-and-cpus)). More tooling comes next (see the roadmap below).
 
 ## Requirements
 
@@ -59,7 +60,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.5.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.6.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -581,6 +582,137 @@ fun main() {
 }
 ```
 
+## Platforms and CPUs
+
+### Targets
+
+`nova targets` lists every target and what this machine still needs to build it:
+
+| Target | CPU | Tier | Built on |
+|---|---|---|---|
+| `linux-x64` (`linux`) | x86-64 | 1 | Linux |
+| `linux-arm64` | ARM64 | 1 | Linux (natively, or cross from x86-64) |
+| `windows-x64` (`windows`) | x86-64 | 1 | Windows |
+| `windows-arm64` | ARM64 | 1 | Windows (natively, or cross from x86-64) |
+| `macos-x64` (`macos`) | x86-64 | 1 | a Mac |
+| `macos-arm64` (`macos-arm`) | ARM64 (Apple silicon) | 1 | a Mac |
+| `macos-universal` | both, in one file | 1 | a Mac |
+| `linux-riscv64`, `linux-armv7`, `linux-x86` | RISC-V, 32-bit ARM, 32-bit x86 | 2 | Linux |
+
+Tier 1 targets run the full test suite in CI on real machines. Tier 2 targets build and run
+under emulation, and a failure there doesn't block a release.
+
+```text
+nova build app.nv                          # for this machine
+nova build app.nv --target linux-arm64     # -> app-linux-arm64
+nova run   app.nv --target linux-arm64     # builds, then runs it under QEMU on an x86-64 PC
+nova build app.nv --target windows-arm64   # on Windows -> app-windows-arm64.exe
+nova build app.nv --target macos-universal # on a Mac   -> one file for Intel and Apple silicon
+```
+
+When something is missing, Nova says what to install. Cross-building for ARM64 Linux on an
+x86-64 PC needs the Rust standard library for that target and a linker:
+
+```text
+rustup target add aarch64-unknown-linux-gnu
+sudo apt install gcc-aarch64-linux-gnu qemu-user    # qemu-user only for `nova run`
+```
+
+Building Windows programs on Linux, or Mac programs anywhere but a Mac, isn't supported;
+build those on the OS itself (or let CI do it).
+
+### Portable by default
+
+- Number types have the same size everywhere: `Int` is always 64 bits, `Int32` always 32.
+  The one type whose size follows the CPU is `Size` (64 bits on x86-64 and ARM64, 32 on
+  32-bit CPUs), for C interop and memory sizes; convert with `toSize()`.
+- Binary data always names its byte order, so files written on one CPU read the same on
+  another:
+
+```kotlin
+val bytes = mutableListOf<UInt8>()
+Bytes.writeInt32(mut ref bytes, 305419896, ByteOrder.BigEndian)   // 12 34 56 78
+val n = bytes.readInt32(0, ByteOrder.BigEndian)                     // 305419896 on every CPU
+```
+
+- Atomics (`AtomicInt`, `AtomicBool`) are sequentially consistent, so code that is correct on
+  x86-64 is also correct on ARM64's weaker memory model.
+
+### Code for one platform
+
+`when (os)` and `when (arch)` are decided at compile time. Only the matching branch is
+type-checked and compiled, so a branch can call functions that exist only on that platform.
+
+```kotlin
+val unit = when (arch) {
+    X86_64 -> "SSE/AVX"
+    Arm64 -> "NEON"
+    else -> "scalar"
+}
+```
+
+The names are `Linux`, `Windows`, `MacOS` for `os`, and `X86_64`, `Arm64`, `RiscV64`, `Arm32`,
+`X86` for `arch`. Whole declarations can be limited with `@platform(...)` and `@arch(...)`,
+and `expect`/`actual` declare a function once and implement it per platform. Nova checks that
+every target has exactly one `actual`, with the same signature:
+
+```kotlin
+expect fun configDir(): String
+
+@platform(Windows)
+actual fun configDir(): String = (Os.env("APPDATA") ?: "C:\\") + "\\myapp"
+
+@platform(Linux, MacOS)
+actual fun configDir(): String = (Os.env("HOME") ?: "/tmp") + "/.config/myapp"
+```
+
+At run time, `Platform` reports where the program is running: `os()`, `arch()`, `target()`
+(for example `linux-arm64`), `pointerBits()`, `isLittleEndian()`, `lineSeparator()`,
+`exeSuffix()`.
+
+### SIMD and CPU features
+
+Vector types work on every CPU. They become SSE/AVX instructions on x86-64, NEON on ARM64,
+and plain loops elsewhere:
+
+| Type | Lanes |
+|---|---|
+| `Float32x4`, `Float32x8` | 4 or 8 × Float32 |
+| `Float64x2`, `Float64x4` | 2 or 4 × Float64 |
+| `Int32x4`, `Int32x8` | 4 or 8 × Int32 |
+
+They support `+ - * /`, unary minus, `min`, `max`, `abs`, `sum`, `dot`, `minLane`, `maxLane`,
+`load(list, index)`, `store(mut ref list, index)`, and for float types `sqrt` and `mulAdd`.
+`Simd.dot`, `Simd.sum` and `Simd.axpy` work on whole lists.
+
+`Cpu.has("avx2")` checks the CPU at run time (`Cpu.features()` lists them all, `Cpu.count()`
+gives the core count). A function marked `@targetFeature` is compiled to use those
+instructions. Calling it is `unsafe`, because it crashes on a CPU without them, so check first:
+
+```kotlin
+@targetFeature("avx2", "fma")
+fun dotAvx(a: ref List<Float32>, b: ref List<Float32>): Float32 { ... }
+
+fun dot(a: ref List<Float32>, b: ref List<Float32>): Float32 =
+    if (Cpu.has("avx2") && Cpu.has("fma")) unsafe { dotAvx(ref a, ref b) }
+    else dotPortable(ref a, ref b)
+```
+
+When a program is built for ARM64, an x86-only `@targetFeature` function is compiled as an
+ordinary function, and the `Cpu.has` check sends calls to the portable path.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push:
+
+- the whole test suite natively on `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`,
+  `windows-11-arm`, `macos-15-intel` and `macos-15` (Apple silicon), and checks that release
+  builds contain code for the right CPU (`tools/exe_arch.py` reads the file header)
+- the whole suite again built on x86-64 Linux for ARM64 and run under QEMU
+  (`python tests/run_tests.py --target linux-arm64`)
+- a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
+  RISC-V and 32-bit ARM jobs
+
 ## Standard library
 
 Everything below is available in every program; there's nothing to import. Functions that can
@@ -724,8 +856,9 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
 | 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
-| 6. Tools and platforms | VS Code extension (errors, hover, go to definition, outline, standard-library completion, run/build/test) | **started** |
-| | `nova new/fmt`, a language server for other IDEs, cross-compilation targets, CI | planned |
+| 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
+| 7. Tools | VS Code extension (errors, hover, go to definition, outline, standard-library completion, snippets, run/build/test) | **started** |
+| | `nova new/fmt`, a package manager, a language server for other IDEs | planned |
 
 ### Known limits of the prototype
 
@@ -750,6 +883,16 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
   to (for example `return@get` inside `server.get("/x") { ... }`).
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.
 - Error messages for rare cases come from the Rust backend, labelled as such.
+
+Platform limits:
+
+- `when (os)`/`when (arch)` branches must name the platforms directly (no `||` or ranges);
+  use `else` for the rest.
+- SIMD types have fixed widths (128 or 256 bits). There's no scalable SVE/RVV type, and
+  AVX-512 is available only through `@targetFeature` with the 256-bit types.
+- `@targetFeature` goes on top-level functions, and one function can't mix x86-64 and ARM64
+  features.
+- Cross-building for Windows from Linux, or for macOS anywhere but a Mac, isn't supported.
 
 Reflection and compile-time limits:
 

@@ -1,0 +1,5 @@
+# Keep test files byte-identical on every OS (Windows checkouts would otherwise get CRLF)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.vsix binary

@@ -1933,6 +1933,931 @@
    ],
    "statics": []
   },
+  "Platform": {
+   "kind": "object",
+   "module": "platform",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "os",
+     "kind": "method",
+     "sig": "fun os(): String"
+    },
+    {
+     "name": "arch",
+     "kind": "method",
+     "sig": "fun arch(): String"
+    },
+    {
+     "name": "osName",
+     "kind": "method",
+     "sig": "fun osName(): String"
+    },
+    {
+     "name": "archName",
+     "kind": "method",
+     "sig": "fun archName(): String"
+    },
+    {
+     "name": "target",
+     "kind": "method",
+     "sig": "fun target(): String"
+    },
+    {
+     "name": "family",
+     "kind": "method",
+     "sig": "fun family(): String"
+    },
+    {
+     "name": "pointerBits",
+     "kind": "method",
+     "sig": "fun pointerBits(): Int"
+    },
+    {
+     "name": "isLittleEndian",
+     "kind": "method",
+     "sig": "fun isLittleEndian(): Bool"
+    },
+    {
+     "name": "lineSeparator",
+     "kind": "method",
+     "sig": "fun lineSeparator(): String"
+    },
+    {
+     "name": "exeSuffix",
+     "kind": "method",
+     "sig": "fun exeSuffix(): String"
+    }
+   ]
+  },
+  "Cpu": {
+   "kind": "object",
+   "module": "platform",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "has",
+     "kind": "method",
+     "sig": "fun has(feature: String): Bool"
+    },
+    {
+     "name": "features",
+     "kind": "method",
+     "sig": "fun features(): List<String>"
+    },
+    {
+     "name": "knownFeatures",
+     "kind": "method",
+     "sig": "fun knownFeatures(): List<String>"
+    },
+    {
+     "name": "count",
+     "kind": "method",
+     "sig": "fun count(): Int"
+    },
+    {
+     "name": "simdWidthBits",
+     "kind": "method",
+     "sig": "fun simdWidthBits(): Int"
+    }
+   ]
+  },
+  "ByteOrder": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "isBig",
+     "kind": "method",
+     "sig": "fun isBig(): Bool"
+    }
+   ],
+   "statics": [
+    {
+     "name": "bigEndian",
+     "kind": "method",
+     "sig": "fun bigEndian(): ByteOrder"
+    },
+    {
+     "name": "littleEndian",
+     "kind": "method",
+     "sig": "fun littleEndian(): ByteOrder"
+    },
+    {
+     "name": "nativeOrder",
+     "kind": "method",
+     "sig": "fun nativeOrder(): ByteOrder"
+    },
+    {
+     "name": "BigEndian",
+     "kind": "property",
+     "sig": "val BigEndian: ByteOrder"
+    },
+    {
+     "name": "LittleEndian",
+     "kind": "property",
+     "sig": "val LittleEndian: ByteOrder"
+    }
+   ]
+  },
+  "Bytes": {
+   "kind": "object",
+   "module": "platform",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "readInt16",
+     "kind": "method",
+     "sig": "fun readInt16(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int"
+    },
+    {
+     "name": "readUInt16",
+     "kind": "method",
+     "sig": "fun readUInt16(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int"
+    },
+    {
+     "name": "readInt32",
+     "kind": "method",
+     "sig": "fun readInt32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int"
+    },
+    {
+     "name": "readUInt32",
+     "kind": "method",
+     "sig": "fun readUInt32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int"
+    },
+    {
+     "name": "readInt64",
+     "kind": "method",
+     "sig": "fun readInt64(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int"
+    },
+    {
+     "name": "readFloat32",
+     "kind": "method",
+     "sig": "fun readFloat32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Float"
+    },
+    {
+     "name": "readFloat64",
+     "kind": "method",
+     "sig": "fun readFloat64(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Float"
+    },
+    {
+     "name": "writeInt16",
+     "kind": "method",
+     "sig": "fun writeInt16(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)"
+    },
+    {
+     "name": "writeUInt16",
+     "kind": "method",
+     "sig": "fun writeUInt16(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)"
+    },
+    {
+     "name": "writeInt32",
+     "kind": "method",
+     "sig": "fun writeInt32(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)"
+    },
+    {
+     "name": "writeUInt32",
+     "kind": "method",
+     "sig": "fun writeUInt32(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)"
+    },
+    {
+     "name": "writeInt64",
+     "kind": "method",
+     "sig": "fun writeInt64(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)"
+    },
+    {
+     "name": "writeFloat32",
+     "kind": "method",
+     "sig": "fun writeFloat32(bytes: mut ref List<UInt8>, value: Float, order: ByteOrder)"
+    },
+    {
+     "name": "writeFloat64",
+     "kind": "method",
+     "sig": "fun writeFloat64(bytes: mut ref List<UInt8>, value: Float, order: ByteOrder)"
+    }
+   ]
+  },
+  "Float32x4": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Float32"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Float32): Float32x4"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Float32x4"
+    },
+    {
+     "name": "mulAdd",
+     "kind": "method",
+     "sig": "fun mulAdd(b: Float32x4, c: Float32x4): Float32x4"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Float32x4): Float32x4"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Float32x4"
+    },
+    {
+     "name": "sqrt",
+     "kind": "method",
+     "sig": "fun sqrt(): Float32x4"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Float32"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Float32x4): Float32"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Float32"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Float32"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Float32>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Float32>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Float32): Float32x4"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Float32): Float32x4"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Float32>, offset: Int): Float32x4"
+    }
+   ]
+  },
+  "Float32x8": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Float32"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Float32): Float32x8"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Float32x8"
+    },
+    {
+     "name": "mulAdd",
+     "kind": "method",
+     "sig": "fun mulAdd(b: Float32x8, c: Float32x8): Float32x8"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Float32x8): Float32x8"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Float32x8"
+    },
+    {
+     "name": "sqrt",
+     "kind": "method",
+     "sig": "fun sqrt(): Float32x8"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Float32"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Float32x8): Float32"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Float32"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Float32"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Float32>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Float32>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Float32): Float32x8"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Float32): Float32x8"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Float32>, offset: Int): Float32x8"
+    }
+   ]
+  },
+  "Float64x2": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Float"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Float): Float64x2"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Float64x2"
+    },
+    {
+     "name": "mulAdd",
+     "kind": "method",
+     "sig": "fun mulAdd(b: Float64x2, c: Float64x2): Float64x2"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Float64x2): Float64x2"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Float64x2"
+    },
+    {
+     "name": "sqrt",
+     "kind": "method",
+     "sig": "fun sqrt(): Float64x2"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Float"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Float64x2): Float"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Float"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Float"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Float>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Float>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Float): Float64x2"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Float): Float64x2"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Float>, offset: Int): Float64x2"
+    }
+   ]
+  },
+  "Float64x4": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Float"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Float): Float64x4"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Float64x4"
+    },
+    {
+     "name": "mulAdd",
+     "kind": "method",
+     "sig": "fun mulAdd(b: Float64x4, c: Float64x4): Float64x4"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Float64x4): Float64x4"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Float64x4"
+    },
+    {
+     "name": "sqrt",
+     "kind": "method",
+     "sig": "fun sqrt(): Float64x4"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Float"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Float64x4): Float"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Float"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Float"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Float>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Float>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Float): Float64x4"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Float): Float64x4"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Float>, offset: Int): Float64x4"
+    }
+   ]
+  },
+  "Int32x4": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Int32"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Int32): Int32x4"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Int32x4"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Int32x4): Int32x4"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Int32x4"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Int32"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Int32x4): Int32"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Int32"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Int32"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Int32>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Int32>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Int32): Int32x4"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Int32): Int32x4"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Int32>, offset: Int): Int32x4"
+    }
+   ]
+  },
+  "Int32x8": {
+   "kind": "class",
+   "module": "platform",
+   "ctor": null,
+   "members": [
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(lane: Int): Int32"
+    },
+    {
+     "name": "with",
+     "kind": "method",
+     "sig": "fun with(lane: Int, value: Int32): Int32x8"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "times",
+     "kind": "method",
+     "sig": "fun times(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "div",
+     "kind": "method",
+     "sig": "fun div(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "unaryMinus",
+     "kind": "method",
+     "sig": "fun unaryMinus(): Int32x8"
+    },
+    {
+     "name": "min",
+     "kind": "method",
+     "sig": "fun min(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "max",
+     "kind": "method",
+     "sig": "fun max(other: Int32x8): Int32x8"
+    },
+    {
+     "name": "abs",
+     "kind": "method",
+     "sig": "fun abs(): Int32x8"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(): Int32"
+    },
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(other: Int32x8): Int32"
+    },
+    {
+     "name": "minLane",
+     "kind": "method",
+     "sig": "fun minLane(): Int32"
+    },
+    {
+     "name": "maxLane",
+     "kind": "method",
+     "sig": "fun maxLane(): Int32"
+    },
+    {
+     "name": "store",
+     "kind": "method",
+     "sig": "fun store(list: mut ref List<Int32>, offset: Int)"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<Int32>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "lanes",
+     "kind": "method",
+     "sig": "fun lanes(): Int"
+    },
+    {
+     "name": "splat",
+     "kind": "method",
+     "sig": "fun splat(value: Int32): Int32x8"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(vararg values: Int32): Int32x8"
+    },
+    {
+     "name": "load",
+     "kind": "method",
+     "sig": "fun load(list: ref List<Int32>, offset: Int): Int32x8"
+    }
+   ]
+  },
+  "Simd": {
+   "kind": "object",
+   "module": "platform",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "dot",
+     "kind": "method",
+     "sig": "fun dot(a: ref List<Float>, b: ref List<Float>): Float"
+    },
+    {
+     "name": "sum",
+     "kind": "method",
+     "sig": "fun sum(values: ref List<Float>): Float"
+    },
+    {
+     "name": "axpy",
+     "kind": "method",
+     "sig": "fun axpy(scale: Float, a: ref List<Float>, b: ref List<Float>): List<Float>"
+    }
+   ]
+  },
   "ReflectError": {
    "kind": "class",
    "module": "reflect",
@@ -3142,6 +4067,48 @@
    "name": "big",
    "kind": "property",
    "sig": "val Int.big: BigInt"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readInt16",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readInt16(offset: Int, order: ByteOrder): Int"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readUInt16",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readUInt16(offset: Int, order: ByteOrder): Int"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readInt32",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readInt32(offset: Int, order: ByteOrder): Int"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readUInt32",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readUInt32(offset: Int, order: ByteOrder): Int"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readInt64",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readInt64(offset: Int, order: ByteOrder): Int"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readFloat32",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readFloat32(offset: Int, order: ByteOrder): Float"
+  },
+  {
+   "receiver": "List<UInt8>",
+   "name": "readFloat64",
+   "kind": "method",
+   "sig": "fun List<UInt8>.readFloat64(offset: Int, order: ByteOrder): Float"
   },
   {
    "receiver": "Sequence<Int>",
