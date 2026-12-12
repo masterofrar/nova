@@ -153,8 +153,8 @@ class Ownership:
 
     # ------------------------------------------------------------ expressions
     def use(self, v, e, st, move):
-        if v.kind == "global":
-            return      # constants are copied when read
+        if v.kind == "global" or getattr(v, "cell", False):
+            return      # constants, and variables shared with closures, are copied when read
         if v in st.moved:
             self.err(f"'{v.name}' was moved and can't be used again", e.loc,
                      hint=f"pass it with `ref {v.name}` to lend it instead, or make a copy with `.copy()`",

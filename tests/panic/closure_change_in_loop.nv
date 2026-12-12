@@ -1,0 +1,6 @@
+// expect-runtime: a variable shared with a function is changed while it is being used
+fun main() {
+    val items = mutableListOf(1, 2, 3)
+    val addTo = { x: Int -> items.add(x) }
+    items.forEach { addTo(it) }
+}

@@ -1,0 +1,106 @@
+// closures share the variables they use with their function, like Kotlin
+data class P(var x: Int)
+class C(var v: Int) { mut fun inc() { v += 1 } }
+class Holder(val f: () -> Unit)
+class Job(val run: () -> Unit)
+
+fun makeCounter(): () -> Int {
+    var count = 0
+    return { count += 1; count }
+}
+
+fun take(l: List<Int>): Int = l.size
+
+fun main() {
+    val c = makeCounter()
+    c()
+    c()
+    println(c())
+
+    var total = 0
+    val add = { x: Int -> total += x }
+    add(5)
+    add(3)
+    println(total)
+    total = 100
+    add(1)
+    println(total)
+
+    val log = mutableListOf<String>()
+    val record = { msg: String -> log.add(msg) }
+    val size = { log.size }
+    record("a")
+    log.add("b")
+    record("c")
+    println("$log ${size()}")
+
+    var name = "x"
+    val greet = { "hi $name" }
+    name = "Lina"
+    println(greet())
+
+    val fns = mutableListOf<() -> Unit>()
+    var hits = 0
+    for (i in 1..3) fns.add({ hits += i })
+    for (f in fns) f()
+    println(hits)
+
+    // reading and changing a shared list in one statement
+    val items = mutableListOf(1, 2, 3)
+    val peek = { items.size }
+    items.add(items.size)
+    items.removeAt(items.size - 1)
+    items[0] = items[1] + items[2]
+    println("$items ${peek()}")
+    val copy = items
+    println(take(items) + copy.size)
+
+    var p = P(1)
+    val bump = { p.x += 10 }
+    bump()
+    p.x = p.x + 1
+    println(p)
+    p = P(p.x * 2)
+    bump()
+    println(p.x)
+
+    var s = "a"
+    val more = { s += "b" }
+    more()
+    s += s
+    println(s)
+
+    // stored in objects
+    var n = 0
+    val h = Holder({ n += 1 })
+    val g = h.f
+    g()
+    g()
+    val j = Job { total += 1 }
+    j.run()
+    println("$n $total")
+
+    var obj = C(1)
+    val f = { obj.inc() }
+    f()
+    println(obj.v)
+    f()
+    println(obj.v)
+
+    // local functions see the enclosing function's variables
+    var sum = 0
+    val factor = 3
+    val seen = mutableListOf<String>()
+    fun addUp(x: Int) {
+        sum += x * factor
+        seen.add("add $x")
+    }
+    fun addTwice(x: Int) {
+        addUp(x)
+        addUp(x)
+    }
+    fun fib(k: Int): Int = if (k < 2) k else fib(k - 1) + fib(k - 2)
+    addUp(1)
+    addTwice(2)
+    println("$sum $seen ${fib(10)}")
+}

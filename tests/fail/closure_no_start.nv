@@ -1,0 +1,8 @@
+// expect: 'n' is shared with a function, so it needs a starting value
+fun main() {
+    var n: Int
+    n = 3
+    val f = { n += 1 }
+    f()
+    println(n)
+}

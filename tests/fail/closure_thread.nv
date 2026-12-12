@@ -1,0 +1,8 @@
+// expect: 'total' is shared with a function, so another thread can't use it
+fun main() {
+    var total = 0
+    val add = { x: Int -> total += x }
+    add(1)
+    val t = spawn { total + 1 }
+    println(t.join())
+}

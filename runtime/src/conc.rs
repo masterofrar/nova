@@ -320,6 +320,49 @@ impl<T> NCell<T> {
     }
 }
 
+// ---------------------------------------------------------------- variables shared with closures
+
+/// A local variable that a stored lambda or a local function shares with its function
+/// (`var count = 0; val inc = { count += 1 }`). Everyone sees the same value. Reading while
+/// the same variable is being changed (say, changing a list inside a loop over it) stops the
+/// program with a clear message instead of corrupting memory.
+pub struct NVar<T>(Arc<NCell<T>>);
+impl<T> Clone for NVar<T> { fn clone(&self) -> Self { NVar(self.0.clone()) } }
+
+pub struct NVarRead<'a, T>(&'a NCell<T>);
+impl<T> ::std::ops::Deref for NVarRead<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.0.value.get() } } }
+impl<T> Drop for NVarRead<'_, T> { fn drop(&mut self) { self.0.state.fetch_sub(1, Ordering::SeqCst); } }
+pub struct NVarWrite<'a, T>(&'a NCell<T>);
+impl<T> ::std::ops::Deref for NVarWrite<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.0.value.get() } } }
+impl<T> ::std::ops::DerefMut for NVarWrite<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.0.value.get() } } }
+impl<T> Drop for NVarWrite<'_, T> { fn drop(&mut self) { self.0.state.store(0, Ordering::SeqCst); } }
+
+impl<T> NVar<T> {
+    pub fn new(v: T) -> Self { NVar(Arc::new(NCell::new(v))) }
+    /// Borrow for reading (many at once).
+    pub fn br(&self) -> NVarRead<'_, T> {
+        let c = &*self.0;
+        loop {
+            let s = c.state.load(Ordering::SeqCst);
+            if s < 0 { panic!("a variable shared with a function is read while it is being changed"); }
+            if c.state.compare_exchange(s, s + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break; }
+        }
+        NVarRead(c)
+    }
+    /// Borrow for changing (one at a time, nobody reading).
+    pub fn bw(&self) -> NVarWrite<'_, T> {
+        let c = &*self.0;
+        if c.state.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            panic!("a variable shared with a function is changed while it is being used \
+                    (for example, a list changed inside a loop over it)");
+        }
+        NVarWrite(c)
+    }
+    pub fn set(&self, v: T) { *self.bw() = v; }
+}
+impl<T: Clone> NVar<T> { pub fn get(&self) -> T { self.br().clone() } }
+impl<T: Show> Show for NVar<T> { fn show(&self) -> String { self.br().show() } }
+
 /// Nova `Rc<T>`: several owners on one thread. The value is destroyed with its last owner.
 pub struct NRc<T>(Arc<NCell<T>>);
 impl<T> Clone for NRc<T> { fn clone(&self) -> Self { NRc(self.0.clone()) } }

@@ -247,6 +247,7 @@ class Checker:
             elif isinstance(d, A.EnumDecl):
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
+        self.check_thread_captures()
         mode = getattr(self, "run_mode", None)
         if mode in ("test", "bench"):
             self.collect_tests(decls, mode)
@@ -1416,6 +1417,8 @@ class Checker:
         for p, pd in zip(f.params, d.params):
             pv = self.scope.define(VarInfo(p.name, p.ty, False, "param"))
             pv.decl_loc = pd.loc
+            pv.fun_param = True
+            pd.var_info = pv
             if isinstance(p.ty, FnTy) and p.ty.pos in ("impl", "dyn"):
                 pv.fn_closure = p.ty.pos
             if p.default is not None:
@@ -1713,13 +1716,14 @@ class Checker:
         s.decl_ty = t
         closure_init = False
         if isinstance(s.init, A.Lambda) and not top:
-            if self.stored_lambda_problems(s.init):
+            if self.stored_lambda_problems(s.init, dry=True):
                 # it changes outside variables: keep it a plain local closure (it can't be stored)
                 s.init.as_closure = True
                 closure_init = True
         elif isinstance(s.init, A.Name) and getattr(getattr(s.init, "var", None), "fn_closure", None):
             closure_init = True
         s.var = self.scope.define(VarInfo(s.name, t, s.mutable))
+        s.var.decl_node = s
         if closure_init:
             s.var.fn_closure = "local"
             if s.mutable:
@@ -3662,16 +3666,14 @@ class Checker:
                     visible[k] = v
             sc = sc.parent
         saved_ctx, saved_scope = self.ctx, self.scope
-        outer_names = set()
+        outer = set()
         sc = self.scope
         while sc is not None and sc is not self.global_scope:
-            outer_names |= {k for k, v in sc.vars.items() if v.kind != "localfun"}
+            outer |= {v for v in sc.vars.values() if v.kind not in ("localfun", "global")}
             sc = sc.parent
-        fs = Scope(self.global_scope)
-        for k, v in visible.items():
-            fs.vars[k] = v
+        # the body sees the enclosing function's variables: the ones it uses are shared with it
+        fs = Scope(self.scope)
         self.scope = fs
-        self.local_outer = (d.name, outer_names)
         saved_global = self.global_scope
         self.global_scope = fs
         try:
@@ -3679,9 +3681,28 @@ class Checker:
         finally:
             self.global_scope = saved_global
             self.ctx, self.scope = saved_ctx, saved_scope
-            self.local_outer = None
+        caps, calls = [], []
 
-    def stored_lambda_problems(self, lam):
+        def visit(n):
+            if isinstance(n, A.Name) and getattr(n, "kind", None) == "var" and n.var in outer and n.var not in caps:
+                caps.append(n.var)
+            elif isinstance(n, A.Call) and getattr(n, "kind", None) == "fun" and n.fun in self.local_fun_list \
+                    and n.fun is not f and n.fun not in calls:
+                calls.append(n.fun)
+        self.walk(d.body, visit)
+        probs = []
+        for v in caps:
+            if isinstance(v.ty, FnTy) or getattr(v, "fn_closure", None):
+                probs.append((f"local function '{d.name}' can't use the function value '{v.name}'; "
+                              "pass it as a parameter", d.loc, None))
+            else:
+                self.share_var(v, d.loc, probs)
+        for msg, loc, hint in probs:
+            self.err(msg, loc, hint=hint)
+        f.captures = [v for v in caps if getattr(v, "cell", False)]
+        f.local_calls = calls
+
+    def stored_lambda_problems(self, lam, dry=False):
         """Why this lambda can't be kept as a value (stored, returned, shared): [(message, loc, hint)]."""
         probs = []
         outer = getattr(lam, "outer", set())
@@ -3723,19 +3744,100 @@ class Checker:
                               n.loc, None))
             elif isinstance(n, A.Assign):
                 v = root_var(n.target)
-                if v is not None and v not in inside and v in outer and v.kind != "global":
-                    probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
-                                  "keep shared state in an AtomicInt or a Shared"))
+                if v is not None and v not in inside and v in outer and v.kind != "global" and not dry:
+                    self.share_var(v, n.loc, probs)
             elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False):
                 v = root_var(n.recv)
-                if v is not None and v not in inside and v in outer and v.kind != "global":
-                    probs.append((f"a stored function can't change '{v.name}', a variable outside it", n.loc,
-                                  "keep shared state in a Shared"))
+                if v is not None and v not in inside and v in outer and v.kind != "global" and not dry:
+                    self.share_var(v, n.loc, probs)
         self.walk(lam.body, visit)
+        if dry:
+            return probs
+        # a captured variable that changes anywhere is shared, so both sides see the same value
+        mutated = self.mutated_vars()
+        for v in caps:
+            if id(v) in mutated:
+                self.share_var(v, lam.loc, probs)
         lam.captures = caps
         return probs
 
+    def mutated_vars(self):
+        """ids of the local variables that are assigned or changed (mutating method, `mut ref`)."""
+        if getattr(self, "_mutated", None) is not None:
+            return self._mutated
+        out = set()
+
+        def root(t):
+            while isinstance(t, (A.Member, A.Index)):
+                t = t.obj
+            return getattr(t, "var", None) if isinstance(t, A.Name) and getattr(t, "kind", None) in ("var", None) else None
+
+        def visit(n):
+            if isinstance(n, A.Assign):
+                v = root(n.target)
+                if v is not None:
+                    out.add(id(v))
+            elif isinstance(n, A.Name) and getattr(n, "nova_write", False) and getattr(n, "kind", None) == "var":
+                out.add(id(n.var))
+            elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False):
+                v = root(n.recv)
+                if v is not None:
+                    out.add(id(v))
+            elif isinstance(n, A.Arg) and getattr(n, "ref", None) == "mut":
+                v = root(n.value)
+                if v is not None:
+                    out.add(id(v))
+        for d in self.prog.decls:
+            self.walk(d, visit)
+        for f in self.local_fun_list:
+            if f.decl is not None:
+                self.walk(f.decl, visit)
+        self._mutated = out
+        return out
+
+    def share_var(self, v, loc, probs):
+        """Make local `v` a variable shared between its function and closures (Kotlin semantics)."""
+        if getattr(v, "cell", False):
+            return
+        if isinstance(v.ty, RefTy):
+            probs.append((f"'{v.name}' is borrowed, so a stored function can't keep it", loc,
+                          f"make an owned copy first: val {v.name}2 = {v.name}.copy()"))
+            return
+        dn = getattr(v, "decl_node", None)
+        if dn is None and not getattr(v, "fun_param", False):
+            probs.append((f"'{v.name}' can't be shared with a function that keeps it", loc,
+                          f"copy it into a local first: var {v.name}2 = {v.name}"))
+            return
+        if dn is not None and dn.init is None:
+            probs.append((f"'{v.name}' is shared with a function, so it needs a starting value", dn.loc,
+                          f"write `var {v.name} = ...` where it is declared"))
+            return
+        if getattr(v, "fn_closure", None):
+            probs.append((f"'{v.name}' can only be called where it is, so a stored function can't use it", loc, None))
+            return
+        v.cell = True
+
+    def check_thread_captures(self):
+        """A thread (spawn, async, a generator) gets copies of the variables it uses; a variable
+        shared with a closure can't be copied without losing changes, so it's refused."""
+        for lam in getattr(self, "thread_lambdas", []):
+            for v in getattr(lam, "captures", []):
+                if getattr(v, "cell", False):
+                    self.err(f"'{v.name}' is shared with a function, so another thread can't use it", lam.loc,
+                             hint=f"copy it first (`val {v.name}Now = {v.name}`), or keep the shared value in an "
+                                  f"AtomicInt or a Shared, which threads can use")
+
     def finish_lambdas(self):
+        # a local function passes on the shared variables of the local functions it calls
+        changed = True
+        while changed:
+            changed = False
+            for f in self.local_fun_list:
+                for g in getattr(f, "local_calls", []):
+                    for v in getattr(g, "captures", []):
+                        if v not in f.captures:
+                            f.captures.append(v)
+                            changed = True
         for lam in self.expr_lambdas:
             if getattr(lam, "as_closure", False) or getattr(lam, "thread_lambda", False):
                 continue
@@ -5136,6 +5238,9 @@ class Checker:
         return out
 
     def thread_lambda(self, lam, what):
+        if not hasattr(self, "thread_lambdas"):
+            self.thread_lambdas = []
+        self.thread_lambdas.append(lam)
         """Check a lambda that runs on another thread (spawn / async)."""
         outer = self.outer_vars()
         ft = self.lam_arg_value(lam, [], None)

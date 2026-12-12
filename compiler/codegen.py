@@ -794,6 +794,8 @@ class Gen:
         g, ps, r = self.method_sig(f, None, generic=generic)
         for cp in getattr(f, "ctx_params", []) or []:
             ps += (", " if ps else "") + f"{rid(cp.name)}: &{self.rty(cp.ty.inner)}"
+        for v in getattr(f, "captures", None) or []:
+            ps += (", " if ps else "") + f"{self.var_name(v)}: NVar<{self.rty(v.ty)}>"   # shared with the enclosing function
         entry = f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None
         name = "main" if entry else self.fname(f)      # under `nova test` the program's main is an ordinary function
         if "async" in f.modifiers and f.name != "main":
@@ -839,6 +841,11 @@ class Gen:
     def gen_body_inner(self, f: FunInfo, ctx, indent):
         d = f.decl
         pad = "    " * indent
+        for pd in d.params:
+            pv = getattr(pd, "var_info", None)
+            if pv is not None and getattr(pv, "cell", False):
+                n = self.var_name(pv)
+                self.emit(f"{pad}let {n} = NVar::new({n});")
         if isinstance(d.body, A.Block):
             self.gen_block_stmts(d.body, indent)
         else:
@@ -938,7 +945,70 @@ class Gen:
         self.out = saved
         return "{\n" + "\n".join(body) + "\n}"
 
+    SKIP_KEYS = {"ty", "var", "field", "fun", "cls", "loc", "this_ty", "obj_ty", "subject_ty", "decl_ty", "var_info",
+                 "elem_ty", "smart", "resolved", "enum", "subst", "param_tys", "ret_ty", "safe_inner", "fun_ret",
+                 "target_ty", "captures", "key_ty", "outer", "decl_node"}
+
+    def shared_conflicts(self, s):
+        """Shared (closure) variables of object type that this statement both changes and reads:
+        the reads use a copy taken before the statement, so the two never overlap at run time."""
+        writes, reads, write_nodes = {}, {}, set()
+
+        def root(t):
+            while isinstance(t, (A.Member, A.Index)):
+                t = t.obj
+            return t if isinstance(t, A.Name) and getattr(getattr(t, "var", None), "cell", False) else None
+
+        def go(n, top=False):
+            if n is None:
+                return
+            if isinstance(n, list):
+                for x in n:
+                    go(x)
+                return
+            if not isinstance(n, (A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                return
+            if not top and isinstance(n, (A.Block, A.Lambda, A.LocalFun, A.ClassDecl, A.FunDecl)):
+                return
+            if isinstance(n, A.Assign):
+                r = root(n.target)
+                if r is not None:
+                    writes[id(r.var)] = r.var
+                    write_nodes.add(id(r))
+            elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False):
+                r = root(n.recv)
+                if r is not None:
+                    writes[id(r.var)] = r.var
+                    write_nodes.add(id(r))
+            elif isinstance(n, A.Arg) and getattr(n, "ref", None) == "mut":
+                r = root(n.value)
+                if r is not None:
+                    writes[id(r.var)] = r.var
+                    write_nodes.add(id(r))
+            elif isinstance(n, A.Name) and getattr(getattr(n, "var", None), "cell", False) and id(n) not in write_nodes:
+                reads[id(n.var)] = n.var
+            for k, v in vars(n).items():
+                if k not in self.SKIP_KEYS and isinstance(v, (list, A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                    go(v)
+        go(s, top=True)
+        return [v for k, v in writes.items() if k in reads and not is_cheap(v.ty)]
+
     def gen_stmt(self, s, indent):
+        conf = self.shared_conflicts(s) if not isinstance(s, (A.Block, A.LocalFun)) else []
+        saved = getattr(self, "snaps", None)
+        self.snaps = {}
+        if conf:
+            pad = "    " * indent
+            for v in conf:
+                n = self.tmp("snap")
+                self.emit(f"{pad}let {n} = {self.var_name(v)}.get();")
+                self.snaps[id(v)] = n
+        try:
+            return self.gen_stmt_inner(s, indent)
+        finally:
+            self.snaps = saved
+
+    def gen_stmt_inner(self, s, indent):
         pad = "    " * indent
         self.emit(pad + self.marker(s.loc))
         if isinstance(s, A.LocalFun):
@@ -946,6 +1016,18 @@ class Gen:
         if isinstance(s, A.Destructure):
             for part in getattr(s, "parts", []):
                 self.gen_stmt(part, indent)
+            return
+        if isinstance(s, A.VarDecl) and getattr(getattr(s, "var", None), "cell", False) \
+                and not getattr(s, "_celling", False):
+            orig = s.name
+            s._celling = True
+            s.name = "__cell_" + orig
+            try:
+                self.gen_stmt(s, indent)
+            finally:
+                s.name = orig
+                s._celling = False
+            self.emit(f"{pad}let {self.var_name(s.var)} = NVar::new({rid('__cell_' + orig)});")
             return
         if isinstance(s, A.VarDecl):
             t = s.decl_ty
@@ -1161,7 +1243,10 @@ class Gen:
                 self.emit(f"{pad}{lhs} = {val};")
         elif tt is STRING:
             v = self.place(s.value)
-            self.emit(f"{pad}{{ let __v = Str::from(format!(\"{{}}{{}}\", show(&{lhs}), show(&({v})))); {lhs} = __v; }}")
+            cur = lhs
+            if isinstance(tgt, A.Name) and getattr(getattr(tgt, "var", None), "cell", False):
+                cur = f"({self.place(tgt)})"     # read the shared string without holding it for writing
+            self.emit(f"{pad}{{ let __v = Str::from(format!(\"{{}}{{}}\", show(&{cur}), show(&({v})))); {lhs} = __v; }}")
         else:
             val = self.coerce(self.gen(s.value), s.value.ty, tt)
             self.emit(f"{pad}{lhs} {op} {val};")
@@ -1313,6 +1398,12 @@ class Gen:
     def var_code(self, v: VarInfo):
         if v.kind == "global":
             return f"(*{getattr(v, 'rust_name', None) or rid(v.name)})"
+        if getattr(v, "cell", False):
+            return f"(*{self.var_name(v)}.bw())"
+        return getattr(v, "rust_name", None) or rid(v.name)
+
+    def var_name(self, v: VarInfo):
+        """The Rust variable itself (for a shared variable: its NVar handle)."""
         return getattr(v, "rust_name", None) or rid(v.name)
 
     def smart_name(self, sc):
@@ -1325,6 +1416,15 @@ class Gen:
             return self.obj_value(e.obj_info)
         if k == "var" and getattr(e.var, "fn_closure", None):
             return self.var_code(e.var)
+        if k == "var" and getattr(e.var, "cell", False):
+            v = e.var
+            snap = self.snaps.get(id(v)) if getattr(self, "snaps", None) else None
+            if snap is not None:
+                return self.read(snap, v.ty, mode)
+            h = self.var_name(v)
+            if mode == "place" and not is_cheap(v.ty):
+                return f"(*{h}.br())"
+            return f"{h}.get()"
         if k == "var":
             v = e.var
             code = self.var_code(v)
@@ -1902,6 +2002,9 @@ class Gen:
         outer = []
         if stored:
             for v in getattr(e, "captures", []):
+                if getattr(v, "cell", False):
+                    outer.append(f"let {self.var_name(v)} = {self.var_name(v)}.clone();")
+                    continue
                 name = self.var_code(v)
                 if is_copy(v.ty):
                     continue
@@ -2137,6 +2240,8 @@ class Gen:
             for kind, ref in getattr(e, "ctx_args", []) or []:
                 code = rid(ref) if kind == "param" else f"__ctx{ref}"
                 args += (", " if args else "") + code
+            for v in getattr(f, "captures", None) or []:
+                args += (", " if args else "") + f"{self.var_name(v)}.clone()"
             return f"{name}({args})"
         if k == "invoke":
             ft = strip_ref(e.callee.obj.ty)

@@ -1,7 +1,0 @@
-// expect: can only be called here
-class Holder(val f: () -> Unit)
-fun main() {
-    var n = 0
-    val bump = { n += 1 }
-    val h = Holder(bump)
-}

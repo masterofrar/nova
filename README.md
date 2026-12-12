@@ -461,10 +461,34 @@ fun main() {
 }
 ```
 
-A function stored in a property, list or map is shared and can be sent to other threads,
-so it can't change local variables from outside it (use an `AtomicInt` or a `Shared` for
-that state). A lambda that does change a local stays a plain local closure: you can call it
-and pass it to a function, but not store it.
+Lambdas and local functions share the variables they use with the function around them, as
+in Kotlin: a change on either side is seen by the other, and a lambda can keep a variable alive
+after its function returns.
+
+```kotlin
+fun makeCounter(): () -> Int {
+    var count = 0
+    return { count += 1; count }            // keeps `count`; each call adds one
+}
+
+var total = 0
+val add = { x: Int -> total += x }
+add(5); add(3)
+println(total)                              // 8
+
+fun main() {
+    val seen = mutableListOf<String>()
+    fun visit(name: String) { seen.add(name) }   // local functions too
+    visit("a"); visit("b")
+    println(seen)                           // [a, b]
+}
+```
+
+Objects are still values: `val copy = items` makes a copy, even for a shared variable. A
+shared variable can't be used by another thread (`spawn`, `async`, generators); give a thread
+a copy, or use an `AtomicInt` or a `Shared`. Changing a shared list while a loop is reading it
+(`items.forEach { add(it) }` where `add` changes `items`) stops the program with an error
+instead of corrupting the list.
 
 ### Concurrency
 
@@ -906,12 +930,10 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - `select` works on channels only.
 
 - `defer` doesn't run when the program panics (`deinit` does).
-- Lambdas that are stored (in a property, list or map, or returned) keep copies of the
-  local values they use.
 - Open, abstract and overriding properties must be `val`. Overriding properties that hold
   objects return a copy.
-- Local functions can't use the enclosing function's variables (pass them as parameters),
-  and anonymous objects keep copies of the local values they use.
+- Anonymous objects keep copies of the local values they use, and a lambda stored outside
+  a method can't use `this` (copy the values it needs into local `val`s).
 - Not supported: `lateinit`, enum constants with their own bodies, `inner` classes,
   declaration-site variance (`out`/`in` are accepted and ignored), `equals`/`hashCode`
   overrides (data classes get them automatically).
