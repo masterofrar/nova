@@ -11,6 +11,7 @@ from .diagnostics import NovaError, NovaErrors, format_error, register_source, L
 from .parser import parse
 from .checker import Checker
 from .codegen import generate
+from . import targets as T
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
@@ -31,7 +32,12 @@ usage:
   nova check <file.nv> [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
+  nova targets                     list the CPU / OS targets and what this machine can build
   nova version
+
+  --target <name>  with run, build, test, bench or emit-rust: build for another OS or CPU, e.g.
+                   linux-arm64, windows-arm64, macos-arm64, linux-x64, windows-x64, macos-x64,
+                   macos-universal (build only)
 """.format(v=VERSION)
 
 
@@ -44,7 +50,31 @@ def fail(errors):
     sys.exit(1)
 
 
-def front_end(path, lib=False, mode=None):
+def target_error(ex):
+    print(f"error: {ex.msg}", file=sys.stderr)
+    if ex.hint:
+        print(f"hint: {ex.hint}", file=sys.stderr)
+    sys.exit(2)
+
+
+def take_target(argv):
+    """Remove `--target <name>` from argv; return the Target (the host if absent)."""
+    if "--target" not in argv:
+        return T.host(), False
+    i = argv.index("--target")
+    if i + 1 >= len(argv):
+        target_error(T.TargetError("--target needs a name", hint="see `nova targets`"))
+    name = argv[i + 1]
+    del argv[i:i + 2]
+    if name == T.UNIVERSAL:
+        return name, True
+    try:
+        return T.resolve(name), True
+    except T.TargetError as ex:
+        target_error(ex)
+
+
+def front_end(path, lib=False, mode=None, target=None):
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
@@ -56,6 +86,7 @@ def front_end(path, lib=False, mode=None):
     try:
         prog = parse(src, name)
         checker = Checker(prog)
+        checker.target = target or T.host()
         checker.lib_mode = lib
         checker.run_mode = mode
         checker.run()
@@ -201,16 +232,35 @@ def find_cargo():
     sys.exit(1)
 
 
-def cargo_build(path, rust, release=False, quiet=True, lib=False):
+def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     cargo = find_cargo()
-    d, pkg = write_crate(path, rust, release, lib)
+    tgt = tgt or T.host()
+    cross = tgt.triple != T.host().triple
+    extra_env = {}
+    if cross:
+        try:
+            extra_env = T.check_buildable(tgt)
+        except T.TargetError as ex:
+            target_error(ex)
+    d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
     target = os.path.join(BUILD_ROOT, "target")
     cmd = [cargo, "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release:
         cmd.append("--release")
-    env = dict(os.environ, CARGO_TARGET_DIR=target)
+    if cross:
+        cmd += ["--target", tgt.triple]
+    env = dict(os.environ, CARGO_TARGET_DIR=target, **extra_env)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
+        out = p.stdout + p.stderr
+        if cross and re.search(r"linking with .* failed|LNK\d{4}|cannot find -l|undefined reference|ld returned", out):
+            hint = {"windows": "in the Visual Studio Installer, add \"MSVC ARM64 build tools\" (or x64 tools) to C++ Build Tools",
+                    "macos": "install Xcode's command line tools: xcode-select --install",
+                    "linux": f"install the cross C library and linker: sudo apt install {T.APT_PACKAGE.get(tgt.arch, 'gcc-cross')}"}[tgt.os]
+            print(f"error: linking the {tgt.name} program failed\nhint: {hint}", file=sys.stderr)
+            if os.environ.get("NOVA_DEBUG"):
+                sys.stderr.write(out[-4000:])
+            sys.exit(1)
         if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
                                                  r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
             print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
@@ -255,11 +305,40 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False):
             print("nova: the Rust build failed (see above)", file=sys.stderr)
             sys.exit(1)
         fail(errors)
-    outdir = os.path.join(target, "release" if release else "debug")
+    outdir = os.path.join(target, *([tgt.triple] if cross else []), "release" if release else "debug")
     if lib:
         return outdir, pkg
-    exe = os.path.join(outdir, pkg + (".exe" if os.name == "nt" else ""))
+    exe = os.path.join(outdir, pkg + tgt.exe_ext)
     return exe
+
+
+def run_exe(exe, args, tgt):
+    try:
+        prefix, env = T.runner_for(tgt)
+    except T.TargetError as ex:
+        target_error(ex)
+    return subprocess.run(prefix + [exe] + args, env=dict(os.environ, **env)).returncode
+
+
+def build_universal(path, argv):
+    """macos-universal: build for x64 and arm64, then join them with lipo into one file."""
+    if T.host().os != "macos" or not shutil.which("lipo"):
+        target_error(T.TargetError("macos-universal is built on a Mac (it uses Apple's lipo tool)",
+                                   hint="on a Mac: nova build app.nv --target macos-universal; or use the GitHub workflow"))
+    release = "--release" in argv
+    out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.splitext(os.path.basename(path))[0] + "-macos-universal"
+    parts = []
+    for name in ("macos-x64", "macos-arm64"):
+        t = T.resolve(name)
+        checker, _ = front_end(path, target=t)
+        rust = generate_for(checker)
+        parts.append(cargo_build(path, rust, release, tgt=t))
+    p = subprocess.run(["lipo", "-create", "-output", out] + parts, capture_output=True, text=True)
+    if p.returncode != 0:
+        print(p.stderr, file=sys.stderr)
+        return 1
+    print(f"built {out} (x86_64 + arm64)")
+    return 0
 
 
 def generate_for(checker):
@@ -283,6 +362,12 @@ def main(argv=None):
     if cmd in ("version", "--version"):
         print(f"nova {VERSION}")
         return 0
+    if cmd == "targets":
+        print(T.describe_all())
+        return 0
+    tgt, explicit_target = take_target(argv)
+    if tgt == T.UNIVERSAL and cmd != "build":
+        target_error(T.TargetError("macos-universal is only for `nova build`", hint="use macos-arm64 or macos-x64 to run or test"))
     if not argv:
         print(USAGE, file=sys.stderr)
         return 2
@@ -308,38 +393,43 @@ def main(argv=None):
         print("ok: no errors")
         return 0
     if cmd == "emit-rust":
-        checker, _ = front_end(path)
+        checker, _ = front_end(path, target=tgt)
         print(generate(checker))
         return 0
     if cmd == "run":
-        checker, _ = front_end(path)
+        if explicit_target:
+            try:
+                T.runner_for(tgt)          # say early if it can't run here
+            except T.TargetError as ex:
+                target_error(ex)
+        checker, _ = front_end(path, target=tgt)
         rust = generate_for(checker)
-        exe = cargo_build(path, rust, release="--release" in argv)
+        exe = cargo_build(path, rust, release="--release" in argv, tgt=tgt)
         args = [a for a in argv if a != "--release"]
-        p = subprocess.run([exe] + args)
-        return p.returncode
+        return run_exe(exe, args, tgt)
     if cmd in ("test", "bench"):
-        checker, _ = front_end(path, mode=cmd)
+        checker, _ = front_end(path, mode=cmd, target=tgt)
         rust = generate_for(checker)
         runner = "run_tests" if cmd == "test" else "run_benches"
         entries = ", ".join(f'("{f.name}", {checker_fname(f)} as fn())' for f in checker.tests)
         rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n    __nova_init();\n"
                  f'    std::process::exit(nova_rt::{runner}("{os.path.basename(path)}", &[{entries}]));\n}}\n')
-        exe = cargo_build(path, rust, release=(cmd == "bench" or "--release" in argv))
-        p = subprocess.run([exe] + [a for a in argv if a != "--release"])
-        return p.returncode
+        exe = cargo_build(path, rust, release=(cmd == "bench" or "--release" in argv), tgt=tgt)
+        return run_exe(exe, [a for a in argv if a != "--release"], tgt)
+    if cmd == "build" and tgt == T.UNIVERSAL:
+        return build_universal(path, argv)
     if cmd == "build" and "--lib" in argv:
         release = "--release" in argv
-        checker, _ = front_end(path, lib=True)
+        checker, _ = front_end(path, lib=True, target=tgt)
         rust = generate_for(checker)
-        outdir, pkg = cargo_build(path, rust, release, lib=True)
+        outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
         stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
         made = []
         for fn in os.listdir(outdir):
             base, ext = os.path.splitext(fn)
             if base in (pkg, "lib" + pkg) or fn in (pkg + ".dll.lib",):
                 if ext in (".so", ".dylib", ".dll", ".a", ".lib") or fn.endswith(".dll.lib"):
-                    new = fn.replace(pkg, stem)
+                    new = fn.replace(pkg, stem + (f"-{tgt.name}" if explicit_target else ""))
                     shutil.copy2(os.path.join(outdir, fn), new)
                     made.append(new)
         from .cheader import c_header
@@ -354,12 +444,13 @@ def main(argv=None):
         if "-o" in argv:
             i = argv.index("-o")
             out = argv[i + 1]
-        checker, _ = front_end(path)
+        checker, _ = front_end(path, target=tgt)
         rust = generate_for(checker)
-        exe = cargo_build(path, rust, release)
-        out = out or os.path.splitext(os.path.basename(path))[0] + (".exe" if os.name == "nt" else "")
+        exe = cargo_build(path, rust, release, tgt=tgt)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        out = out or stem + (f"-{tgt.name}" if explicit_target else "") + tgt.exe_ext
         shutil.copy2(exe, out)
-        print(f"built {out}")
+        print(f"built {out}" + (f" for {tgt.name} ({tgt.triple})" if explicit_target else ""))
         return 0
     print(f"nova: unknown command '{cmd}'\n\n{USAGE}", file=sys.stderr)
     return 2
