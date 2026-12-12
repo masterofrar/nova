@@ -1,0 +1,57 @@
+fun fibs(): Sequence<Int> = seq {
+    var a = 0
+    var b = 1
+    while (true) {
+        yield(a)
+        val next = a + b
+        a = b
+        b = next
+    }
+}
+
+fun main() {
+    println(fibs().take(10).toList())
+    println(fibs().filter { it % 2 == 0 }.drop(1).first())
+
+    // strictly lazy: each step runs only when the next value is asked for
+    val noisy = seq {
+        println("  making 1")
+        yield(1)
+        println("  making 2")
+        yield(2)
+        println("  making 3")
+        yield(3)
+    }
+    for (x in noisy.take(2)) println("got $x")
+
+    val words = listOf("apple", "banana", "cherry", "avocado", "blueberry")
+    val q = words.asSequence()
+        .filter { it.startsWith("a") || it.startsWith("b") }
+        .map { it.uppercase() }
+    println(q.toList())
+    println(q.count())
+    println((1..1000000000).asSequence().map { it * it }.filter { it % 7 == 0 }.take(3).toList())
+    println(generateSequence(1) { if (it < 1000) it * 3 else null }.toList())
+    println(sequenceOf(3, 1, 3, 2, 1).distinct().toList())
+    println((1..10).asSequence().chunked(4).toList())
+    println((1..5).asSequence().sum())
+    println("nova".asSequence().joinToString("-"))
+
+    val nested = seq {
+        yieldAll(listOf(1, 2))
+        yieldAll(1..3)
+        yieldAll(fibs().take(3))
+        yield(99)
+    }
+    println(nested.toList())
+
+    val failing = seq {
+        yield(1)
+        if (true) panic("generator broke")
+        yield(2)
+    }
+    println(failing.first())
+    var count = 0
+    for (i in 1..50) count += fibs().take(5).count()
+    println(count)
+}

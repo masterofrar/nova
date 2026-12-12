@@ -56,7 +56,7 @@ class FunCtx:
 BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
-                "floor", "ceil", "pow", "spawn", "async", "taskScope", "parFor", "sleep", "cpuCount",
+                "floor", "ceil", "pow", "spawn", "async", "seq", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
                 "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with", "StringBuilder",
                 "compareBy", "compareByDescending", "Rc", "Weak", "SharedRw", "AtomicBool"}
@@ -204,7 +204,7 @@ class Checker:
             if isinstance(d, A.FunDecl):
                 f = self.declare_fun(d, None)
                 if d.receiver:
-                    key = self.type_key(f.receiver)
+                    key = self.type_key(f.receiver, True)
                     self.exts[(key, ("__prop_" if getattr(d, "ext_prop", False) else "") + d.name)] = f
                 else:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
@@ -320,12 +320,15 @@ class Checker:
                 add(m)
         return out
 
-    def type_key(self, t):
+    def type_key(self, t, exact=False):
+        """Extension-table key. With exact, a concrete instantiation (Sequence<Int>) gets its own key."""
         t = strip_ref(t)
         if isinstance(t, NullableTy):
             t = t.inner
         if isinstance(t, Prim):
             return t.name
+        if exact and isinstance(t, ClassTy) and t.args and not any(self.has_tvar(a) for a in t.args):
+            return t.info.name + "_" + "_".join(self.type_key(a, True) for a in t.args)
         if isinstance(t, (ClassTy, EnumTy, UnionTy)):
             return t.info.name
         if isinstance(t, ListTy):
@@ -333,6 +336,23 @@ class Checker:
         if isinstance(t, MapTy):
             return "Map"
         return str(t)
+
+    def has_tvar(self, t):
+        t = strip_ref(t)
+        if isinstance(t, TVar):
+            return True
+        if isinstance(t, NullableTy):
+            return self.has_tvar(t.inner)
+        if isinstance(t, ListTy):
+            return self.has_tvar(t.elem)
+        if isinstance(t, MapTy):
+            return self.has_tvar(t.k) or self.has_tvar(t.v)
+        if isinstance(t, ClassTy):
+            return any(self.has_tvar(a) for a in t.args)
+        return False
+
+    def find_ext(self, bt, name):
+        return self.exts.get((self.type_key(bt, True), name)) or self.exts.get((self.type_key(bt), name))
 
     def cur_tvars(self):
         tv = {}
@@ -1447,8 +1467,53 @@ class Checker:
             self.ctx.loops -= 1
         elif isinstance(s, A.For):
             self.check_for(s)
+        elif isinstance(s, A.Yield):
+            self.check_yield(s)
         else:
             self.err("unsupported statement", s.loc)
+
+    def seq_ty(self, elem):
+        info = self.classes.get("Sequence")
+        return ClassTy(info, [elem]) if info else ERROR
+
+    def is_seq(self, t):
+        t = strip_ref(t)
+        return isinstance(t, ClassTy) and getattr(t.info, "native", None) == "NSeq"
+
+    def check_yield(self, s):
+        stack = getattr(self, "seq_stack", [])
+        if not stack:
+            self.err(f"`{'yieldAll' if s.all else 'yield'}` can only be used inside seq {{ ... }}", s.loc)
+            self.check_expr(s.value)
+            return
+        frame = stack[-1]
+        want = frame["elem"]
+        if s.all:
+            t = strip_ref(self.check_expr(s.value))
+            if self.is_seq(t):
+                et, s.all_kind = t.args[0], "seq"
+            elif isinstance(t, ListTy):
+                et, s.all_kind = t.elem, "list"
+            elif t is RANGE:
+                et, s.all_kind = INT, "range"
+            else:
+                if t is not ERROR:
+                    self.err(f"yieldAll needs a list, range or sequence, not {t}", s.value.loc)
+                return
+            if want is None:
+                frame["elem"] = et
+            elif not self.assignable(et, want):
+                self.err(f"this seq yields {want} values, not {et}", s.value.loc)
+            s.elem_ty = frame["elem"]
+            return
+        t = self.check_expr(s.value, want)
+        if want is None:
+            frame["elem"] = self.widen(strip_ref(t) if is_cheap(strip_ref(t)) else t, s.value)
+            if isinstance(frame["elem"], RefTy):
+                frame["elem"] = frame["elem"].inner
+        else:
+            self.expect_assignable(s.value, want)
+        frame["yields"].append(s)
 
     def check_var_decl(self, s: A.VarDecl, top=False):
         dt = self.rt(s.type) if s.type else None
@@ -1872,6 +1937,9 @@ class Checker:
         elif it is STRING:
             elem = CHAR
             s.iter_kind = "string"
+        elif self.is_seq(it):
+            elem = it.args[0]
+            s.iter_kind = "sequence"
         elif isinstance(it, ConcTy) and it.kind == "Channel":
             elem = it.inner
             s.iter_kind = "channel"
@@ -3537,7 +3605,7 @@ class Checker:
             return INT
         if bt is ERROR:
             return ERROR
-        ext = self.exts.get((self.type_key(bt), "__prop_" + name))
+        ext = self.find_ext(bt, "__prop_" + name)
         if ext is not None:
             e.kind = "ext_prop"
             e.fun = ext
@@ -3914,8 +3982,7 @@ class Checker:
         if isinstance(bt, EnumTy) and name in bt.info.methods:
             e.kind = "enum_method"
             return self.call_method(e, bt.info.methods[name], bt, implicit=True)
-        key = self.type_key(bt)
-        ext = self.exts.get((key, name))
+        ext = self.find_ext(bt, name)
         if ext is not None:
             e.kind = "ext"
             e.fun = ext
@@ -4466,6 +4533,34 @@ class Checker:
                 if len(args) == 2:
                     arg(1)
             return UNIT
+        if name == "seq":
+            if not nargs(1):
+                return ERROR
+            lam = args[0].value
+            if not isinstance(lam, A.Lambda) or lam.params:
+                self.err("write seq { ... yield value ... }", lam.loc)
+                return ERROR
+            elem = None
+            if e.type_args:
+                elem = self.rt(e.type_args[0])
+            elif self.is_seq(expected):
+                elem = strip_ref(expected).args[0]
+            if not hasattr(self, "seq_stack"):
+                self.seq_stack = []
+            frame = {"elem": elem, "yields": []}
+            self.seq_stack.append(frame)
+            try:
+                self.thread_lambda(lam, "seq { }")
+            finally:
+                self.seq_stack.pop()
+            if frame["elem"] is None:
+                self.err("this seq never yields, so its element type is unknown", e.loc,
+                         hint="yield a value, or give the type: seq<Int> { ... }")
+                frame["elem"] = ERROR
+            for y in frame["yields"]:
+                y.elem_ty = frame["elem"]
+            e.seq_elem = frame["elem"]
+            return self.seq_ty(frame["elem"])
         if name in ("spawn", "async"):
             if not nargs(1):
                 return ERROR
@@ -4820,6 +4915,8 @@ class Checker:
         if name == "toString":
             want(0)
             return STRING
+        if name == "asSequence" and n == 0 and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
+            return self.seq_ty(bt.elem if isinstance(bt, ListTy) else (INT if bt is RANGE else CHAR))
         if name == "copy" and n == 0 and bt is not ERROR:
             return bt
         if bt is SBUILDER:

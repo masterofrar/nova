@@ -1,0 +1,11 @@
+// expect-runtime: generator broke at item 3
+fun main() {
+    val items = seq {
+        for (i in 1..5) {
+            if (i == 3) panic("generator broke at item $i")
+            yield(i)
+        }
+    }
+    println(items.take(2).toList())
+    println(items.toList())
+}

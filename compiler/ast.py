@@ -75,6 +75,12 @@ class FunRef(Expr):
 
 
 @dataclass(eq=False)
+class Yield(Stmt if False else Node):
+    value: object                   # Expr
+    all: bool = False               # yieldAll(xs)
+
+
+@dataclass(eq=False)
 class ClassLit(Expr):
     type: object                    # TypeRef: Point::class, T::class
 

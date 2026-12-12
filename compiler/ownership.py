@@ -102,6 +102,8 @@ class Ownership:
                 self.stmt(part, st)
         elif isinstance(s, A.ExprStmt):
             self.expr(s.expr, st, move=False)
+        elif isinstance(s, A.Yield):
+            self.expr(s.value, st, move=not s.all)
         elif isinstance(s, A.Assign):
             self.expr(s.value, st, move=True)
             t = s.target

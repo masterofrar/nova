@@ -695,6 +695,12 @@ class Parser:
             return self.parse_var_decl()
         if t.is_kw("fun"):
             return A.LocalFun(t.loc, self.parse_fun(set()))
+        if t.kind == "IDENT" and t.value in ("yield", "yieldAll"):
+            nt = self.peek(1)
+            if not (nt.kind in ("NEWLINE", "EOF") or nt.is_sym("=") or nt.is_sym(".") or nt.is_sym("}")
+                    or nt.is_sym("+=") or nt.is_sym("-=")):
+                self.next()
+                return A.Yield(t.loc, self.parse_expr(), t.value == "yieldAll")
         if t.kind == "IDENT" and t.value == "defer" and (self.peek(1).is_sym("{")):
             self.next()
             return A.Defer(t.loc, self.parse_block())

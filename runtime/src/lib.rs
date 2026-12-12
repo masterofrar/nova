@@ -24,6 +24,8 @@ pub mod stdnet;
 pub use stdnet::*;
 pub mod reflect;
 pub use reflect::*;
+pub mod seq;
+pub use seq::*;
 #[cfg(feature = "sqlite")]
 pub mod stdsqlite;
 #[cfg(feature = "sqlite")]

@@ -1,0 +1,11 @@
+// expect: `yield` can only be used inside seq { ... }
+// expect: this seq never yields, so its element type is unknown
+// expect: this seq yields Int values, not String
+fun main() {
+    yield(1)
+    val empty = seq { println("nothing") }
+    val mixed = seq {
+        yield(1)
+        yieldAll(listOf("a"))
+    }
+}

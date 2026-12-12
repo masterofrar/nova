@@ -189,6 +189,8 @@ class Gen:
             k = {"Task": "Task", "Thread": "Task", "Rc": "NRc", "Weak": "NWeak"}.get(t.kind, t.kind)
             return f"{k}<{self.rty(t.inner)}>"
         if isinstance(t, ClassTy) and getattr(t.info, "native", None):
+            if t.args:
+                return f"{t.info.native}<{', '.join(self.rty(a) for a in t.args)}>"
             return t.info.native
         if isinstance(t, ClassTy):
             info = t.info
@@ -783,7 +785,7 @@ class Gen:
             rt = strip_ref(f.receiver)
             this_p = f"this: &mut {self.rty(rt)}" if f.is_mut else f"this: &{self.rty(rt)}"
             g, ps, r = self.method_sig(f, None, this_param=this_p, generic=generic)
-            key = self.c.type_key(rt)
+            key = self.c.type_key(rt, True)
             self.emit(self.marker(d.loc))
             self.emit(f"pub fn ext_{key}_{f.name}{g}({ps}){r} {{")
             self.gen_body(f, Ctx(cls=rt.info if isinstance(rt, ClassTy) else None, ret=f.ret), indent=1)
@@ -960,6 +962,15 @@ class Gen:
                 self.emit(f"{pad}let mut {name} = {code};")
             else:
                 self.emit(f"{pad}let mut {name}: {self.rty(t)} = {self.coerce(code, s.init.ty, t)};")
+        elif isinstance(s, A.Yield):
+            t = self.rty(s.elem_ty)
+            if s.all:
+                k = getattr(s, "all_kind", "list")
+                src = {"list": f"({self.place(s.value)}).iter().cloned()", "range": f"({self.gen(s.value)})",
+                       "seq": f"({self.place(s.value)}).iter()"}[k]
+                self.emit(f"{pad}for __v in {src} {{ seq_yield::<{t}>(__v); }}")
+            else:
+                self.emit(f"{pad}seq_yield::<{t}>({self.coerce(self.gen(s.value), s.value.ty, s.elem_ty)});")
         elif isinstance(s, A.ExprStmt):
             e = s.expr
             if isinstance(e, A.IfExpr):
@@ -1035,6 +1046,8 @@ class Gen:
         elif s.iter_kind == "string":
             it = f"({self.place(s.iterable)}).as_str().chars().collect::<Vec<char>>()"
         elif s.iter_kind == "channel":
+            it = f"({self.place(s.iterable)}).iter()"
+        elif s.iter_kind == "sequence":
             it = f"({self.place(s.iterable)}).iter()"
         else:
             src = self.place(s.iterable)
@@ -1369,7 +1382,7 @@ class Gen:
             return e.code
         if k == "ext_prop":
             f = e.fun
-            key = self.c.type_key(strip_ref(f.receiver))
+            key = self.c.type_key(strip_ref(f.receiver), True)
             rc = self.place(e.obj) if isinstance(e.obj.ty, RefTy) else f"&({self.place(e.obj)})"
             return f"ext_{key}_{f.name}({rc})"
         if k == "enum_case":
@@ -2148,7 +2161,7 @@ class Gen:
             return f"{owner.name}__{m.name}{self.turbofish(owner, self.ctx.cls)}(this{', ' if args else ''}{args})"
         if k == "ext":
             f = e.fun
-            key = self.c.type_key(strip_ref(f.receiver))
+            key = self.c.type_key(strip_ref(f.receiver), True)
             if getattr(e.callee, "safe", False):
                 return self.safe_call(e, lambda recv: f"ext_{key}_{f.name}({recv}{', ' if e.resolved else ''}{self.gen_args(e.resolved)})", as_ref=True)
             recv = e.recv
@@ -2302,6 +2315,11 @@ class Gen:
         if name == "assert":
             msg = f"show(&({self.place(args[1].value)}))" if len(args) == 2 else '"assertion failed"'
             return f"if !({self.gen(args[0].value)}) {{ panic!(\"{{}}\", {msg}); }}"
+        if name == "seq":
+            lam = e.args[0].value
+            clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
+            code = f"NSeq::<{self.rty(e.seq_elem)}>::generate(NFn(::std::sync::Arc::new({self.g_Lambda(lam, 'value', None, move=True)})))"
+            return f"{{ {clones} {code} }}" if clones else code
         if name in ("spawn", "async"):
             lam = e.args[0].value
             clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
@@ -2465,6 +2483,12 @@ class Gen:
 
     def builtin_method(self, e, recv_override, bt):
         name = e.builtin
+        if name == "asSequence" and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
+            if bt is RANGE:
+                return f"seq_from_range({self.gen(e.recv)})"
+            if bt is STRING:
+                return f"seq_from_str(({self.place(e.recv)}).clone())"
+            return f"NSeq::from_vec(({self.place(e.recv)}).to_vec())"
         if name in ("scope_apply", "scope_run"):
             return self.scope_fn(e)
         if bt is SBUILDER:

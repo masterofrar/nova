@@ -1,0 +1,47 @@
+// std.seq: lazy sequences. Each step runs only when the next element is needed, so sequences
+// can be infinite: generateSequence(1) { it * 2 }.take(10).toList()
+
+@native("NSeq")
+class Sequence<T> {
+    fun <R> map(transform: (T) -> R): Sequence<R>
+    fun <R> mapIndexed(transform: (Int, T) -> R): Sequence<R>
+    fun <R> mapNotNull(transform: (T) -> R?): Sequence<R>
+    fun <R> flatMap(transform: (T) -> Sequence<R>): Sequence<R>
+    fun filter(predicate: (T) -> Bool): Sequence<T>
+    fun filterNot(predicate: (T) -> Bool): Sequence<T>
+    fun take(n: Int): Sequence<T>
+    fun drop(n: Int): Sequence<T>
+    fun takeWhile(predicate: (T) -> Bool): Sequence<T>
+    fun dropWhile(predicate: (T) -> Bool): Sequence<T>
+    fun onEach(action: (T) -> Unit): Sequence<T>
+    fun distinct(): Sequence<T>
+    fun chunked(size: Int): Sequence<List<T>>
+    operator fun plus(other: Sequence<T>): Sequence<T>
+
+    fun toList(): List<T>
+    fun toSet(): Set<T>
+    fun forEach(action: (T) -> Unit)
+    fun count(): Int
+    @native("countWhere") fun count(predicate: (T) -> Bool): Int
+    fun first(): T
+    fun firstOrNull(): T?
+    fun last(): T
+    fun lastOrNull(): T?
+    fun elementAtOrNull(index: Int): T?
+    fun find(predicate: (T) -> Bool): T?
+    fun any(predicate: (T) -> Bool): Bool
+    fun all(predicate: (T) -> Bool): Bool
+    fun none(predicate: (T) -> Bool): Bool
+    fun sumOf(selector: (T) -> Int): Int
+    fun sumOfFloat(selector: (T) -> Float): Float
+    fun <R> fold(initial: R, operation: (R, T) -> R): R
+    fun joinToString(separator: String = ", "): String
+}
+
+@native("seq_of") fun <T> sequenceOf(vararg items: T): Sequence<T>
+@native("seq_empty") fun <T> emptySequence(): Sequence<T>
+@native("seq_generate") fun <T> generateSequence(seed: T, next: (T) -> T?): Sequence<T>
+@native("seq_generate_fn") fun <T> generateSequence(next: () -> T?): Sequence<T>
+
+fun Sequence<Int>.sum(): Int = sumOf { it }
+fun Sequence<Float>.sum(): Float = sumOfFloat { it }

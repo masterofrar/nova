@@ -250,6 +250,8 @@ class Borrows:
                 self.stmt(part)
         elif isinstance(s, A.ExprStmt):
             self.expr(s.expr)
+        elif isinstance(s, A.Yield):
+            self.expr(s.value)
         elif isinstance(s, A.Assign):
             self.expr(s.value)
             t = s.target
