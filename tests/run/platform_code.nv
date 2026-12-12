@@ -1,0 +1,44 @@
+// Platform-specific code that prints the same thing on every OS and CPU
+expect fun configDir(): String
+
+@platform(Windows)
+actual fun configDir(): String = (Os.env("APPDATA") ?: "C:\\") + "\\nova"
+
+@platform(Linux, MacOS)
+actual fun configDir(): String = (Os.env("HOME") ?: "/tmp") + "/.config/nova"
+
+@arch(Arm64)
+fun vectorUnit(): String = "NEON"
+
+@arch(X86_64)
+fun vectorUnit(): String = "SSE"
+
+@arch(RiscV64, Arm32, X86)
+fun vectorUnit(): String = "scalar"
+
+@platform(Windows)
+fun pathSep(): String = "\\"
+
+@platform(Linux, MacOS)
+fun pathSep(): String = "/"
+
+fun main() {
+    val osName = when (os) {
+        Windows -> "Windows"
+        MacOS -> "MacOS"
+        Linux -> "Linux"
+    }
+    println(osName == Platform.osName())
+    val unit = when (arch) {
+        Arm64 -> "NEON"
+        X86_64 -> "SSE"
+        else -> "scalar"
+    }
+    println(unit == vectorUnit())
+    println(pathSep() == Path.separator())
+    println(configDir().endsWith("nova"))
+    when (os) {
+        Windows -> println(Platform.family() == "windows")
+        else -> println(Platform.family() == "unix")
+    }
+}

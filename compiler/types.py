@@ -186,9 +186,10 @@ ATOMIC = Prim("AtomicInt")
 INT8, INT16, INT32 = Prim("Int8"), Prim("Int16"), Prim("Int32")
 UINT8, UINT16, UINT32, UINT64 = Prim("UInt8"), Prim("UInt16"), Prim("UInt32"), Prim("UInt64")
 FLOAT32 = Prim("Float32")
+SIZE = Prim("Size")     # the only pointer-width number: 64 bits on x86-64 and ARM64, 32 on 32-bit CPUs
 CSTR = Prim("CStr")
 CNUMS = {INT8: "i8", INT16: "i16", INT32: "i32", UINT8: "u8", UINT16: "u16", UINT32: "u32", UINT64: "u64",
-         FLOAT32: "f32"}
+         SIZE: "usize", FLOAT32: "f32"}
 CINTS = {t for t in CNUMS if t is not FLOAT32}
 
 
@@ -497,4 +498,4 @@ def common_ancestor(a: ClassInfo, b: ClassInfo):
 
 PRIMS.update({"Int8": INT8, "Int16": INT16, "Int32": INT32, "Int64": INT, "UInt8": UINT8, "UInt16": UINT16,
               "UInt32": UINT32, "UInt64": UINT64, "Float32": FLOAT32, "Float64": FLOAT, "Byte": INT8,
-              "Short": INT16, "UByte": UINT8, "UShort": UINT16, "UInt": UINT32, "ULong": UINT64, "CStr": CSTR})
+              "Short": INT16, "UByte": UINT8, "UShort": UINT16, "UInt": UINT32, "ULong": UINT64, "CStr": CSTR, "Size": SIZE})

@@ -1,0 +1,74 @@
+@targetFeature("avx2", "fma")
+fun dotAvx(a: ref List<Float32>, b: ref List<Float32>): Float32 {
+    var acc = Float32x8.splat(0.0.toFloat32())
+    var i = 0
+    while (i + 8 <= a.size) {
+        acc = Float32x8.load(a, i).mulAdd(Float32x8.load(b, i), acc)
+        i += 8
+    }
+    var total = acc.sum()
+    while (i < a.size) { total += a[i] * b[i]; i += 1 }
+    return total
+}
+
+fun dotPortable(a: ref List<Float32>, b: ref List<Float32>): Float32 {
+    var acc = Float32x4.splat(0.0.toFloat32())
+    var i = 0
+    while (i + 4 <= a.size) {
+        acc = acc + Float32x4.load(a, i) * Float32x4.load(b, i)
+        i += 4
+    }
+    var total = acc.sum()
+    while (i < a.size) { total += a[i] * b[i]; i += 1 }
+    return total
+}
+
+fun dot(a: ref List<Float32>, b: ref List<Float32>): Float32 =
+    if (Cpu.has("avx2") && Cpu.has("fma")) unsafe { dotAvx(ref a, ref b) } else dotPortable(ref a, ref b)
+
+fun main() {
+    val v = Float64x4.of(1.0, 2.0, 3.0, 4.0)
+    val w = Float64x4.splat(0.5)
+    println(v + w)
+    println((v * w).sum())
+    println(v.dot(v))
+    println(Float64x4.of(9.0, 16.0, 25.0, 36.0).sqrt())
+    println(Int32x8.of(1.toInt32(), 2.toInt32(), 3.toInt32(), 4.toInt32(), 5.toInt32(), 6.toInt32(), 7.toInt32(), 8.toInt32()).maxLane())
+    val xs = mutableListOf<Float32>()
+    val ys = mutableListOf<Float32>()
+    for (i in 0 until 1003) { xs.add((i % 7).toFloat32()); ys.add(2.0.toFloat32()) }
+    println(dot(ref xs, ref ys) == dotPortable(ref xs, ref ys))
+    println(dotPortable(ref xs, ref ys))
+    var out = mutableListOf(0.0, 0.0, 0.0, 0.0, 0.0)
+    (v * v).store(mut ref out, 1)
+    println(out)
+    println(Simd.dot([1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 1.0, 1.0, 1.0, 1.0]))
+    println(Float32x8.lanes())
+
+    val bytes = mutableListOf<UInt8>()
+    Bytes.writeInt32(mut ref bytes, 305419896, ByteOrder.BigEndian)
+    Bytes.writeInt32(mut ref bytes, 305419896, ByteOrder.LittleEndian)
+    Bytes.writeFloat64(mut ref bytes, 2.5, ByteOrder.BigEndian)
+    println(Hex.encode(bytes))
+    println("${bytes.readInt32(0, ByteOrder.BigEndian)} ${bytes.readInt32(4, ByteOrder.LittleEndian)} ${bytes.readFloat64(8, ByteOrder.BigEndian)}")
+    println(bytes.readInt32(0, ByteOrder.LittleEndian) == 2018915346)
+    println(Platform.pointerBits() == 64 && Platform.isLittleEndian())
+    val osName = when (os) {
+        Windows -> "Windows"
+        MacOS -> "MacOS"
+        Linux -> "Linux"
+    }
+    val archName = when (arch) {
+        X86_64 -> "X86_64"
+        Arm64 -> "Arm64"
+        else -> "?"
+    }
+    println(Platform.osName() == osName && Platform.archName() == archName)
+    println(Platform.target().startsWith(Platform.os()))
+    val baseline = when (arch) {
+        Arm64 -> "neon"
+        else -> "sse2"
+    }
+    println(Cpu.has(baseline))
+    println(Cpu.count() > 0)
+}

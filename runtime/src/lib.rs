@@ -28,6 +28,8 @@ pub mod seq;
 pub use seq::*;
 pub mod template;
 pub use template::*;
+pub mod platform;
+pub use platform::*;
 #[cfg(feature = "sqlite")]
 pub mod stdsqlite;
 #[cfg(feature = "sqlite")]
@@ -128,7 +130,7 @@ pub fn show<T: Show + ?Sized>(v: &T) -> String { v.show() }
 
 impl Show for i64 { fn show(&self) -> String { self.to_string() } }
 macro_rules! show_num { ($($t:ty),*) => { $(impl Show for $t { fn show(&self) -> String { self.to_string() } })* } }
-show_num!(i8, i16, u16, u32, u64);
+show_num!(i8, i16, u16, u32, u64, usize);
 impl Show for f32 { fn show(&self) -> String { (*self as f64).show() } }
 impl Show for i32 { fn show(&self) -> String { self.to_string() } }
 impl Show for u8 { fn show(&self) -> String { self.to_string() } }

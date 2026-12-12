@@ -573,6 +573,30 @@ class Checker:
                              f"Ptr<T> or a @repr(C) class", d.loc)
             if ret is not None and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
                 self.err(f"an exported function can't return a {ret} to C", d.loc)
+        tf = [a for n, a in (getattr(d, "annotations", None) or []) if n == "targetFeature"]
+        f.target_features = []
+        if tf:
+            feats = []
+            for args in tf:
+                for a in args:
+                    if isinstance(a.value, A.StrLit):
+                        feats += [x.strip() for x in a.value.value.split(",") if x.strip()]
+                    else:
+                        self.err('write the feature names as text: @targetFeature("avx2")', d.loc)
+            bad = [x for x in feats if x not in TG.X86_FEATURES | TG.ARM_FEATURES]
+            if bad:
+                self.err(f"unknown CPU feature '{bad[0]}'", d.loc,
+                         hint="x86-64: " + ", ".join(sorted(TG.X86_FEATURES)) + "; ARM64: " + ", ".join(sorted(TG.ARM_FEATURES)))
+            fams = {"x86_64" if x in TG.X86_FEATURES and x not in TG.ARM_FEATURES else
+                    "aarch64" if x in TG.ARM_FEATURES and x not in TG.X86_FEATURES else "both" for x in feats}
+            fams.discard("both")
+            if len(fams) > 1:
+                self.err("one @targetFeature can't mix x86-64 and ARM64 features; write a function for each "
+                         "(with @arch(X86_64) / @arch(Arm64), or check Cpu.has(...) before calling)", d.loc)
+            if owner is not None or d.receiver is not None or "async" in f.modifiers:
+                self.err("@targetFeature goes on top-level functions", d.loc)
+            f.target_features = feats
+            f.feature_family = next(iter(fams), self.target.arch)
         cps = getattr(d, "context_params", None)
         f.ctx_params = []
         if cps:
@@ -1747,7 +1771,7 @@ class Checker:
             op = s.op[0]
             if base is STRING and op == "+":
                 pass
-            elif base in (INT, FLOAT):
+            elif base in (INT, FLOAT) or base in CNUMS:
                 self.expect_assignable(s.value, base)
             elif base is not ERROR:
                 self.err(f"'{s.op}' needs a number, not {base}", s.loc)
@@ -2564,7 +2588,7 @@ class Checker:
 
     NUM_CONV = {"toInt8": INT8, "toByte": INT8, "toInt16": INT16, "toShort": INT16, "toInt32": INT32,
                 "toUInt8": UINT8, "toUByte": UINT8, "toUInt16": UINT16, "toUInt32": UINT32, "toUInt": UINT32,
-                "toUInt64": UINT64, "toULong": UINT64, "toFloat32": FLOAT32, "toInt64": INT, "toLong": INT,
+                "toUInt64": UINT64, "toULong": UINT64, "toSize": SIZE, "toFloat32": FLOAT32, "toInt64": INT, "toLong": INT,
                 "toInt": INT, "toFloat": FLOAT, "toDouble": FLOAT, "toFloat64": FLOAT}
 
     FFI_OK = None
@@ -2581,10 +2605,10 @@ class Checker:
             return True
         return False
 
-    def need_unsafe(self, what, loc):
+    def need_unsafe(self, what, loc, hint=None):
         if not getattr(self.ctx, "unsafe", False):
             self.err(f"{what} is unsafe; put it inside `unsafe {{ }}` or an `unsafe fun`", loc,
-                     hint="unsafe code can break memory safety, so Nova makes you mark it")
+                     hint=hint or "unsafe code can break memory safety, so Nova makes you mark it")
 
     def x_UnsafeBlock(self, e, expected, stmt):
         saved = getattr(self.ctx, "unsafe", False)
@@ -4300,6 +4324,10 @@ class Checker:
             self.used_features.add(feat)
 
     def call_fun_inner(self, e, f: FunInfo, expected):
+        if getattr(f, "target_features", None):
+            feats = ", ".join(f.target_features)
+            self.need_unsafe(f"calling '{f.name}', which uses the CPU features {feats},", e.loc,
+                             hint=f'check the CPU first: if (Cpu.has("{f.target_features[0]}")) unsafe {{ {f.name}(...) }} else ...')
         if getattr(f, "is_extern", False):
             self.need_unsafe(f"calling the C function '{f.name}'", e.loc)
         elif "unsafe" in f.modifiers:

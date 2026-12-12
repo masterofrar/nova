@@ -1,0 +1,237 @@
+// std.platform: facts about the target, CPU feature checks, explicit byte order, and SIMD vectors.
+
+@native("NPlatform")
+object Platform {
+    fun os(): String              // "linux", "windows" or "macos"
+    fun arch(): String            // "x86_64" or "aarch64"
+    fun osName(): String          // Linux, Windows, MacOS (the names `when (os)` uses)
+    fun archName(): String        // X86_64, Arm64 (the names `when (arch)` uses)
+    fun target(): String          // the --target it was built for, e.g. linux-arm64
+    fun family(): String          // "unix" or "windows"
+    fun pointerBits(): Int
+    fun isLittleEndian(): Bool
+    fun lineSeparator(): String
+    fun exeSuffix(): String
+}
+
+@native("NCpu")
+object Cpu {
+    fun has(feature: String): Bool          // runtime check, e.g. Cpu.has("avx2"), Cpu.has("neon")
+    fun features(): List<String>
+    fun knownFeatures(): List<String>
+    fun count(): Int
+    fun simdWidthBits(): Int
+}
+
+@native("NByteOrder")
+class ByteOrder {
+    fun isBig(): Bool
+    companion {
+        @native("big") fun bigEndian(): ByteOrder
+        @native("little") fun littleEndian(): ByteOrder
+        @native("native") fun nativeOrder(): ByteOrder
+        val BigEndian: ByteOrder = ByteOrder.bigEndian()
+        val LittleEndian: ByteOrder = ByteOrder.littleEndian()
+    }
+}
+
+/// Reading and writing numbers in binary data with an explicit byte order (portable across CPUs).
+@native("NBytes")
+object Bytes {
+    fun readInt16(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int
+    fun readUInt16(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int
+    fun readInt32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int
+    fun readUInt32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int
+    fun readInt64(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Int
+    fun readFloat32(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Float
+    fun readFloat64(bytes: ref List<UInt8>, offset: Int, order: ByteOrder): Float
+    fun writeInt16(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)
+    fun writeUInt16(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)
+    fun writeInt32(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)
+    fun writeUInt32(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)
+    fun writeInt64(bytes: mut ref List<UInt8>, value: Int, order: ByteOrder)
+    fun writeFloat32(bytes: mut ref List<UInt8>, value: Float, order: ByteOrder)
+    fun writeFloat64(bytes: mut ref List<UInt8>, value: Float, order: ByteOrder)
+}
+
+fun List<UInt8>.readInt16(offset: Int, order: ByteOrder): Int = Bytes.readInt16(this, offset, order)
+fun List<UInt8>.readUInt16(offset: Int, order: ByteOrder): Int = Bytes.readUInt16(this, offset, order)
+fun List<UInt8>.readInt32(offset: Int, order: ByteOrder): Int = Bytes.readInt32(this, offset, order)
+fun List<UInt8>.readUInt32(offset: Int, order: ByteOrder): Int = Bytes.readUInt32(this, offset, order)
+fun List<UInt8>.readInt64(offset: Int, order: ByteOrder): Int = Bytes.readInt64(this, offset, order)
+fun List<UInt8>.readFloat32(offset: Int, order: ByteOrder): Float = Bytes.readFloat32(this, offset, order)
+fun List<UInt8>.readFloat64(offset: Int, order: ByteOrder): Float = Bytes.readFloat64(this, offset, order)
+
+// SIMD vectors: N lanes processed together. They compile to SSE/AVX on x86-64 and NEON on ARM64.
+
+@native("NF32x4")
+class Float32x4 {
+    fun get(lane: Int): Float32
+    fun with(lane: Int, value: Float32): Float32x4
+    operator fun plus(other: Float32x4): Float32x4
+    operator fun minus(other: Float32x4): Float32x4
+    operator fun times(other: Float32x4): Float32x4
+    operator fun div(other: Float32x4): Float32x4
+    operator fun unaryMinus(): Float32x4
+    fun mulAdd(b: Float32x4, c: Float32x4): Float32x4
+    fun min(other: Float32x4): Float32x4
+    fun max(other: Float32x4): Float32x4
+    fun abs(): Float32x4
+    fun sqrt(): Float32x4
+    fun sum(): Float32
+    fun dot(other: Float32x4): Float32
+    fun minLane(): Float32
+    fun maxLane(): Float32
+    fun store(list: mut ref List<Float32>, offset: Int)
+    fun toList(): List<Float32>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Float32): Float32x4
+        fun of(vararg values: Float32): Float32x4
+        fun load(list: ref List<Float32>, offset: Int): Float32x4
+    }
+}
+
+@native("NF32x8")
+class Float32x8 {
+    fun get(lane: Int): Float32
+    fun with(lane: Int, value: Float32): Float32x8
+    operator fun plus(other: Float32x8): Float32x8
+    operator fun minus(other: Float32x8): Float32x8
+    operator fun times(other: Float32x8): Float32x8
+    operator fun div(other: Float32x8): Float32x8
+    operator fun unaryMinus(): Float32x8
+    fun mulAdd(b: Float32x8, c: Float32x8): Float32x8
+    fun min(other: Float32x8): Float32x8
+    fun max(other: Float32x8): Float32x8
+    fun abs(): Float32x8
+    fun sqrt(): Float32x8
+    fun sum(): Float32
+    fun dot(other: Float32x8): Float32
+    fun minLane(): Float32
+    fun maxLane(): Float32
+    fun store(list: mut ref List<Float32>, offset: Int)
+    fun toList(): List<Float32>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Float32): Float32x8
+        fun of(vararg values: Float32): Float32x8
+        fun load(list: ref List<Float32>, offset: Int): Float32x8
+    }
+}
+
+@native("NF64x2")
+class Float64x2 {
+    fun get(lane: Int): Float
+    fun with(lane: Int, value: Float): Float64x2
+    operator fun plus(other: Float64x2): Float64x2
+    operator fun minus(other: Float64x2): Float64x2
+    operator fun times(other: Float64x2): Float64x2
+    operator fun div(other: Float64x2): Float64x2
+    operator fun unaryMinus(): Float64x2
+    fun mulAdd(b: Float64x2, c: Float64x2): Float64x2
+    fun min(other: Float64x2): Float64x2
+    fun max(other: Float64x2): Float64x2
+    fun abs(): Float64x2
+    fun sqrt(): Float64x2
+    fun sum(): Float
+    fun dot(other: Float64x2): Float
+    fun minLane(): Float
+    fun maxLane(): Float
+    fun store(list: mut ref List<Float>, offset: Int)
+    fun toList(): List<Float>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Float): Float64x2
+        fun of(vararg values: Float): Float64x2
+        fun load(list: ref List<Float>, offset: Int): Float64x2
+    }
+}
+
+@native("NF64x4")
+class Float64x4 {
+    fun get(lane: Int): Float
+    fun with(lane: Int, value: Float): Float64x4
+    operator fun plus(other: Float64x4): Float64x4
+    operator fun minus(other: Float64x4): Float64x4
+    operator fun times(other: Float64x4): Float64x4
+    operator fun div(other: Float64x4): Float64x4
+    operator fun unaryMinus(): Float64x4
+    fun mulAdd(b: Float64x4, c: Float64x4): Float64x4
+    fun min(other: Float64x4): Float64x4
+    fun max(other: Float64x4): Float64x4
+    fun abs(): Float64x4
+    fun sqrt(): Float64x4
+    fun sum(): Float
+    fun dot(other: Float64x4): Float
+    fun minLane(): Float
+    fun maxLane(): Float
+    fun store(list: mut ref List<Float>, offset: Int)
+    fun toList(): List<Float>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Float): Float64x4
+        fun of(vararg values: Float): Float64x4
+        fun load(list: ref List<Float>, offset: Int): Float64x4
+    }
+}
+
+@native("NI32x4")
+class Int32x4 {
+    fun get(lane: Int): Int32
+    fun with(lane: Int, value: Int32): Int32x4
+    operator fun plus(other: Int32x4): Int32x4
+    operator fun minus(other: Int32x4): Int32x4
+    operator fun times(other: Int32x4): Int32x4
+    operator fun div(other: Int32x4): Int32x4
+    operator fun unaryMinus(): Int32x4
+    fun min(other: Int32x4): Int32x4
+    fun max(other: Int32x4): Int32x4
+    fun abs(): Int32x4
+    fun sum(): Int32
+    fun dot(other: Int32x4): Int32
+    fun minLane(): Int32
+    fun maxLane(): Int32
+    fun store(list: mut ref List<Int32>, offset: Int)
+    fun toList(): List<Int32>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Int32): Int32x4
+        fun of(vararg values: Int32): Int32x4
+        fun load(list: ref List<Int32>, offset: Int): Int32x4
+    }
+}
+
+@native("NI32x8")
+class Int32x8 {
+    fun get(lane: Int): Int32
+    fun with(lane: Int, value: Int32): Int32x8
+    operator fun plus(other: Int32x8): Int32x8
+    operator fun minus(other: Int32x8): Int32x8
+    operator fun times(other: Int32x8): Int32x8
+    operator fun div(other: Int32x8): Int32x8
+    operator fun unaryMinus(): Int32x8
+    fun min(other: Int32x8): Int32x8
+    fun max(other: Int32x8): Int32x8
+    fun abs(): Int32x8
+    fun sum(): Int32
+    fun dot(other: Int32x8): Int32
+    fun minLane(): Int32
+    fun maxLane(): Int32
+    fun store(list: mut ref List<Int32>, offset: Int)
+    fun toList(): List<Int32>
+    companion {
+        fun lanes(): Int
+        fun splat(value: Int32): Int32x8
+        fun of(vararg values: Int32): Int32x8
+        fun load(list: ref List<Int32>, offset: Int): Int32x8
+    }
+}
+
+/// Bulk numeric helpers over lists that run in SIMD-sized steps.
+@native("NSimd")
+object Simd {
+    fun dot(a: ref List<Float>, b: ref List<Float>): Float
+    fun sum(values: ref List<Float>): Float
+    fun axpy(scale: Float, a: ref List<Float>, b: ref List<Float>): List<Float>
+}

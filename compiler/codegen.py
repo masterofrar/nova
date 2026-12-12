@@ -237,7 +237,7 @@ class Gen:
         self.emit("#![allow(unused, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_mut, "
                   "unreachable_code, dead_code, unused_parens, unused_variables, unused_braces, "
                   "unreachable_patterns, redundant_semicolons, irrefutable_let_patterns, unused_assignments, "
-                  "arithmetic_overflow, unconditional_panic)]")
+                  "arithmetic_overflow, unconditional_panic, unused_unsafe)]")
         self.emit("use nova_rt::*;")
         self.emit()
         for e in c.enums.values():
@@ -816,6 +816,11 @@ class Gen:
             self.emit("#[allow(unsafe_op_in_unsafe_fn)]")
             self.emit(f"pub unsafe fn {name}{g}({ps}){r} {{")
         else:
+            feats = getattr(f, "target_features", None)
+            tgt = getattr(self.c, "target", None)
+            if feats and tgt is not None and f.feature_family == tgt.arch:
+                # compiled for these CPU features only when building for that CPU family
+                self.emit(f'#[target_feature(enable = "{",".join(feats)}")]')
             self.emit(f"pub fn {name}{g}({ps}){r} {{")
         self.gen_body(f, Ctx(ret=f.ret), indent=1)
         self.emit("}")

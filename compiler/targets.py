@@ -61,6 +61,10 @@ ALIASES = {
 UNIVERSAL = "macos-universal"   # x64 + arm64 in one file (built on macOS with lipo)
 
 OS_NAMES = ("Linux", "Windows", "MacOS")
+# @targetFeature names, by CPU family (the same names Cpu.has uses)
+X86_FEATURES = {"sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "fma", "bmi1", "bmi2", "lzcnt",
+                "f16c", "aes", "pclmulqdq", "sha", "avx512f", "avx512bw", "avx512vl"}
+ARM_FEATURES = {"neon", "aes", "sha2", "sha3", "crc", "lse", "rdm", "dotprod", "fp16", "fhm", "sve", "sve2", "bf16", "i8mm"}
 ARCH_NAMES = ("X86_64", "Arm64", "RiscV64", "Arm32", "X86")
 ARCH_ALIASES = {"Aarch64": "Arm64", "AArch64": "Arm64", "X64": "X86_64", "Amd64": "X86_64"}
 

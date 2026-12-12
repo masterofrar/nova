@@ -338,7 +338,7 @@ macro_rules! json_int {
         }
     )*};
 }
-json_int!(i8, i16, i32, u8, u16, u32, u64);
+json_int!(i8, i16, i32, u8, u16, u32, u64, usize);
 impl NJsonCodec for f64 {
     fn to_json(&self) -> NJson { NJson::ofFloat(*self) }
     fn from_json(j: &NJson, p: &str) -> Result<Self, Str> {
