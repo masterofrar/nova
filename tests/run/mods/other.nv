@@ -1,0 +1,2 @@
+data class Point(val a: String)
+fun String.twice(): String = this + "|" + this

@@ -1,0 +1,24 @@
+import mods.geo.shapes.Circle
+import mods.geo.shapes.Rect as Box
+import mods.geo.shapes.Shape
+import mods.geo.shapes.Kind
+import mods.geo.shapes
+import mods.geo.util as u
+
+fun describe(x: String): String = "root $x"
+
+fun main() {
+    val all: List<Shape> = [Circle(1.0), Box(2.0, 3.0)]
+    for (s in all) println(shapes.describe(s))
+    println(Circle(2.0))
+    println(describe("hi"))
+    println(u.describe(7))
+    println(u.square(1.5))
+    println(shapes.PI)
+    println(Kind.ROUND)
+    println(maxOf(3, 4))
+    println(shapes.max(3, 4))
+    println(u.Counter.next() + u.Counter.next())
+    val c: shapes.Circle = shapes.Circle(0.5)
+    println(c.area() > 0.7)
+}

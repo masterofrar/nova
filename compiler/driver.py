@@ -9,6 +9,7 @@ import sys
 
 from .diagnostics import NovaError, NovaErrors, format_error, register_source, Loc
 from .parser import parse
+from .modules import load as load_modules
 from .checker import Checker
 from .codegen import generate
 from . import targets as T
@@ -81,10 +82,8 @@ def front_end(path, lib=False, mode=None, target=None):
     except OSError as ex:
         print(f"nova: can't read {path}: {ex.strerror}", file=sys.stderr)
         sys.exit(1)
-    name = os.path.basename(path)
-    register_source(name, src)
     try:
-        prog = parse(src, name)
+        prog, _ = load_modules(path, src)
         checker = Checker(prog)
         checker.target = target or T.host()
         checker.lib_mode = lib
@@ -97,15 +96,45 @@ def front_end(path, lib=False, mode=None, target=None):
     return checker, src
 
 
-def diagnose(src, name, want_symbols=False):
-    """Check source text; return diagnostics (and symbols) as dicts, for editors."""
+def imported_elsewhere(path, levels=4, limit=400):
+    """Is this file a module that another .nv file in the project imports?"""
+    path = os.path.abspath(path)
+    d = os.path.dirname(path)
+    for _ in range(levels):
+        rel = os.path.splitext(os.path.relpath(path, d))[0].replace(os.sep, ".")
+        pat = re.compile(r"^\s*import\s+" + re.escape(rel) + r"(\.|\s|$)", re.M)
+        n = 0
+        for dp, dirs, files in os.walk(d):
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("target", "node_modules")]
+            for f in files:
+                if f.endswith(".nv") and os.path.join(dp, f) != path:
+                    n += 1
+                    if n > limit:
+                        return False
+                    try:
+                        with open(os.path.join(dp, f), encoding="utf-8") as fh:
+                            if pat.search(fh.read()):
+                                return True
+                    except OSError:
+                        pass
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return False
+
+
+def diagnose(src, path, want_symbols=False):
+    """Check source text; return diagnostics (and symbols) as dicts, for editors.
+    `path` is the file's path: modules it imports are read from disk next to it."""
     from .symbols import collect, outline
-    register_source(name, src)
+    name = os.path.basename(path)
     checker = None
     errs = []
     try:
-        prog = parse(src, name)
+        prog, mm = load_modules(path, src)
         checker = Checker(prog)
+        checker.editor = True
         checker.run()
     except NovaErrors as es:
         errs = es.errors
@@ -118,12 +147,17 @@ def diagnose(src, name, want_symbols=False):
             outl = outline(checker)
         except Exception:
             pass
+    if any(e.message == "the program has no `fun main()`" for e in errs) and imported_elsewhere(path):
+        errs = [e for e in errs if e.message != "the program has no `fun main()`"]   # a module, not a program
     out = []
     for e in errs:
+        here = e.loc is None or e.loc.file == name
+        if not here and e.loc.file.startswith("<"):
+            here = True       # standard library: show it where it is reported
         out.append({
-            "line": e.loc.line if e.loc else 1,
-            "col": e.loc.col if e.loc else 1,
-            "message": e.message,
+            "line": e.loc.line if e.loc and here else 1,
+            "col": e.loc.col if e.loc and here else 1,
+            "message": e.message if here else f"in {e.loc.file}:{e.loc.line}: {e.message}",
             "hint": e.hint,
             "notes": [n for _, n in e.notes],
             "severity": "error",
@@ -382,14 +416,15 @@ def main(argv=None):
                     src = f.read()
             want = "--symbols" in argv
             try:
-                result = diagnose(src, os.path.basename(path), want)
+                result = diagnose(src, path, want)
             except Exception as ex:   # never crash the editor
                 d = [{"line": 1, "col": 1, "message": f"internal compiler error: {ex}", "hint": None,
                       "notes": [], "severity": "error"}]
                 result = {"diagnostics": d, "symbols": [], "outline": []} if want else d
             print(json.dumps(result))
             return 0
-        front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt)
+        front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt,
+                  mode="module" if imported_elsewhere(path) else None)
         print("ok: no errors" + (f" for {tgt if tgt == T.UNIVERSAL else tgt.name}" if explicit_target else ""))
         return 0
     if cmd == "emit-rust":

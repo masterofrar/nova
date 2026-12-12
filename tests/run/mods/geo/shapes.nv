@@ -1,0 +1,24 @@
+// shapes in the geo package
+import mods.geo.util.square
+
+interface Shape {
+    fun area(): Float
+}
+
+data class Circle(val r: Float) : Shape {
+    override fun area(): Float = PI * square(r)
+}
+
+data class Rect(val w: Float, val h: Float) : Shape {
+    override fun area(): Float = w * h
+}
+
+val PI = 3.14159
+
+fun describe(s: ref Shape): String = "shape with area ${format(s.area())}"
+
+private fun format(x: Float): String = "${(x * 100.0).toInt().toFloat() / 100.0}"
+
+enum class Kind { ROUND, SQUARE }
+
+fun max(a: Int, b: Int): Int = if (a > b) a * 1000 else b * 1000

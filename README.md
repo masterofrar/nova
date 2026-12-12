@@ -98,6 +98,43 @@ val size = when {
 }
 ```
 
+### Modules and multiple files
+
+Every `.nv` file is a module, named after its path from the project root: `geo/shapes.nv` is
+`geo.shapes`. The project root is the folder that holds `nova.toml`, or else the folder of the
+file you run. `nova run app.nv` compiles `app.nv` and every module it imports.
+
+```kotlin
+// geo/shapes.nv
+data class Circle(val r: Float) { fun area(): Float = PI * r * r }
+val PI = 3.14159
+fun describe(c: ref Circle): String = "circle of area ${c.area()}"
+private fun helper() { }               // private: only this file can use it
+```
+
+```kotlin
+// app.nv
+import geo.shapes.Circle               // one name
+import geo.shapes.describe as info     // one name, renamed in this file
+import geo.util.*                      // every public name of a module
+import geo.shapes                      // the module itself: shapes.PI, shapes.Circle(...)
+
+fun main() {
+    val c = Circle(2.0)
+    println(info(c))
+    println(shapes.PI)
+}
+```
+
+- A file sees its own declarations, the standard library, and what it imports. Using a name
+  from another module without importing it is an error that names the `import` to add.
+- Two modules can declare the same name. Each file uses the one it imports, and importing the
+  same name from two modules with `*` is reported where the name is used.
+- Extension functions are imported like other functions (`import text.utils.shout`).
+- Modules can import each other in a cycle. Every module's `main` is ignored except the
+  file you run. `nova test` runs the `@Test` functions of every module.
+- `import std.*` lines are accepted and do nothing: the standard library is always there.
+
 ### Null safety
 
 `T?` is the only kind of type that can hold `null`.

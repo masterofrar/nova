@@ -1,0 +1,12 @@
+import mods.lib.b.*
+
+class Node(val name: String) {
+    class Meta(val tag: String)
+    fun pair(): Pair<String, Int> = Pair(name, helperB())
+}
+fun helperA(): Int = 1
+fun shared(): String = "from a"
+private fun secret(): Int = 42
+fun String.shout(): String = this.uppercase() + "!"
+typealias Names = List<String>
+fun main() { println("a's main is not the entry point") }

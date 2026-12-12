@@ -794,7 +794,8 @@ class Gen:
         g, ps, r = self.method_sig(f, None, generic=generic)
         for cp in getattr(f, "ctx_params", []) or []:
             ps += (", " if ps else "") + f"{rid(cp.name)}: &{self.rty(cp.ty.inner)}"
-        name = self.fname(f) if f.name != "main" else "main"
+        entry = f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None
+        name = "main" if entry else self.fname(f)      # under `nova test` the program's main is an ordinary function
         if "async" in f.modifiers and f.name != "main":
             self.emit(self.marker(d.loc))
             self.emit(f"fn {name}__body{g}({ps}){r} {{")

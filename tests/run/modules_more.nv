@@ -1,0 +1,26 @@
+// star imports, module qualifiers, cycles (a <-> b), nested types, extensions,
+// type aliases, generic classes, reflection and JSON across files
+import mods.lib.a.*
+import mods.lib.b.Box
+import mods.lib.b
+import mods.model.*
+import mods.other
+
+fun main() {
+    val n = Node("x")
+    println(n.pair())
+    println(Node.Meta("t").tag)
+    println(shared())
+    println(b.shared())
+    println("hey".shout())
+    val ns: Names = ["p", "q"]
+    println(ns)
+    println(Box(5).get() + " " + Box(6).value)
+
+    val p = Point(3, 4)
+    println(Reflect.typeOf(p)?.name)
+    println(Reflect.forName("mods.model.Point")?.module)
+    println(Json.encode(User("Lina", 30)))
+    println(other.Point("q"))
+    println("ab".twice())
+}

@@ -370,6 +370,12 @@ class TopVal(Node):
 
 
 @dataclass(eq=False)
+class Import(Node):
+    path: list                      # ["geo", "shapes", "Circle"] or [..., "*"]
+    alias: Optional[str] = None
+
+
+@dataclass(eq=False)
 class Program(Node):
     decls: list
     imports: list = field(default_factory=list)

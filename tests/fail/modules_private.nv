@@ -1,0 +1,4 @@
+// expect: 'hidden' is private to mods/lib.nv
+import mods.lib.hidden
+
+fun main() { println(hidden()) }

@@ -1,0 +1,5 @@
+// expect: 'alsoHere' is imported from more than one module
+import mods.lib.*
+import mods.lib2.*
+
+fun main() { println(alsoHere()) }

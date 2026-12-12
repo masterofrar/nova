@@ -9,6 +9,7 @@ Every enum gets an NJsonCodec impl (encoded by case name). The registry is fille
 """
 import json
 import os
+import re
 
 from . import ast as A
 from . import derive as D
@@ -47,7 +48,13 @@ def module_of(decl):
     f = str(getattr(decl.loc, "file", "") or "")
     if f.startswith("<std/"):
         return "std." + f[5:].rstrip(">").removesuffix(".nv")
-    return os.path.splitext(os.path.basename(f))[0] or "main"
+    return os.path.splitext(f)[0].replace("/", ".").replace("\\", ".") or "main"
+
+
+def shown(name):
+    """The name a program sees for a type: without the module tag the compiler adds to
+    names declared in several modules (Point_m_geo_shapes -> Point)."""
+    return re.sub(r"_m_[A-Za-z0-9_]+?(?=__|$)", "", name)
 
 
 class ReflectGen:
@@ -246,7 +253,7 @@ class ReflectGen:
                          f"is_mut: {str(bool(m.is_mut)).lower()}, annotations: {annots_code(getattr(m.decl, 'annotations', []))} }}")
         supers = ([info.base.name] if info.base else []) + [i.name for i in info.interfaces]
         self.emit(f"static __REFLECT_{name}: NTypeDesc = NTypeDesc {{")
-        self.emit(f"    name: {q(name)}, module: {q(module_of(info.decl))}, kind: {q(kind)},")
+        self.emit(f"    name: {q(shown(name))}, module: {q(module_of(info.decl))}, kind: {q(kind)},")
         self.emit(f"    fields: &[{', '.join(fdesc)}],")
         self.emit(f"    methods: &[{', '.join(mdesc)}],")
         self.emit(f"    cases: &[], members: &[], supertypes: &[{', '.join(q(x) for x in supers)}],")
@@ -339,7 +346,7 @@ class ReflectGen:
     def gen_enum(self, e):
         n = e.name
         self.emit(f"static __REFLECT_{n}: NTypeDesc = NTypeDesc {{")
-        self.emit(f"    name: {q(n)}, module: {q(module_of(e.decl))}, kind: \"enum\", fields: &[], methods: &[],")
+        self.emit(f"    name: {q(shown(n))}, module: {q(module_of(e.decl))}, kind: \"enum\", fields: &[], methods: &[],")
         self.emit(f"    cases: &[{', '.join(q(c) for c in e.cases)}], members: &[], supertypes: &[],")
         self.emit(f"    annotations: {annots_code(getattr(e.decl, 'annotations', []))},")
         self.emit(f"    type_id: || ::std::any::TypeId::of::<{n}>(),")
@@ -354,7 +361,7 @@ class ReflectGen:
         n = u.name
         members = [str(m) for m in u.members]
         self.emit(f"static __REFLECT_{n}: NTypeDesc = NTypeDesc {{")
-        self.emit(f"    name: {q(n)}, module: {q(module_of(u.decl))}, kind: \"union\", fields: &[], methods: &[],")
+        self.emit(f"    name: {q(shown(n))}, module: {q(module_of(u.decl))}, kind: \"union\", fields: &[], methods: &[],")
         self.emit(f"    cases: &[], members: &[{', '.join(q(m) for m in members)}], supertypes: &[],")
         self.emit(f"    annotations: {annots_code(getattr(u.decl, 'annotations', []))},")
         self.emit(f"    type_id: || ::std::any::TypeId::of::<{n}>(),")

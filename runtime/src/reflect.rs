@@ -246,7 +246,12 @@ impl NReflect {
         find_by_id((*concrete(v)).type_id()).map(NTypeInfo)
     }
     pub fn forName(name: Str) -> Option<NTypeInfo> {
-        registry()?.types.iter().find(|d| d.name == name.as_str()).map(|d| NTypeInfo(d))
+        // "Point", or "geo.shapes.Point" when two modules declare a Point
+        let n = name.as_str();
+        let types = &registry()?.types;
+        types.iter().find(|d| n.len() > d.name.len() && n.ends_with(d.name) && n[..n.len() - d.name.len()].strip_suffix('.') == Some(d.module))
+            .or_else(|| types.iter().find(|d| d.name == n))
+            .map(|d| NTypeInfo(d))
     }
     pub fn types() -> Vec<NTypeInfo> { registry().map(|r| r.types.iter().map(|d| NTypeInfo(d)).collect()).unwrap_or_default() }
     pub fn get<T: 'static>(target: &T, field: Str) -> Result<Option<NAny>, NReflectError> {

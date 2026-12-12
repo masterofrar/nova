@@ -1,0 +1,5 @@
+fun visible(): Int = 1
+fun alsoHere(): Int = 2
+private fun hidden(): Int = 3
+fun String.loud(): String = this.uppercase()
+data class Thing(val n: Int)

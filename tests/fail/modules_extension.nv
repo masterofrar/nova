@@ -1,0 +1,4 @@
+// expect: the extension 'loud' is declared in mods/lib.nv, which this file doesn't import
+import mods.lib.visible
+
+fun main() { println("a".loud()) }

@@ -10,6 +10,7 @@ from .diagnostics import NovaError, NovaErrors
 from . import derive as D
 from . import consteval as CE
 from . import targets as TG
+from . import modules as MOD
 
 
 @dataclass(eq=False)
@@ -106,6 +107,8 @@ class Checker:
     def run(self):
         if getattr(self, "target", None) is None:
             self.target = TG.host()
+        self.modmap = getattr(self.prog, "modules", None)
+        self.gname_reported = set()
         self.prog.decls = self.select_platform(self.prog.decls, top=True)
         decls = self.prog.decls
         # pass 1: names
@@ -159,7 +162,7 @@ class Checker:
         for info in self.classes.values():
             d = info.decl
             if d.base:
-                b = self.classes.get(d.base.name)
+                b = self.classes.get(self.type_name(d.base))
                 if not b:
                     self.err(f"unknown base class '{d.base.name}'", d.base.loc)
                 elif b.is_interface:
@@ -172,7 +175,7 @@ class Checker:
                     b.subclasses.append(info)
                     info.base_ty = self.resolve_type(A.TypeRef(d.base.loc, d.base.name, d.base.args), info.tvars)
             for itr in d.interfaces:
-                i = self.classes.get(itr.name)
+                i = self.classes.get(self.type_name(itr))
                 if not i:
                     self.err(f"unknown interface '{itr.name}'", itr.loc)
                 elif not i.is_interface:
@@ -250,7 +253,7 @@ class Checker:
         elif getattr(self, "lib_mode", False):
             if not any(getattr(f, "is_export", False) for f in self.funs.values()):
                 self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
-        elif "main" not in self.funs:
+        elif "main" not in self.funs and mode != "module":
             self.err("the program has no `fun main()`", self.prog.loc)
         if self.errors:
             raise NovaErrors(self.errors)
@@ -355,8 +358,30 @@ class Checker:
             return any(self.has_tvar(a) for a in t.args)
         return False
 
-    def find_ext(self, bt, name):
-        return self.exts.get((self.type_key(bt, True), name)) or self.exts.get((self.type_key(bt), name))
+    def find_ext(self, bt, name, loc=None):
+        def look(n):
+            return self.exts.get((self.type_key(bt, True), n)) or self.exts.get((self.type_key(bt), n))
+        mm = getattr(self, "modmap", None)
+        if mm is None or loc is None or loc.file not in mm.files:
+            return look(name)
+        pre = "__prop_" if name.startswith("__prop_") else ""
+        base = name[len(pre):]
+        t = self.table_name(base, loc)
+        if t is not None and t != base:
+            r = look(pre + t)
+            if r is not None:
+                return r
+        r = look(name)
+        if r is not None and t is None:
+            owner = mm.owner.get(base)
+            if owner is not None and owner.file != loc.file and getattr(r, "decl", None) is not None \
+                    and not str(r.decl.loc.file).startswith("<"):
+                key = (loc.file, loc.line, loc.col, base)
+                if key not in self.gname_reported:
+                    self.gname_reported.add(key)
+                    self.err(f"the extension '{base}' is declared in {owner.file}, which this file doesn't import", loc,
+                             hint=f"add `import {owner.label()}.{base}` (or `import {owner.label()}.*`) at the top")
+        return r
 
     def cur_tvars(self):
         tv = {}
@@ -372,10 +397,86 @@ class Checker:
         """Resolve a type written inside a function body (type parameters in scope)."""
         return self.resolve_type(tr, self.cur_tvars())
 
+    # ---------------------------------------------------------------- names across modules
+
+    def table_name(self, name, loc):
+        """The internal name `name` stands for in loc's file (own or imported), or None."""
+        mm = getattr(self, "modmap", None)
+        if mm is None or loc is None:
+            return None
+        t = mm.files.get(loc.file, {}).get(name)
+        if isinstance(t, MOD.Ambiguous):
+            key = (loc.file, loc.line, loc.col, name)
+            if key not in self.gname_reported:
+                self.gname_reported.add(key)
+                opts = ", ".join(f"{lab}.{name}" for lab, _ in t.options)
+                self.err(f"'{name}' is imported from more than one module ({opts})", loc,
+                         hint=f"import the one you mean by name, e.g. `import {t.options[0][0]}.{name}`")
+            return t.options[0][1]
+        return t
+
+    def gname(self, name, loc):
+        """Translate a name used in a file to the declaration it means; report names from other
+        modules that weren't imported."""
+        mm = getattr(self, "modmap", None)
+        if mm is None or loc is None or loc.file not in mm.files:
+            return name
+        t = self.table_name(name, loc)
+        if t is not None:
+            return t
+        owner = mm.owner.get(name)
+        if owner is not None and owner.file != loc.file and mm.short.get(name) == name:
+            key = (loc.file, loc.line, loc.col, name)
+            if key not in self.gname_reported:
+                self.gname_reported.add(key)
+                if name in owner.private:
+                    self.err(f"'{name}' is private to {owner.file}", loc)
+                else:
+                    self.err(f"'{name}' is declared in {owner.file}, which this file doesn't import", loc,
+                             hint=f"add `import {owner.label()}.{name}` (or `import {owner.label()}.*`) at the top")
+        return name
+
+    def is_local_or_member(self, name):
+        v = self.scope.lookup(name)
+        if v is not None and getattr(v, "kind", None) != "global":
+            return True
+        cls = self.ctx.cls if self.ctx is not None else None
+        if cls is not None and (cls.find_field(name) is not None or cls.find_method(name) is not None):
+            return True
+        rt = strip_ref(self.ctx.ext_recv) if self.ctx is not None and self.ctx.ext_recv is not None else None
+        if isinstance(rt, ClassTy) and (rt.info.find_field(name) is not None or rt.info.find_method(name) is not None):
+            return True
+        return False
+
+    def global_ref(self, n):
+        """A Name that may refer to a top-level declaration of another module: rename it in place."""
+        if getattr(self, "modmap", None) is None or not isinstance(n, A.Name) or getattr(n, "qualified", False):
+            return
+        if self.is_local_or_member(n.name):
+            return
+        n.name = self.gname(n.name, n.loc)
+
+    def type_name(self, tr):
+        """Module-aware name of a type reference (renames tr.name in place)."""
+        if getattr(self, "modmap", None) is None or tr.loc is None or getattr(tr, "linked", False):
+            return tr.name
+        tr.linked = True
+        q = MOD.qualify_type(tr.name, tr.loc.file, self.modmap)
+        if q is not None:
+            tr.name = q
+        elif "." in tr.name:
+            head, _, tail = tr.name.partition(".")
+            tr.name = self.gname(head, tr.loc) + "." + tail
+        else:
+            tr.name = self.gname(tr.name, tr.loc)
+        return tr.name
+
     def resolve_type(self, tr, tvars=None):
         if tr is None:
             return None
         tvars = tvars or {}
+        if tr.name not in tvars and tr.name != "(fn)":
+            self.type_name(tr)
         if tr.name not in tvars and tr.name not in self.classes and tr.name not in self.enums:
             nn = self.nested_name(tr.name)
             if nn is not None:
@@ -2678,6 +2779,7 @@ class Checker:
     def qualify(self, e):
         """Turn `Outer.Inner` (an expression) into a Name of the nested type, or None."""
         if isinstance(e, A.Member) and not e.safe:
+            self.global_ref(e.obj)
             if isinstance(e.obj, A.Name) and (e.obj.name in self.classes or e.obj.name in self.enums
                                               or self.nested_name(e.obj.name)) and not self.scope.lookup(e.obj.name):
                 base = self.nested_name(e.obj.name) or e.obj.name
@@ -2720,6 +2822,12 @@ class Checker:
                 return RefTy(fty)
             return fty
         v = self.scope.lookup(e.name)
+        if v is not None and v.kind == "global" and getattr(self, "modmap", None) is not None \
+                and not getattr(e, "qualified", False):
+            gn = self.gname(e.name, e.loc)
+            if gn != e.name:
+                e.name = gn
+                v = self.scope.lookup(gn)
         if v:
             if v.kind == "localfun":
                 self.err(f"'{e.name}' is a local function; call it, or use a lambda if you need it as a value", e.loc)
@@ -2776,6 +2884,12 @@ class Checker:
                     e.kind = "var"
                     e.var = sm.var
                     return sm.var.ty
+        if getattr(self, "modmap", None) is not None and not getattr(e, "qualified", False):
+            gn = self.gname(e.name, e.loc)
+            if gn != e.name:
+                e.name = gn
+                if self.scope.lookup(gn) is not None:
+                    return self.x_Name(e, expected, stmt)
         if e.name in self.enums:
             e.kind = "enum_type"
             return EnumTy(self.enums[e.name])
@@ -3507,6 +3621,8 @@ class Checker:
 
     def x_FunRef(self, e, expected, stmt):
         v = self.scope.lookup(e.name)
+        if v is None and getattr(self, "modmap", None) is not None:
+            e.name = self.gname(e.name, e.loc)
         f = v.fun if (v is not None and v.kind == "localfun") else self.funs.get(e.name)
         if f is None:
             self.err(f"unknown function '{e.name}'", e.loc)
@@ -3705,6 +3821,7 @@ class Checker:
                   ("Char", "MAX_VALUE"): (CHAR, "char::MAX"), ("Char", "MIN_VALUE"): (CHAR, "'\\0'")}
 
     def x_Member(self, e, expected, stmt):
+        self.global_ref(e.obj)
         if isinstance(e.obj, A.Name) and (e.obj.name, e.name) in self.NUM_CONSTS and not self.scope.lookup(e.obj.name):
             t, code = self.NUM_CONSTS[(e.obj.name, e.name)]
             e.kind = "num_const"
@@ -3828,7 +3945,7 @@ class Checker:
             return INT
         if bt is ERROR:
             return ERROR
-        ext = self.find_ext(bt, "__prop_" + name)
+        ext = self.find_ext(bt, "__prop_" + name, e.loc)
         if ext is not None:
             e.kind = "ext_prop"
             e.fun = ext
@@ -3904,7 +4021,7 @@ class Checker:
                 e.kind = "lambda"
                 self.check_positional(e, ft.params)
                 return ft.ret
-            if c.name in BUILTIN_FUNS and c.name not in self.funs:
+            if c.name in BUILTIN_FUNS and c.name not in self.funs and self.table_name(c.name, c.loc) in (None, c.name):
                 return self.builtin_call(e, c.name, expected)
             # implicit this method
             if self.ctx.cls is not None:
@@ -3921,6 +4038,8 @@ class Checker:
                     e.recv = A.This(c.loc)
                     self.check_expr(e.recv)
                     return self.call_method(e, m, self.ctx.cls.self_ty(), implicit=True)
+            if getattr(self, "modmap", None) is not None and not getattr(c, "qualified", False):
+                c.name = self.gname(c.name, c.loc)
             en = getattr(self.ctx, "enum_info", None)
             global_name = (c.name in self.funs or c.name in self.classes or c.name in BUILTIN_FUNS
                            or c.name in getattr(self, "overloads", {}))
@@ -4050,6 +4169,7 @@ class Checker:
         return r
 
     def check_method_call_inner(self, e, c: A.Member, expected):
+        self.global_ref(c.obj)
         ov = self.object_value_expr(c.obj)
         if ov is not None:
             c.obj = ov
@@ -4205,7 +4325,7 @@ class Checker:
         if isinstance(bt, EnumTy) and name in bt.info.methods:
             e.kind = "enum_method"
             return self.call_method(e, bt.info.methods[name], bt, implicit=True)
-        ext = self.find_ext(bt, name)
+        ext = self.find_ext(bt, name, c.loc)
         if ext is not None:
             e.kind = "ext"
             e.fun = ext

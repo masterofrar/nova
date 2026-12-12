@@ -1,0 +1,4 @@
+// expect: module mods.lib has no 'Visible'
+import mods.lib.Visible
+
+fun main() { }

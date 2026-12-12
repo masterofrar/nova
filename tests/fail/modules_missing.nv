@@ -1,0 +1,4 @@
+// expect: can't find the module in `import mods.nothing.Here`
+import mods.nothing.Here
+
+fun main() { }

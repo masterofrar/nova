@@ -1,0 +1,5 @@
+// expect: importing 'visible' clashes with the 'visible' declared in this file
+import mods.lib.visible
+
+fun visible(): Int = 5
+fun main() { println(visible()) }

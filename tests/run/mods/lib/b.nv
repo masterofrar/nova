@@ -1,0 +1,7 @@
+import mods.lib.a.helperA
+
+fun helperB(): Int = helperA() + 1
+fun shared(): String = "from b"
+class Box<T>(val value: T) {
+    fun get(): String = "box of $value"
+}

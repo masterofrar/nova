@@ -1,0 +1,12 @@
+@Reflect
+data class Point(val x: Int, val y: Int)
+
+@derive(Json)
+data class User(val name: String, val age: Int)
+
+fun String.twice(): String = this + this
+
+@Test
+fun pointWorks() {
+    assert(Point(1, 2).x == 1)
+}

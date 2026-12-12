@@ -138,14 +138,19 @@ class Parser:
         self.skip_nl()
         while self.raw().kind != "EOF":
             if self.at_kw("import"):
-                self.next()
+                iloc = self.next().loc
                 parts = [self.expect_ident().value]
                 while self.accept_sym("."):
                     if self.accept_sym("*"):
                         parts.append("*")
                         break
                     parts.append(self.expect_ident().value)
-                imports.append(".".join(parts))
+                alias = None
+                if self.accept_kw("as"):
+                    if parts[-1] == "*":
+                        self.error("`import a.b.*` can't be renamed with `as`", self.raw())
+                    alias = self.expect_ident().value
+                imports.append(A.Import(iloc, parts, alias))
                 self.end_stmt()
                 continue
             decls.append(self.parse_decl(top=True))
@@ -284,7 +289,9 @@ class Parser:
                 self.parse_accessors(pd)
                 return pd
             v.const = "const" in mods
-            return A.TopVal(v.loc, v, const="const" in mods)
+            tv = A.TopVal(v.loc, v, const="const" in mods)
+            tv.modifiers = set(mods)
+            return tv
         if in_class and t.is_kw("companion"):
             self.next()
             self.accept_kw("object")
@@ -1328,6 +1335,15 @@ data class MapEntry<K, V>(val key: K, val value: V) {
 """
 
 _prelude_cache = None
+
+
+def prelude_decls():
+    """A fresh copy of the prelude and standard-library declarations."""
+    global _prelude_cache
+    if _prelude_cache is None:
+        parse("", "<empty>", prelude=True)
+    import copy
+    return copy.deepcopy(_prelude_cache)
 
 
 def parse(src: str, file: str = "<input>", prelude=True):

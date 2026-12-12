@@ -1,0 +1,8 @@
+fun square(x: Float): Float = x * x
+
+fun describe(n: Int): String = "number $n"
+
+object Counter {
+    var count = 0
+    fun next(): Int { count += 1; return count }
+}
