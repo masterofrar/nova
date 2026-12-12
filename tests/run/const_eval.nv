@@ -1,0 +1,62 @@
+const fun fib(n: Int): Int = if (n < 2) n else fib(n - 1) + fib(n - 2)
+
+const fun factorial(n: Int): Int {
+    var r = 1
+    for (i in 2..n) r *= i
+    return r
+}
+
+const fun isPrime(n: Int): Bool {
+    if (n < 2) return false
+    var i = 2
+    while (i * i <= n) {
+        if (n % i == 0) return false
+        i += 1
+    }
+    return true
+}
+
+const fun banner(name: String, width: Int): String {
+    val pad = "=".repeat((width - name.length - 2) / 2)
+    return "$pad ${name.uppercase()} $pad"
+}
+
+const fun grade(score: Int): Char = when {
+    score >= 90 -> 'A'
+    score >= 80 -> 'B'
+    else -> 'C'
+}
+
+const fun countVowels(s: String): Int {
+    var n = 0
+    for (c in s) if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') n += 1
+    return n
+}
+
+const val MAX_USERS = 1000
+const val LIMIT = MAX_USERS * 4 + factorial(5)
+const val TITLE = banner("nova", 20)
+const val RATIO = 2.0 / 8.0
+const val FIB_30 = fib(30)
+
+class Config {
+    companion {
+        const val PORT = 8000 + 80
+    }
+}
+
+fun main() {
+    println(LIMIT)
+    println(TITLE)
+    println(RATIO)
+    println(FIB_30)
+    println(Config.PORT)
+    println(isPrime(97))
+    println(grade(85))
+    println(countVowels("reflection"))
+    var n = 10
+    n += readCount()
+    println(fib(n))          // not constant: runs at run time
+}
+
+fun readCount(): Int = 2

@@ -8,6 +8,7 @@ from . import ast as A
 from .types import *
 from .diagnostics import NovaError, NovaErrors
 from . import derive as D
+from . import consteval as CE
 
 
 @dataclass(eq=False)
@@ -74,6 +75,7 @@ class Checker:
     def __init__(self, program: A.Program):
         self.prog = program
         self.errors = []
+        self.const_values = {}      # const val name -> value computed at compile time
         self.classes = {}
         self.enums = {}
         self.unions = {}
@@ -223,7 +225,10 @@ class Checker:
         for d in decls:
             if isinstance(d, A.TopVal):
                 self.ctx = FunCtx()
+                nerr = len(self.errors)
                 self.check_var_decl(d.decl, top=True)
+                if d.const and len(self.errors) == nerr:
+                    self.fold_const_val(d.decl, d.decl.name)
         # pass 6: bodies
         for d in decls:
             if isinstance(d, A.FunDecl):
@@ -704,6 +709,7 @@ class Checker:
                         if sm.init is None:
                             self.err(f"companion property '{sm.name}' needs a value", sm.loc)
                         info.statics[sm.name] = A.VarDecl(sm.loc, sm.name, sm.type, sm.init, sm.mutable)
+                        info.statics[sm.name].const = "const" in getattr(sm, "modifiers", ())
                     else:
                         self.err("a companion can hold functions and `val` constants", sm.loc)
             elif isinstance(m, A.FunDecl):
@@ -1122,7 +1128,10 @@ class Checker:
                 self.ctx = FunCtx()
                 self.ctx.static_cls = info
                 self.scope = Scope(self.global_scope)
+                nerr = len(self.errors)
                 self.check_var_decl(sm)
+                if getattr(sm, "const", False) and len(self.errors) == nerr:
+                    self.fold_const_val(sm, f"{info.name}.{name}")
                 sm.var.kind = "global"
                 sm.var.rust_name = f"{info.name}__{name}"
                 if sm.mutable and not is_cheap(sm.decl_ty):
@@ -1209,6 +1218,15 @@ class Checker:
         if d.body is None or getattr(d, "checked", False):
             return
         d.checked = True
+        try:
+            self.check_fun_body_inner(f)
+        finally:
+            d.check_done = True
+        if CE.is_const_fun(f):
+            CE.validate(self, f)
+
+    def check_fun_body_inner(self, f: FunInfo):
+        d = f.decl
         saved_ctx, saved_scope = self.ctx, self.scope
         cls = f.owner
         this_ty = cls.self_ty() if cls else None
@@ -1683,6 +1701,50 @@ class Checker:
     def eq_class(self, info):
         """Classes whose values compare by content: data and value classes, and @derive(Eq)."""
         return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ())
+
+    def fold_const_val(self, v, name):
+        """`const val`: compute the value now; the program then uses the result."""
+        if v.mutable:
+            self.err("a const must be a `val`", v.loc)
+            return
+        if v.init is None or getattr(v, "decl_ty", None) is None:
+            return
+        if v.decl_ty not in CE.CONST_TYPES:
+            self.err(f"a const val must be an Int, Float, Bool, String or Char (not {v.decl_ty})", v.loc)
+            return
+        try:
+            val = CE.Interp(self).expr(v.init, [{}])
+        except CE.NotConst as ex:
+            self.err(f"const val '{name}' needs a value the compiler can compute: {ex.msg}", ex.loc or v.loc,
+                     hint="use literals, other const vals, operators and calls to const funs")
+            return
+        except CE.ConstFail as ex:
+            self.err(f"computing const val '{name}' failed: {ex.msg}", ex.loc or v.loc)
+            return
+        self.const_values[name] = val
+        if "." not in name:
+            self.const_values[name] = val
+        v.init.const_value = val
+
+    def fold_const_call(self, e, f):
+        """A call to a const fun whose arguments are all constants runs now."""
+        d = f.decl
+        if not getattr(d, "check_done", False) or getattr(self.ctx, "fun", None) is f:
+            return
+        it = CE.Interp(self)
+        try:
+            args = [it.expr(a.value, [{}]) for a in e.args]
+        except (CE.NotConst, CE.ConstFail):
+            return              # not all constants: an ordinary call at run time
+        if len(args) != len(f.params):
+            return              # default arguments: leave it to run time
+        try:
+            e.const_value = it.call(f, args, e.loc)
+        except CE.ConstFail as ex:
+            self.err(f"const fun '{f.name}' failed at compile time: {ex.msg}", e.loc,
+                     hint=f"(inside '{f.name}', line {ex.loc.line})" if ex.loc is not None and ex.loc is not e.loc else None)
+        except CE.NotConst:
+            pass
 
     def json_codable(self, t):
         """Can values of t be written to and read from JSON (Json.encode / Json.decode)?"""
@@ -3945,6 +4007,15 @@ class Checker:
         return None
 
     def call_fun(self, e, f: FunInfo, expected):
+        if CE.is_const_fun(f):
+            if not getattr(f.decl, "check_done", False) and not getattr(f.decl, "checked", False):
+                saved = self.ctx, self.scope
+                self.check_fun_body(f)
+                self.ctx, self.scope = saved
+            t = self.call_fun_inner(e, f, expected)
+            if not self.errors or True:
+                self.fold_const_call(e, f)
+            return t
         if e.loc is not None and not str(e.loc.file).startswith("<"):
             self.note_feature(f)        # only calls in the program itself turn on optional features
         if getattr(f, "native", None) is not None:

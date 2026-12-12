@@ -1,0 +1,502 @@
+"""Compile-time evaluation for `const fun` and `const val`.
+
+A const fun is an ordinary function that the compiler can also run: when every argument of a call is a
+constant, the call is replaced by its result. It may use Int, Float, Bool, String and Char values,
+arithmetic, string templates, if/when, val/var, while and for loops over ranges and strings, and calls
+to other const funs. Errors while running (division by zero, Int overflow, too many steps) are
+compile errors at the call.
+"""
+import decimal
+
+from . import ast as A
+from .types import INT, FLOAT, BOOL, STRING, CHAR, strip_ref
+
+I64_MIN, I64_MAX = -(1 << 63), (1 << 63) - 1
+BUDGET = 5_000_000
+CONST_TYPES = (INT, FLOAT, BOOL, STRING, CHAR)
+
+
+class NotConst(Exception):
+    def __init__(self, msg, loc=None):
+        super().__init__(msg)
+        self.msg, self.loc = msg, loc
+
+
+class ConstFail(Exception):
+    def __init__(self, msg, loc=None):
+        super().__init__(msg)
+        self.msg, self.loc = msg, loc
+
+
+class Ch:
+    """A Char value (kept apart from one-letter Strings)."""
+    __slots__ = ("c",)
+
+    def __init__(self, c):
+        self.c = c
+
+    def __eq__(self, o):
+        return isinstance(o, Ch) and o.c == self.c
+
+    def __hash__(self):
+        return hash(("ch", self.c))
+
+    def __lt__(self, o):
+        return self.c < o.c
+
+
+class _Ret(Exception):
+    def __init__(self, v):
+        self.v = v
+
+
+class _Jump(Exception):
+    def __init__(self, kind, label):
+        self.kind, self.label = kind, label
+
+
+def show(v):
+    """Text of a value exactly as the Nova runtime prints it."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v:
+            return "NaN"
+        if v in (float("inf"), float("-inf")):
+            return "Infinity" if v > 0 else "-Infinity"
+        a = abs(v)
+        if a != 0.0 and (a >= 1e7 or a < 1e-3):
+            sign, digits, exp = decimal.Decimal(repr(v)).normalize().as_tuple()
+            ds = "".join(map(str, digits))
+            e10 = len(ds) - 1 + exp
+            mant = ds[0] + "." + (ds[1:] or "0")
+            return ("-" if sign else "") + f"{mant}E{e10}"
+        if v == int(v):
+            return f"{v:.1f}"
+        return repr(v)
+    if isinstance(v, Ch):
+        return v.c
+    return v
+
+
+def is_const_fun(f):
+    return f is not None and "const" in getattr(f, "modifiers", ())
+
+
+class Interp:
+    def __init__(self, checker):
+        self.c = checker
+        self.steps = 0
+        self.depth = 0
+
+    def tick(self, loc):
+        self.steps += 1
+        if self.steps > BUDGET:
+            raise ConstFail(f"didn't finish within {BUDGET:,} steps (an endless loop?)", loc)
+
+    # ---------------------------------------------------------------- values
+    def check_int(self, v, loc, what):
+        if not I64_MIN <= v <= I64_MAX:
+            raise ConstFail(f"Int overflow in {what}", loc)
+        return v
+
+    def as_ty(self, v, t):
+        t = strip_ref(t)
+        if t is FLOAT and isinstance(v, int) and not isinstance(v, bool):
+            return float(v)
+        return v
+
+    # ---------------------------------------------------------------- functions
+    def call(self, f, args, loc):
+        # const funs have no side effects, so a result can be reused for the same arguments
+        cache = self.c.__dict__.setdefault("const_cache", {})
+        key = (id(f), tuple((type(a).__name__, a.c if isinstance(a, Ch) else a) for a in args))
+        if key in cache:
+            return cache[key]
+        r = self.call_uncached(f, args, loc)
+        cache[key] = r
+        return r
+
+    def call_uncached(self, f, args, loc):
+        self.depth += 1
+        if self.depth > 400:
+            raise ConstFail(f"'{f.name}' calls itself too deeply", loc)
+        try:
+            env = [{p.name: self.as_ty(a, p.ty) for p, a in zip(f.params, args)}]
+            body = f.decl.body
+            try:
+                if isinstance(body, A.Block):
+                    self.block(body, env)
+                    return None
+                return self.as_ty(self.expr(body, env), f.ret)
+            except _Ret as r:
+                return self.as_ty(r.v, f.ret)
+        finally:
+            self.depth -= 1
+
+    # ---------------------------------------------------------------- statements
+    def block(self, b, env, want_value=False):
+        env.append({})
+        try:
+            last = None
+            for i, s in enumerate(b.stmts):
+                last = self.stmt(s, env, want_value and i == len(b.stmts) - 1)
+            return last
+        finally:
+            env.pop()
+
+    def lookup(self, env, name, loc):
+        for scope in reversed(env):
+            if name in scope:
+                return scope
+        return None
+
+    def stmt(self, s, env, want_value=False):
+        self.tick(s.loc)
+        if isinstance(s, A.ExprStmt):
+            v = self.expr(s.expr, env)
+            return v if want_value else None
+        if isinstance(s, A.VarDecl):
+            v = self.expr(s.init, env) if s.init is not None else None
+            env[-1][s.name] = self.as_ty(v, getattr(s, "decl_ty", None) or getattr(s.init, "ty", None))
+            return None
+        if isinstance(s, A.Assign):
+            if not isinstance(s.target, A.Name):
+                raise NotConst("a const fun can only assign to its own local variables", s.loc)
+            scope = self.lookup(env, s.target.name, s.loc)
+            if scope is None:
+                raise NotConst(f"'{s.target.name}' isn't a local variable of the const fun", s.loc)
+            v = self.expr(s.value, env)
+            if s.op != "=":
+                v = self.binop(s.op[:-1], scope[s.target.name], v, s.loc, getattr(s.target, "ty", None))
+            scope[s.target.name] = self.as_ty(v, getattr(s.target, "ty", None))
+            return None
+        if isinstance(s, A.Return):
+            raise _Ret(self.expr(s.value, env) if s.value is not None else None)
+        if isinstance(s, A.Break):
+            raise _Jump("break", getattr(s, "label", None))
+        if isinstance(s, A.Continue):
+            raise _Jump("continue", getattr(s, "label", None))
+        if isinstance(s, A.While):
+            first = True
+            while True:
+                if not (s.do_while and first) and not self.expr(s.cond, env):
+                    break
+                first = False
+                try:
+                    self.block(s.body, env)
+                except _Jump as j:
+                    if j.label not in (None, s.label):
+                        raise
+                    if j.kind == "break":
+                        break
+                if s.do_while and not self.expr(s.cond, env):
+                    break
+            return None
+        if isinstance(s, A.For):
+            for item in self.iterate(s.iterable, env):
+                env.append({s.var: item})
+                try:
+                    self.block(s.body, env)
+                except _Jump as j:
+                    if j.label not in (None, s.label):
+                        raise
+                    if j.kind == "break":
+                        break
+                finally:
+                    env.pop()
+            return None
+        if isinstance(s, A.Block):
+            self.block(s, env)
+            return None
+        raise NotConst(f"a const fun can't use {type(s).__name__} statements", s.loc)
+
+    def iterate(self, it, env):
+        if isinstance(it, A.RangeExpr):
+            a, b = self.expr(it.start, env), self.expr(it.end, env)
+            step = self.expr(it.step, env) if it.step is not None else 1
+            if isinstance(a, Ch) or isinstance(b, Ch):
+                raise NotConst("a const fun can loop over Int ranges and strings", it.loc)
+            if step <= 0:
+                raise ConstFail(f"step must be positive, was {step}", it.loc)
+            if it.kind == "downTo":
+                return range(a, b - 1, -step)
+            if it.kind == "until":
+                return range(a, b, step)
+            return range(a, b + 1, step)
+        v = self.expr(it, env)
+        if isinstance(v, str):
+            return [Ch(c) for c in v]
+        raise NotConst("a const fun can loop over Int ranges and strings", it.loc)
+
+    # ---------------------------------------------------------------- expressions
+    def expr(self, e, env):
+        self.tick(e.loc)
+        v = self.expr_inner(e, env)
+        return self.as_ty(v, getattr(e, "ty", None))
+
+    def expr_inner(self, e, env):
+        if isinstance(e, A.IntLit):
+            return e.value
+        if isinstance(e, A.FloatLit):
+            return float(e.value)
+        if isinstance(e, A.BoolLit):
+            return bool(e.value)
+        if isinstance(e, A.StrLit):
+            return e.value
+        if isinstance(e, A.CharLit):
+            return Ch(e.value)
+        if isinstance(e, A.Template):
+            return "".join(p if isinstance(p, str) else show(self.expr(p, env)) for p in e.parts)
+        if isinstance(e, A.Name):
+            scope = self.lookup(env, e.name, e.loc)
+            if scope is not None:
+                return scope[e.name]
+            cv = self.c.const_values.get(e.name)
+            if cv is not None:
+                return cv
+            raise NotConst(f"'{e.name}' isn't a constant", e.loc)
+        if isinstance(e, A.Unary):
+            v = self.expr(e.operand, env)
+            if e.op == "-":
+                return self.check_int(-v, e.loc, "negation") if isinstance(v, int) and not isinstance(v, bool) else -v
+            if e.op == "+":
+                return v
+            if e.op == "!":
+                return not v
+            raise NotConst(f"a const fun can't use the {e.op} operator", e.loc)
+        if isinstance(e, A.Binary):
+            if e.op == "&&":
+                return bool(self.expr(e.left, env)) and bool(self.expr(e.right, env))
+            if e.op == "||":
+                return bool(self.expr(e.left, env)) or bool(self.expr(e.right, env))
+            return self.binop(e.op, self.expr(e.left, env), self.expr(e.right, env), e.loc, getattr(e, "ty", None))
+        if isinstance(e, A.IfExpr):
+            if self.expr(e.cond, env):
+                return self.branch(e.then, env)
+            if e.els is None:
+                return None
+            return self.branch(e.els, env)
+        if isinstance(e, A.WhenExpr):
+            subj = self.expr(e.subject, env) if e.subject is not None else None
+            for br in e.branches:
+                if not br.conds:
+                    return self.branch(br.body, env)
+                for cnd in br.conds:
+                    if isinstance(cnd, A.IsPattern):
+                        raise NotConst("a const fun can't use `is` checks", e.loc)
+                    if e.subject is None:
+                        hit = bool(self.expr(cnd, env))
+                    elif isinstance(cnd, A.RangeExpr):
+                        hit = subj in self.iterate(cnd, env)
+                    else:
+                        hit = subj == self.expr(cnd, env)
+                    if hit:
+                        return self.branch(br.body, env)
+            return None
+        if isinstance(e, A.Call):
+            return self.call_expr(e, env)
+        if isinstance(e, A.Member):
+            return self.member(self.expr(e.obj, env), e.name, [], e.loc)
+        if isinstance(e, A.Index):
+            v, i = self.expr(e.obj, env), self.expr(e.index, env)
+            if isinstance(v, str):
+                if not 0 <= i < len(v):
+                    raise ConstFail(f"index {i} is outside the string (length {len(v)})", e.loc)
+                return Ch(v[i])
+            raise NotConst("a const fun can only index strings", e.loc)
+        if isinstance(e, A.BlockExpr):
+            return self.block(e.block, env, want_value=True)
+        raise NotConst(f"a const fun can't use {describe(e)}", e.loc)
+
+    def branch(self, b, env):
+        if isinstance(b, A.Block):
+            return self.block(b, env, want_value=True)
+        return self.expr(b, env)
+
+    def binop(self, op, a, b, loc, ty):
+        if op == "+" and (isinstance(a, str) or isinstance(b, str)):
+            return show(a) + show(b)
+        if op in ("==", "!="):
+            r = a == b
+            return r if op == "==" else not r
+        if op in ("<", "<=", ">", ">="):
+            return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+        ints = isinstance(a, int) and isinstance(b, int) and not isinstance(a, bool) and not isinstance(b, bool) \
+            and strip_ref(ty) is not FLOAT
+        if ints:
+            if op == "+":
+                return self.check_int(a + b, loc, "addition")
+            if op == "-":
+                return self.check_int(a - b, loc, "subtraction")
+            if op == "*":
+                return self.check_int(a * b, loc, "multiplication")
+            if op in ("/", "%"):
+                if b == 0:
+                    raise ConstFail("division by zero", loc)
+                q = abs(a) // abs(b)
+                if (a < 0) != (b < 0):
+                    q = -q
+                return self.check_int(q, loc, "division") if op == "/" else a - b * q
+        else:
+            a, b = float(a), float(b)
+            if op == "+":
+                return a + b
+            if op == "-":
+                return a - b
+            if op == "*":
+                return a * b
+            if op == "/":
+                if b == 0.0:
+                    return float("nan") if a == 0.0 or a != a else (float("inf") if a > 0 else float("-inf"))
+                return a / b
+            if op == "%":
+                if b == 0.0:
+                    return float("nan")
+                import math
+                return math.fmod(a, b)
+        raise NotConst(f"a const fun can't use the {op} operator here", loc)
+
+    def call_expr(self, e, env):
+        c = e.callee
+        if isinstance(c, A.Name):
+            f = getattr(e, "fun", None) or self.c.funs.get(c.name)
+            args = [self.expr(a.value, env) for a in e.args]
+            if is_const_fun(f):
+                return self.call(f, args, e.loc)
+            if c.name in ("minOf", "maxOf") and args:
+                return min(args) if c.name == "minOf" else max(args)
+            if c.name == "abs" and len(args) == 1:
+                return self.check_int(abs(args[0]), e.loc, "abs") if isinstance(args[0], int) else abs(args[0])
+            raise NotConst(f"'{c.name}' isn't a const fun, so it can't run at compile time", e.loc)
+        if isinstance(c, A.Member):
+            recv = self.expr(c.obj, env)
+            args = [self.expr(a.value, env) for a in e.args]
+            return self.member(recv, c.name, args, e.loc, call=True)
+        raise NotConst("a const fun can only call other const funs", e.loc)
+
+    def member(self, v, name, args, loc, call=False):
+        if isinstance(v, str):
+            if name == "length":
+                return len(v)
+            fns = {
+                "uppercase": lambda: v.upper(), "lowercase": lambda: v.lower(), "trim": lambda: v.strip(),
+                "reversed": lambda: v[::-1], "isEmpty": lambda: v == "", "isNotEmpty": lambda: v != "",
+                "contains": lambda: show(args[0]) in v, "startsWith": lambda: v.startswith(show(args[0])),
+                "endsWith": lambda: v.endswith(show(args[0])), "repeat": lambda: v * max(args[0], 0),
+                "indexOf": lambda: v.find(show(args[0])), "toString": lambda: v,
+                "substring": lambda: self.substring(v, args, loc),
+                "toInt": lambda: self.to_int(v, loc), "toIntOrNull": lambda: self.to_int(v, loc, quiet=True),
+            }
+            if name in fns:
+                return fns[name]()
+        elif isinstance(v, Ch):
+            fns = {"code": lambda: ord(v.c), "isDigit": lambda: v.c.isdigit(), "isLetter": lambda: v.c.isalpha(),
+                   "isWhitespace": lambda: v.c.isspace(), "uppercase": lambda: v.c.upper(),
+                   "lowercase": lambda: v.c.lower(), "toString": lambda: v.c,
+                   "uppercaseChar": lambda: Ch(v.c.upper()), "lowercaseChar": lambda: Ch(v.c.lower()),
+                   "digitToInt": lambda: int(v.c)}
+            if name in fns:
+                return fns[name]()
+        elif isinstance(v, bool):
+            if name == "toString":
+                return show(v)
+        elif isinstance(v, int):
+            fns = {"toFloat": lambda: float(v), "toDouble": lambda: float(v), "toInt": lambda: v,
+                   "toString": lambda: str(v), "toChar": lambda: Ch(chr(v)),
+                   "coerceAtLeast": lambda: max(v, args[0]), "coerceAtMost": lambda: min(v, args[0])}
+            if name in fns:
+                return fns[name]()
+        elif isinstance(v, float):
+            fns = {"toInt": lambda: self.check_int(int(v), loc, "toInt") if v == v else 0, "toFloat": lambda: v,
+                   "toString": lambda: show(v)}
+            if name in fns:
+                return fns[name]()
+        raise NotConst(f"'{name}' can't run at compile time", loc)
+
+    def substring(self, v, args, loc):
+        a = args[0]
+        b = args[1] if len(args) > 1 else len(v)
+        if not 0 <= a <= b <= len(v):
+            raise ConstFail(f"substring({a}, {b}) is outside the string (length {len(v)})", loc)
+        return v[a:b]
+
+    def to_int(self, v, loc, quiet=False):
+        try:
+            return self.check_int(int(v.strip()), loc, "toInt")
+        except ValueError:
+            if quiet:
+                return None
+            raise ConstFail(f"\"{v}\" isn't a whole number", loc)
+
+
+def describe(e):
+    names = {"Lambda": "lambdas", "ListLit": "lists", "ObjectExpr": "objects", "Try": "try", "Elvis": "?:",
+             "NotNull": "!!", "AsExpr": "casts", "IsExpr": "is checks", "This": "this", "NullLit": "null"}
+    return names.get(type(e).__name__, type(e).__name__)
+
+
+# ---------------------------------------------------------------- validation of const fun bodies
+
+def validate(checker, f):
+    """Report what a const fun uses that can't run at compile time."""
+    for p in f.params:
+        if strip_ref(p.ty) not in CONST_TYPES:
+            checker.err(f"a const fun's parameters must be Int, Float, Bool, String or Char ('{p.name}' is {p.ty})",
+                        f.decl.loc)
+    if f.ret not in CONST_TYPES:
+        checker.err(f"a const fun must return Int, Float, Bool, String or Char (not {f.ret})", f.decl.loc)
+    if f.owner is not None or f.receiver is not None or f.type_params:
+        checker.err("const fun must be a plain top-level function (no class, receiver or type parameters)", f.decl.loc)
+    bad = []
+
+    def walk(n):
+        if n is None or isinstance(n, (str, int, float, bool)):
+            return
+        if isinstance(n, list):
+            for x in n:
+                walk(x)
+            return
+        if isinstance(n, (A.Lambda, A.ListLit, A.ObjectExpr, A.Try, A.This, A.LocalFun, A.Destructure, A.Defer,
+                          A.UnsafeBlock, A.Index)) and not isinstance(n, A.Index):
+            bad.append((n, describe(n)))
+            return
+        if isinstance(n, A.Call):
+            c = n.callee
+            if isinstance(c, A.Name):
+                g = getattr(n, "fun", None) or checker.funs.get(c.name)
+                if not is_const_fun(g) and c.name not in ("minOf", "maxOf", "abs"):
+                    bad.append((n, f"a call to '{c.name}', which isn't a const fun"))
+        if isinstance(n, A.Node) or hasattr(n, "__dataclass_fields__"):
+            for k in getattr(n, "__dataclass_fields__", {}):
+                if k in ("loc",):
+                    continue
+                walk(getattr(n, k))
+
+    walk(f.decl.body)
+    for n, what in bad[:3]:
+        checker.err(f"a const fun can't use {what}", n.loc,
+                    hint="const funs use Int, Float, Bool, String and Char values, if/when, loops and other const funs")
+
+
+def literal(v, cg_helpers):
+    """Rust code for a folded constant."""
+    fmt_float, rust_str, rust_char = cg_helpers
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return f"({v}i64)" if v < 0 else f"{v}i64"
+    if isinstance(v, float):
+        if v != v:
+            return "f64::NAN"
+        if v in (float("inf"), float("-inf")):
+            return "f64::INFINITY" if v > 0 else "f64::NEG_INFINITY"
+        code = fmt_float(v)
+        return f"({code})" if v < 0 else code
+    if isinstance(v, Ch):
+        return rust_char(v.c)
+    if isinstance(v, str):
+        return f"Str::new({rust_str(v)})"
+    return None

@@ -1,0 +1,18 @@
+// expect: const fun 'ratio' failed at compile time: division by zero
+// expect: const val 'BIG' failed: Int overflow in multiplication
+// expect: const val 'NOW' needs a value the compiler can compute: 'now' isn't a const fun
+// expect: a const fun can't use a call to 'println', which isn't a const fun
+// expect: a const fun's parameters must be Int, Float, Bool, String or Char ('xs' is List<Int>)
+// expect: didn't finish within
+const fun ratio(a: Int, b: Int): Int = a / b
+const fun loud(s: String): String { println(s); return s }
+const fun total(xs: List<Int>): Int = 0
+const fun spin(n: Int): Int { var i = 0; while (true) { i += 1 }; return i }
+fun now(): Int = 3
+const val BIG = 9000000000000000000 * 2
+const val NOW = now() + 1
+const val SPUN = spin(1)
+fun main() {
+    println(ratio(10, 0))
+    println(ratio(10, 2))
+}

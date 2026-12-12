@@ -173,7 +173,7 @@ class Parser:
                 mods.add("value")
                 continue
             if t.kind == "IDENT" and t.value in ("const", "lateinit") and self.peek(1).kind == "KEYWORD" \
-                    and self.peek(1).value in ("val", "var"):
+                    and self.peek(1).value in ("val", "var", "fun"):
                 self.next()
                 mods.add(t.value)
                 continue
@@ -263,9 +263,11 @@ class Parser:
             if in_class:
                 pd = A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
                 pd.annotations = anns
+                v.const = "const" in mods
                 self.parse_accessors(pd)
                 return pd
-            return A.TopVal(v.loc, v, const=False)
+            v.const = "const" in mods
+            return A.TopVal(v.loc, v, const="const" in mods)
         if in_class and t.is_kw("companion"):
             self.next()
             self.accept_kw("object")

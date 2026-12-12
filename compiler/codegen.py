@@ -1201,6 +1201,11 @@ class Gen:
     # ------------------------------------------------------------ expressions
     def gen(self, e):
         """Expression as an owned value."""
+        if hasattr(e, "const_value") and e.const_value is not None:
+            from . import consteval
+            lit = consteval.literal(e.const_value, (fmt_float, rust_str, rust_char))
+            if lit is not None:
+                return lit
         return getattr(self, "g_" + type(e).__name__)(e, "value")
 
     def place(self, e):
