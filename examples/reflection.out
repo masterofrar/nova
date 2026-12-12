@@ -1,0 +1,25 @@
+data Account (module reflection)
+  val user: String   -- "User name"
+  val age: Int   -- "Age"
+  val plan: Plan
+  val email: String?
+
+class Thermostat (module reflection)
+  var target: Float
+  val room: String
+  mut fun warmer(by: Float): Unit
+  mut fun cooler(by: Float): Unit
+  fun status(): String
+
+accepted: Account(user=nadia, age=34, plan=Pro, email=null)
+invalid:  User name must have 3 to 12 characters (got 2); Age must be between 13 and 120 (got 9)
+rejected: age: 'forty' isn't a valid Int
+rejected: no value for Account.user
+
+> status   kitchen is set to 21.0
+> warmer 1.5   ok
+> status   kitchen is set to 22.5
+> cooler 3   ok
+> status   kitchen is set to 19.5
+> explode   unknown command 'explode'
+> warmer   error: Thermostat.warmer takes 1 argument(s), got 0

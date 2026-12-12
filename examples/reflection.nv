@@ -1,0 +1,122 @@
+// Reflection: describe types, fill objects from text, validate with your own annotations,
+// and call methods by name.  Run: nova run examples/reflection.nv
+
+@Reflect
+enum class Plan { Free, Pro, Team }
+
+@Reflect
+data class Account(
+    @Label("User name") @Length(3, 12) val user: String,
+    @Label("Age") @Range(13, 120) val age: Int,
+    val plan: Plan = Plan.Free,
+    val email: String? = null
+)
+
+@Reflect
+class Thermostat(var target: Float, val room: String) {
+    mut fun warmer(by: Float) { target += by }
+    mut fun cooler(by: Float) { target -= by }
+    fun status(): String = "$room is set to $target"
+}
+
+// ---------------------------------------------------------------- 1. describe any @Reflect type
+
+fun <T : Reflect> describe(): String {
+    val t = T::class
+    val lines = mutableListOf("${t.kind} ${t.name} (module ${t.module})")
+    for (f in t.fields) {
+        val label = f.annotation("Label")?.arg(0)
+        lines.add("  ${if (f.isMutable()) "var" else "val"} ${f.name}: ${f.typeName}" + (if (label != null) "   -- \"$label\"" else ""))
+    }
+    for (m in t.methods) lines.add("  $m")
+    return lines.joinToString("\n")
+}
+
+// ---------------------------------------------------------------- 2. build an object from text fields
+
+fun parseField(typeName: String, text: String): Any? = when (typeName) {
+    "Int" -> text.toIntOrNull()
+    "Float" -> text.toFloatOrNull()
+    "Plan" -> Plan::class.enumValue(text).getOrNull()
+    else -> text
+}
+
+fun bind(t: TypeInfo, form: ref Map<String, String>): Result<Any, String> {
+    val values = mutableMapOf<String, Any>()
+    for (f in t.fields) {
+        val text = form[f.name] ?: continue
+        val v = parseField(f.typeName.removeSuffix("?"), text)
+            ?: return Err("${f.name}: '$text' isn't a valid ${f.typeName}")
+        values[f.name] = v
+    }
+    val made = t.construct(values)
+    if (made.isErr()) return Err(made.errorOrNull()!!.message)
+    return Ok(made!!)
+}
+
+// ---------------------------------------------------------------- 3. validate with annotations
+
+fun validate(value: Any): List<String> {
+    val t = Reflect.typeOf(value) ?: return ["not a @Reflect type"]
+    val problems = mutableListOf<String>()
+    for (f in t.fields) {
+        val v = Reflect.get(value, f.name)!!
+        val label = f.annotation("Label")?.arg(0) ?: f.name
+        val range = f.annotation("Range")
+        if (range != null && v is Int) {
+            val lo = range.arg(0)?.toIntOrNull() ?: 0
+            val hi = range.arg(1)?.toIntOrNull() ?: 0
+            if (v < lo || v > hi) problems.add("$label must be between $lo and $hi (got $v)")
+        }
+        val len = f.annotation("Length")
+        if (len != null && v is String) {
+            val lo = len.arg(0)?.toIntOrNull() ?: 0
+            val hi = len.arg(1)?.toIntOrNull() ?: 0
+            if (v.length < lo || v.length > hi) problems.add("$label must have $lo to $hi characters (got ${v.length})")
+        }
+    }
+    return problems
+}
+
+// ---------------------------------------------------------------- 4. call methods by name
+
+fun runCommand(device: mut ref Thermostat, line: String): String {
+    val words = line.split(" ")
+    val method = words[0]
+    val args = words.drop(1).map { val x: Any = it.toFloatOrNull() ?: 0.0; x }
+    val info = Thermostat::class.method(method) ?: return "unknown command '$method'"
+    val result = if (info.isMut()) Reflect.callMut(mut ref device, method, args) else Reflect.call(device, method, args)
+    if (result.isErr()) return "error: ${result.errorOrNull()!!.message}"
+    return result!!?.toString() ?: "ok"
+}
+
+fun main() {
+    println(describe<Account>())
+    println()
+    println(describe<Thermostat>())
+    println()
+
+    val forms = [
+        mapOf("user" to "nadia", "age" to "34", "plan" to "Pro"),
+        mapOf("user" to "al", "age" to "9"),
+        mapOf("user" to "omar", "age" to "forty"),
+        mapOf("age" to "30")
+    ]
+    for (form in forms) {
+        val result = bind(Account::class, form)
+        if (result.isErr()) {
+            println("rejected: ${result.errorOrNull()}")
+            continue
+        }
+        val account = result!!
+        val problems = validate(account)
+        if (problems.isEmpty()) println("accepted: $account")
+        else println("invalid:  ${problems.joinToString("; ")}")
+    }
+    println()
+
+    var t = Thermostat(21.0, "kitchen")
+    for (line in ["status", "warmer 1.5", "status", "cooler 3", "status", "explode", "warmer"]) {
+        println("> $line   ${runCommand(mut ref t, line)}")
+    }
+}

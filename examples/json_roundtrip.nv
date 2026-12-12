@@ -1,0 +1,80 @@
+// JSON round trip: turn typed data into JSON and back with @derive(Json), save it to a file,
+// read data from another system with different field names, and report bad input clearly.
+// Run: nova run examples/json_roundtrip.nv
+
+enum class Status { Pending, Paid, Shipped }
+
+@derive(Json)
+data class Customer(val id: Int, val name: String, val email: String? = null)
+
+@derive(Json)
+data class Line(val sku: String, val qty: Int, val price: Decimal)
+
+@derive(Json)
+data class Order(
+    val number: String,
+    val customer: Customer,
+    val lines: List<Line>,
+    val status: Status = Status.Pending,
+    @Json("created_at") val createdAt: DateTime,
+    val tags: Set<String> = setOf(),
+    val notes: Map<String, String> = mapOf(),
+    @JsonIgnore val cacheKey: String = ""
+) {
+    fun total(): Decimal {
+        var sum = Decimal.of(0)
+        for (l in lines) sum = sum + l.price * Decimal.of(l.qty)
+        return sum
+    }
+}
+
+fun main() {
+    val order = Order(
+        number = "A-1001",
+        customer = Customer(7, "Layla", "layla@example.com"),
+        lines = [Line("pen", 3, Decimal.parse("1.25")!!), Line("notebook", 1, Decimal.parse("4.90")!!)],
+        status = Status.Paid,
+        createdAt = DateTime.of(2026, 12, 12, 9, 30),
+        tags = setOf("gift", "express"),
+        notes = mapOf("door" to "ring twice"),
+        cacheKey = "local-only"
+    )
+
+    // 1. typed value -> JSON text
+    val text = Json.encodePretty(order)
+    println(text)
+
+    // 2. save and load
+    val path = Path.join(Fs.tempDir(), "nova_order_${Os.pid()}.json")
+    Fs.writeText(path, text)!!
+    val loaded = Order.fromJsonText(Fs.readText(path)!!)!!
+    Fs.remove(path)!!
+
+    // 3. the copy is equal, except the field marked @JsonIgnore, which gets its default
+    println("same order: ${loaded == order.copy(cacheKey = "")}")
+    println("total: ${loaded.total()}  (${loaded.lines.size} lines, status ${loaded.status})")
+
+    // 4. data from another system: renamed field, missing optional fields, numbers as numbers
+    val incoming = """{"number": "B-7", "customer": {"id": 9, "name": "Sam"},
+                      "lines": [{"sku": "mug", "qty": 2, "price": 6}],
+                      "created_at": "2026-12-01T08:00:00+03:00"}"""
+    val other = Json.decodeText<Order>(incoming)!!
+    println("${other.number}: ${other.customer.name}, email=${other.customer.email}, status=${other.status}, " +
+            "created ${other.createdAt}, total ${other.total()}")
+
+    // 5. lists of orders and plain values round-trip too
+    val batch = [order, other]
+    val back = Json.decodeText<List<Order>>(Json.encodeText(batch))!!
+    println("batch of ${back.size} round-trips: ${back.map { it.number } == batch.map { it.number }}")
+    println(Json.decodeText<Map<String, List<Int>>>("""{"a": [1, 2], "b": []}""")!!)
+
+    // 6. bad input says exactly what is wrong and where
+    val bad = [
+        """{"number": "C", "customer": {"id": "x", "name": "Bo"}, "lines": [], "created_at": "2026-01-01T00:00:00Z"}""",
+        """{"number": "C", "customer": {"id": 1, "name": "Bo"}, "lines": [{"sku": "a", "qty": 1}], "created_at": "2026-01-01T00:00:00Z"}""",
+        """{"number": "C", "customer": {"id": 1, "name": "Bo"}, "lines": [], "status": "Lost", "created_at": "2026-01-01T00:00:00Z"}""",
+        """{"number": "C", "customer": {"id": 1, "name": "Bo"}, "lines": [], "created_at": "yesterday"}""",
+        """{"number": "C", "customer": {"id": 1, "name": "Bo"}, "lines": [}"""
+    ]
+    for (b in bad) println(Order.fromJsonText(b).errorOrNull())
+}

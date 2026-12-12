@@ -2793,13 +2793,28 @@ class Checker:
             sc = self.smart_cast_of(e.left) if op == "&&" else self.negative_smart_cast_of(e.left)
             if sc and op == "||" and sc[1] != "nonnull":
                 sc = None
+            chain = None
+            left_chain = None
+            if op == "&&" and not sc and isinstance(e.left, A.Binary) and e.left.op == "&&":
+                # a && b && c: c sees what a and b narrowed (generated as a Rust `if let` chain)
+                left_chain = self.chain_of(e.left)
+                scs = [x for _, x in left_chain]
+                if any(scs) and not any(x and x[1] == "union" for x in scs):
+                    chain = scs
             if sc:
                 self.push_scope()
                 self.apply_smart(sc)
                 e.smart = sc
+            elif chain:
+                self.push_scope()
+                for x in chain:
+                    if x:
+                        self.apply_smart(x)
             self.check_expr(e.right, BOOL)
-            if sc:
+            if sc or chain:
                 self.pop_scope()
+            if chain:
+                e.chain = left_chain + self.chain_of(e.right)
             self.expect_type(e.right, BOOL)
             return BOOL
         if op == "in":
@@ -3083,6 +3098,15 @@ class Checker:
         self.push_scope()
         if sc:
             self.apply_smart(sc)
+        elif isinstance(e.cond, A.Binary) and e.cond.op == "&&":
+            # if (a != null && b is Int) { ... }: both are narrowed inside (Rust `if let` chains)
+            pairs = self.chain_of(e.cond)
+            scs = [x for _, x in pairs]
+            if any(scs) and not any(x and x[1] == "union" for x in scs):
+                e.smarts = pairs
+                for x in scs:
+                    if x:
+                        self.apply_smart(x)
         t1 = self.check_block(e.then, value_needed=not stmt, expected=expected)
         self.pop_scope()
         t2 = UNIT
@@ -3100,7 +3124,27 @@ class Checker:
             self.pop_scope()
         if stmt:
             return UNIT
+        if expected is not None and (strip_ref(expected) is ANY or (isinstance(expected, NullableTy) and expected.inner is ANY)) \
+                and self.assignable(t1, expected) and self.assignable(t2, expected):
+            return expected
         return self.join(t1, t2, e.loc)
+
+    def chain_of(self, cond):
+        """[(part, narrowing or None)] for `a && b && c`, reusing the narrowings recorded while checking it."""
+        if isinstance(cond, A.Binary) and cond.op == "&&":
+            if getattr(cond, "chain", None):
+                return list(cond.chain)
+            if isinstance(cond.left, A.Binary) and cond.left.op == "&&":
+                left = self.chain_of(cond.left)
+            else:
+                left = [(cond.left, getattr(cond, "smart", None) or self.smart_cast_of(cond.left))]
+            return left + self.chain_of(cond.right)
+        return [(cond, self.smart_cast_of(cond))]
+
+    def conjuncts(self, cond):
+        if isinstance(cond, A.Binary) and cond.op == "&&":
+            return self.conjuncts(cond.left) + self.conjuncts(cond.right)
+        return [cond]
 
     def smart_cast_of(self, cond):
         """(name, kind, new_type) if the condition narrows a local variable."""
@@ -3147,8 +3191,12 @@ class Checker:
         else:
             nt = RefTy(target) if not is_cheap(target) else target
         nv = self.scope.define(VarInfo(v.name, nt, False, v.kind if v.kind != "global" else "local", smart=kind))
-        self.smart_count = getattr(self, "smart_count", 0) + 1
-        nv.rust_name = f"{v.name}__s{self.smart_count}"
+        prev = getattr(self, "smart_binding", {}).get(id(sc))
+        if prev is not None:
+            nv.rust_name = prev.rust_name       # the same narrowing seen again (an if and its condition)
+        else:
+            self.smart_count = getattr(self, "smart_count", 0) + 1
+            nv.rust_name = f"{v.name}__s{self.smart_count}"
         nv.box_ref = kind in ("nonnull", "union")
         nv.orig = getattr(v, "orig", None) or v
         nv.reassign_ok = reassign_ok
@@ -3212,6 +3260,11 @@ class Checker:
             bt = self.check_block(br.body, value_needed=not stmt, expected=hint)
             self.pop_scope()
             if not stmt:
+                if expected is not None and strip_ref(expected) in (ANY,) or \
+                        (isinstance(expected, NullableTy) and expected.inner is ANY):
+                    if result is None or self.assignable(result, expected):
+                        result = expected if self.assignable(bt, expected) else self.join(result, bt, br.loc or e.loc)
+                        continue
                 result = self.join(result, bt, br.loc or e.loc)
         # exhaustiveness
         exhaustive = has_else

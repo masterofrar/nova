@@ -1,0 +1,37 @@
+// `if (a != null && b is T)` narrows both; a when/if typed Any? accepts mixed branches
+fun pick(kind: String, text: String): Any? = when (kind) {
+    "int" -> text.toIntOrNull()
+    "float" -> text.toFloatOrNull()
+    "bool" -> text == "yes"
+    else -> text
+}
+
+fun describe(name: String?, value: Any?): String {
+    if (name != null && value is Int && value > 10) return "${name.uppercase()} is big: ${value + 1}"
+    if (name != null && value is String) return "$name says ${value.length} letters"
+    return "other"
+}
+
+fun main() {
+    println(pick("int", "42"))
+    println(pick("float", "2.5"))
+    println(pick("bool", "yes"))
+    println(pick("text", "hi"))
+    println(describe("n", 41))
+    println(describe("s", "hello"))
+    println(describe(null, 41))
+    println(describe("n", 3))
+    val a: Any? = if (true) 1 else "one"
+    println(a)
+    println(deep(Box(2), "ab"))
+    println(deep(Box(2), "abc"))
+    println(deep(null, "ab"))
+    val ok = Box(3).let { b -> val s: Any? = "xyz"; b.x > 0 && s is String && s.length == b.x }
+    println(ok)
+}
+
+data class Box(val x: Int)
+fun deep(a: Box?, b: Any?): String {
+    if (a != null && a.x > 1 && b is String && b.length == a.x) return "match ${a.x} ${b.uppercase()}"
+    return "no"
+}

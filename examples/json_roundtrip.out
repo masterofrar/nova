@@ -1,0 +1,39 @@
+{
+  "number": "A-1001",
+  "customer": {
+    "id": 7,
+    "name": "Layla",
+    "email": "layla@example.com"
+  },
+  "lines": [
+    {
+      "sku": "pen",
+      "qty": 3,
+      "price": "1.25"
+    },
+    {
+      "sku": "notebook",
+      "qty": 1,
+      "price": "4.90"
+    }
+  ],
+  "status": "Paid",
+  "created_at": "2026-12-12T09:30:00.000Z",
+  "tags": [
+    "gift",
+    "express"
+  ],
+  "notes": {
+    "door": "ring twice"
+  }
+}
+same order: true
+total: 8.65  (2 lines, status Paid)
+B-7: Sam, email=null, status=Pending, created 2026-12-01T05:00:00.000Z, total 12
+batch of 2 round-trips: true
+{a=[1, 2], b=[]}
+JSON error at $.customer.id: expected a whole number but found a string
+JSON error at $.lines[0]: missing field "price"
+JSON error at $.status: "Lost" isn't a Status (expected one of Pending, Paid, Shipped)
+JSON error at $.created_at: 'yesterday' is not an ISO 8601 date-time (like 2026-12-11T14:05:00Z)
+JSON error at line 1, column 64: unexpected character

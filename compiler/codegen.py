@@ -1499,6 +1499,14 @@ class Gen:
             return call
         if op in ("&&", "||"):
             sc = getattr(e, "smart", None)
+            if getattr(e, "chain", None):
+                parts = []
+                for cnd, x in e.chain:
+                    if x:
+                        parts.append(f"let Some({self.smart_name(x)}) = {self.smart_source(x[0], x[1], x[2])}")
+                    else:
+                        parts.append(f"({self.gen(cnd)})")
+                return f"(if {' && '.join(parts)} {{ true }} else {{ false }})"
             left = self.gen(e.left)
             if sc:
                 v, kind, target = sc
@@ -1756,6 +1764,14 @@ class Gen:
         if sc:
             v, kind, target = sc
             head = f"if let Some({self.smart_name(sc)}) = {self.smart_source(v, kind, target)}"
+        elif getattr(e, "smarts", None):
+            parts = []
+            for cnd, x in e.smarts:
+                if x:
+                    parts.append(f"let Some({self.smart_name(x)}) = {self.smart_source(x[0], x[1], x[2])}")
+                else:
+                    parts.append(f"({self.gen(cnd)})")
+            head = "if " + " && ".join(parts)
         else:
             neg = getattr(e, "neg_smart", None) if e.els is not None else None
             if neg:
@@ -2110,7 +2126,7 @@ class Gen:
             return f"{e.fun.native or e.fun.name}({self.gen_args(e.resolved)})"
         if k == "fun":
             f = e.fun
-            name = self.fname(f)
+            name = self.fname(f) + self.native_fish(f, e)
             args = self.gen_args(e.resolved)
             for kind, ref in getattr(e, "ctx_args", []) or []:
                 code = rid(ref) if kind == "param" else f"__ctx{ref}"
