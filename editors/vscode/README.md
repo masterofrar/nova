@@ -11,7 +11,7 @@ Language support for [Nova](../../README.md) `.nv` files:
 - standard-library completion after a dot: `Fs.`, `Json.`, `Http.`, `5.` (durations), and the members of
   variables such as `server.` or `req.`; hover a standard-library type to see its members
 - snippets: `main`, `fun`, `class`, `data`, `when`, `for`, `spawn`, `taskScope`, `select`, `test`, `bench`,
-  `httpserver`, `readfile` and more
+  `httpserver`, `readfile`, `seq`, `derivejson`, `reflect`, `contextfun`, `constfun` and more
 - **Run** (the ▶ button or Ctrl+F5), **Build** (Ctrl+Shift+B), **Show Generated Rust**, **Run Test Suite**,
   **Run Tests in This File** (`nova test`) and **Run Benchmarks in This File** (`nova bench`)
 

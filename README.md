@@ -20,12 +20,13 @@ fun main() {
 }
 ```
 
-**Status: prototype, Stages 1, 2, 3 and 5 done.** The core language works, including C#/Java-style
-inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop) and
-concurrency (threads, channels, parallel loops, async/await). The standard library covers
-files, processes, time, math, JSON/CSV/TOML, regular expressions, hashing, logging, TCP/UDP,
-an HTTP client and server, SQLite and a test runner. Reflection and more tooling come
-later (see the roadmap below).
+**Status: prototype, Stages 1 to 5 done.** The core language works, including C#/Java-style
+inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop),
+concurrency (threads, channels, parallel loops, async/await), and reflection and compile-time
+features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, tagged templates,
+context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
+regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, SQLite and a test
+runner. More tooling comes next (see the roadmap below).
 
 ## Requirements
 
@@ -58,7 +59,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.4.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.5.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -470,6 +471,116 @@ val total = taskScope {                       // every task inside finishes befo
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
 `.await` or channel wait. The scope then raises the first real error.
 
+### Reflection and compile-time features
+
+Reflection is opt-in: only types marked `@Reflect` carry type information, so everything else
+costs nothing. `@derive(...)` asks the compiler to write common code for you.
+
+```kotlin
+@derive(Json)                       // also implies @Reflect
+data class User(
+    val id: Int,
+    @Json("user_name") val name: String,   // a different name in JSON
+    val tags: List<String> = [],
+    val email: String? = null
+)
+
+@derive(Ord)                        // compareTo by properties in order: <, >, sorted()
+data class Version(val major: Int, val minor: Int)
+
+@derive(Eq, Hash, Debug, Default)   // ==, use in sets/maps, readable printing, Settings.default()
+class Settings(val volume: Int, val theme: String)
+
+fun main() {
+    val text = Json.encodeText(User(1, "ann", ["admin"]))
+    println(text)                                    // {"id":1,"user_name":"ann","tags":["admin"],"email":null}
+    val back = Json.decodeText<User>(text)!!         // or User.fromJsonText(text)
+    println(back.name)
+    println(Json.decodeText<User>("""{"id": "x"}""").errorOrNull())
+    // JSON error at $.id: expected a whole number but found a string
+
+    println(Version(1, 2) < Version(1, 10))          // true
+    println(Settings.default())                      // Settings(volume=0, theme=)
+
+    val t = User::class                              // the TypeInfo of a @Reflect type
+    for (f in t.fields) println("${f.name}: ${f.typeName}")
+    val u = User(2, "bo")
+    println(Reflect.get(u, "name"))                  // Ok(bo)
+}
+```
+
+`Reflect` can also set `var` fields (`Reflect.set(mut ref x, "count", 5)`), call methods by name
+(`Reflect.call(x, "status")`, `Reflect.callMut` for methods that change the object), build objects
+from a map (`Point::class.construct(mapOf("x" to 1, "y" to 2))`), and read your own annotations
+(`field.annotation("Range")?.arg(0)`). Mismatches return a `ReflectError`; they never crash.
+In generic code, `<T : Reflect>` gives you `T::class` and `Json.encode`/`Json.decode`.
+See `examples/reflection.nv` and `examples/json_roundtrip.nv`.
+
+**`const fun` and `const val`** run inside the compiler when their inputs are constants, so the
+program just contains the answer:
+
+```kotlin
+const fun fib(n: Int): Int = if (n < 2) n else fib(n - 1) + fib(n - 2)
+const val FIB_40 = fib(40)            // computed while compiling: 102334155
+const val LIMIT = 1000 * 4
+```
+
+A const fun can use Int, Float, Bool, String and Char values, if/when, loops and other const
+funs. Mistakes such as dividing by zero or an endless loop are compile errors.
+
+**Generators and lazy sequences.** `seq { }` produces values one at a time with `yield`; nothing
+runs until a value is asked for, so a sequence can be infinite. `asSequence()` makes list and range
+queries lazy too.
+
+```kotlin
+fun fibs(): Sequence<Int> = seq {
+    var a = 0
+    var b = 1
+    while (true) {
+        yield(a)
+        val next = a + b
+        a = b
+        b = next
+    }
+}
+
+fun main() {
+    println(fibs().filter { it % 2 == 0 }.take(5).toList())        // [0, 2, 8, 34, 144]
+    println((1..1000000000).asSequence().map { it * it }.first { it > 50 })
+    println(generateSequence(1) { if (it < 100) it * 3 else null }.toList())
+}
+```
+
+**Tagged templates.** Writing `name"..."` passes the text and the values separately to the function
+`name`, so values are handled safely. Built in: `sql` (values become query parameters, never SQL
+text), `html` (values are escaped) and `url` (values are percent-encoded). Any function that takes a
+`Template` can be a tag.
+
+```kotlin
+val name = "Robert'); drop table users;--"
+val rows = db.select(sql"select * from users where name = $name")!!   // the name is a parameter
+println(html"<p>$comment</p>")                            // <, >, & and quotes are escaped
+fun shout(t: Template): String = t.build { it.toString().uppercase() }
+println(shout"hello ${"world"}")                          // hello WORLD
+```
+
+**Context parameters** pass things like a logger or settings through a chain of calls without
+writing them at every call:
+
+```kotlin
+context(log: Logger)
+fun save(name: String) { log.info("saving $name") }
+
+context(log: Logger)
+fun saveAll(names: List<String>) { for (n in names) save(n) }   // the logger is passed along
+
+fun main() {
+    context(Log.logger("app")) {
+        saveAll(["a", "b"])
+    }
+}
+```
+
 ## Standard library
 
 Everything below is available in every program; there's nothing to import. Functions that can
@@ -482,7 +593,10 @@ with `!!`.
 | Operating system | `Os` (environment variables, arguments, cwd, platform, exit), `Process` (run with captured output, shell, spawn with pipes), `Cli` (flags, options with defaults, positional arguments, subcommands, generated help) |
 | Time | `Duration` (`5.sec`, `200.ms`, `2.hours`; `sleep(200.ms)` works), `Instant` (timing), `DateTime` (UTC, ISO 8601 parse and format, `format("EEE d MMM yyyy")`, calendar arithmetic) |
 | Math | `Math` (trigonometry, logs, powers, rounding, gcd/lcm, primes), `Random` (seeded and repeatable, or unseeded), `BigInt` (any size), `Decimal` (exact, for money), `Stats` (mean, median, percentiles, standard deviation, correlation) |
-| Data formats | `Json` (parse, build, path lookups like `"users[0].name"`, pretty printing), `Csv` (RFC 4180 quoting, records with headers), `Toml` (configuration files, read into `Json`) |
+| Data formats | `Json` (parse, build, path lookups like `"users[0].name"`, pretty printing; `Json.encode`/`Json.decode` for your own `@derive(Json)` classes), `Csv` (RFC 4180 quoting, records with headers), `Toml` (configuration files, read into `Json`) |
+| Sequences | `Sequence<T>` (lazy `map`, `filter`, `take`, `drop`, `flatMap`, `chunked`, `distinct`...), `seq { yield x }`, `asSequence()`, `generateSequence`, `sequenceOf` |
+| Reflection | `Reflect` (`typeOf`, `get`, `set`, `call`, `callMut`, `construct`, `fieldValues`, `forName`), `TypeInfo`, `FieldInfo`, `MethodInfo`, `AnnotationInfo`, `ReflectError` |
+| Templates | `Template`, and the `sql`, `html` and `url` tags; `Database.run`/`select` take a `sql"..."` query |
 | Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, flags), `"\\d+".toRegex()` |
 | Hashing and encoding | `Hash` (SHA-256, HMAC-SHA256, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
 | Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
@@ -588,6 +702,7 @@ Inheritance is lowered to Rust in four steps:
 
 ```
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  borrows.py  codegen.py
+            derive.py (@derive)  reflectgen.py (@Reflect tables, JSON codecs)  consteval.py (const fun)
             cheader.py  driver.py
 stdlib/     the standard library's Nova declarations (time, os, math, data, sys, net, db); the classes
             marked @native are implemented in the runtime
@@ -596,7 +711,8 @@ runtime/    nova_rt Rust crate: strings, printing, collections, concurrency (con
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime
             errors), unit/ (files for `nova test`)
 examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
-            http_server (a JSON API that tests itself), clib (a C program calling a Nova library)
+            http_server (a JSON API that tests itself), reflection, json_roundtrip, clib (a C program
+            calling a Nova library)
 ```
 
 ## Roadmap
@@ -606,7 +722,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 1. Core language | syntax, types, null safety, classes, inheritance, interfaces, enums with members, unions, sealed and nested classes, objects, anonymous objects, value classes, secondary constructors, Any, lambdas and function values, local functions, collections (List, Map, Set, Pair), destructuring, generics with bounds, extensions, Result, properties, operators, infix functions, scope functions, static members, overloading, visibility | **done** |
 | 2. Safety | ownership and borrow checker (moves, partial moves, borrow lifetimes, loops, lambdas, calls), `consume fun`, `Rc`/`Weak`, `SharedRw`, `AtomicBool`, Send checks, `deinit`, `defer`, `unsafe`, `Ptr<T>`, `extern "C"`, C number types, `@repr(C)`, `@export` + `nova build --lib`, overflow checks | **done** |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
-| 4. Reflection | `@Reflect`, `@derive`, `const fun`, generators | planned |
+| 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
 | 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
 | 6. Tools and platforms | VS Code extension (errors, hover, go to definition, outline, standard-library completion, run/build/test) | **started** |
 | | `nova new/fmt`, a language server for other IDEs, cross-compilation targets, CI | planned |
@@ -635,6 +751,18 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.
 - Error messages for rare cases come from the Rust backend, labelled as such.
 
+Reflection and compile-time limits:
+
+- `@Reflect` isn't available on generic classes, interfaces or objects. Methods with type
+  parameters, function parameters or `mut ref` parameters can't be called through reflection.
+- Values read through reflection are copies placed in an `Any`.
+- `const fun` works with Int, Float, Bool, String and Char values (not lists or objects) and
+  must be a top-level function.
+- Each running generator (`seq { }`) uses its own thread while a consumer is reading it, like
+  async tasks do; it stops as soon as the consumer stops asking.
+- Context parameters work on top-level functions (not on methods, extensions or async
+  functions), and a `context(...)` block can't hold two values of the same type.
+
 Standard library limits:
 
 - HTTP is HTTP/1.1 over plain TCP. TLS (https), HTTP/2 and compression aren't included yet;
@@ -643,7 +771,7 @@ Standard library limits:
   services and tools, not for tens of thousands of idle connections.
 - `DateTime` is UTC only; time zones aren't included yet.
 - `Regex` has no look-ahead or look-behind.
-- `Json` values can't be turned into your own data classes automatically yet; that comes with
-  reflection (Stage 4). Read fields with `json["name"]?.asString()` and similar.
+- Unions and open/abstract classes can't be turned into JSON automatically; data classes,
+  plain classes, enums, lists, maps and sets can.
 - `Sqlite` needs the SQLite library on the machine that builds the program (`libsqlite3-dev`
   on Linux; macOS has it built in).

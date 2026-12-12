@@ -237,5 +237,47 @@
       "val ${1:text} = Fs.readText(\"${2:path}\")?"
     ],
     "description": "Read a text file (propagating the error)"
+  },
+  "Generator": {
+    "prefix": "seq",
+    "body": [
+      "seq {",
+      "\tyield(${1:value})",
+      "}"
+    ],
+    "description": "A lazy sequence produced with yield"
+  },
+  "JSON data class": {
+    "prefix": "derivejson",
+    "body": [
+      "@derive(Json)",
+      "data class ${1:Name}(val ${2:id}: ${3:Int})"
+    ],
+    "description": "A data class that converts to and from JSON"
+  },
+  "Reflect class": {
+    "prefix": "reflect",
+    "body": [
+      "@Reflect",
+      "class ${1:Name}(${2:})"
+    ],
+    "description": "A class with runtime type information"
+  },
+  "Context function": {
+    "prefix": "contextfun",
+    "body": [
+      "context(${1:log}: ${2:Logger})",
+      "fun ${3:name}() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A function with a context parameter"
+  },
+  "Const function": {
+    "prefix": "constfun",
+    "body": [
+      "const fun ${1:name}(${2:n}: Int): Int = ${3:n}"
+    ],
+    "description": "A function the compiler can run"
   }
 }

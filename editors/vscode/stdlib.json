@@ -206,6 +206,31 @@
      "name": "of",
      "kind": "method",
      "sig": "fun of(values: ref Map<String, String>): Json"
+    },
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun <T> encode(value: ref T): Json"
+    },
+    {
+     "name": "encodeText",
+     "kind": "method",
+     "sig": "fun <T> encodeText(value: ref T): String"
+    },
+    {
+     "name": "encodePretty",
+     "kind": "method",
+     "sig": "fun <T> encodePretty(value: ref T): String"
+    },
+    {
+     "name": "decode",
+     "kind": "method",
+     "sig": "fun <T> decode(json: Json): Result<T, String>"
+    },
+    {
+     "name": "decodeText",
+     "kind": "method",
+     "sig": "fun <T> decodeText(text: String): Result<T, String>"
     }
    ]
   },
@@ -363,6 +388,16 @@
    "ctor": null,
    "members": [
     {
+     "name": "run",
+     "kind": "method",
+     "sig": "fun run(query: SqlQuery): Result<Int, String>"
+    },
+    {
+     "name": "select",
+     "kind": "method",
+     "sig": "fun select(query: SqlQuery): Result<List<Json>, String>"
+    },
+    {
      "name": "execute",
      "kind": "method",
      "sig": "fun execute(sql: String, vararg params: Json): Result<Int, String>"
@@ -439,6 +474,16 @@
    "module": "db",
    "ctor": null,
    "members": [
+    {
+     "name": "run",
+     "kind": "method",
+     "sig": "fun run(query: SqlQuery): Result<Int, String>"
+    },
+    {
+     "name": "select",
+     "kind": "method",
+     "sig": "fun select(query: SqlQuery): Result<List<Json>, String>"
+    },
     {
      "name": "execute",
      "kind": "method",
@@ -1888,6 +1933,470 @@
    ],
    "statics": []
   },
+  "ReflectError": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "kind",
+     "kind": "property",
+     "sig": "val kind: String"
+    },
+    {
+     "name": "message",
+     "kind": "property",
+     "sig": "val message: String"
+    }
+   ],
+   "statics": []
+  },
+  "AnnotationInfo": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "name",
+     "kind": "property",
+     "sig": "val name: String"
+    },
+    {
+     "name": "args",
+     "kind": "property",
+     "sig": "val args: List<String>"
+    },
+    {
+     "name": "arg",
+     "kind": "method",
+     "sig": "fun arg(index: Int): String?"
+    }
+   ],
+   "statics": []
+  },
+  "FieldInfo": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "name",
+     "kind": "property",
+     "sig": "val name: String"
+    },
+    {
+     "name": "typeName",
+     "kind": "property",
+     "sig": "val typeName: String"
+    },
+    {
+     "name": "isMutable",
+     "kind": "method",
+     "sig": "fun isMutable(): Bool"
+    },
+    {
+     "name": "isNullable",
+     "kind": "method",
+     "sig": "fun isNullable(): Bool"
+    },
+    {
+     "name": "annotations",
+     "kind": "property",
+     "sig": "val annotations: List<AnnotationInfo>"
+    },
+    {
+     "name": "annotation",
+     "kind": "method",
+     "sig": "fun annotation(name: String): AnnotationInfo?"
+    },
+    {
+     "name": "hasAnnotation",
+     "kind": "method",
+     "sig": "fun hasAnnotation(name: String): Bool"
+    }
+   ],
+   "statics": []
+  },
+  "ParamInfo": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "name",
+     "kind": "property",
+     "sig": "val name: String"
+    },
+    {
+     "name": "typeName",
+     "kind": "property",
+     "sig": "val typeName: String"
+    }
+   ],
+   "statics": []
+  },
+  "MethodInfo": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "name",
+     "kind": "property",
+     "sig": "val name: String"
+    },
+    {
+     "name": "params",
+     "kind": "property",
+     "sig": "val params: List<ParamInfo>"
+    },
+    {
+     "name": "returnType",
+     "kind": "property",
+     "sig": "val returnType: String"
+    },
+    {
+     "name": "isMut",
+     "kind": "method",
+     "sig": "fun isMut(): Bool"
+    },
+    {
+     "name": "annotations",
+     "kind": "property",
+     "sig": "val annotations: List<AnnotationInfo>"
+    },
+    {
+     "name": "annotation",
+     "kind": "method",
+     "sig": "fun annotation(name: String): AnnotationInfo?"
+    },
+    {
+     "name": "hasAnnotation",
+     "kind": "method",
+     "sig": "fun hasAnnotation(name: String): Bool"
+    }
+   ],
+   "statics": []
+  },
+  "TypeInfo": {
+   "kind": "class",
+   "module": "reflect",
+   "ctor": null,
+   "members": [
+    {
+     "name": "name",
+     "kind": "property",
+     "sig": "val name: String"
+    },
+    {
+     "name": "module",
+     "kind": "property",
+     "sig": "val module: String"
+    },
+    {
+     "name": "kind",
+     "kind": "property",
+     "sig": "val kind: String"
+    },
+    {
+     "name": "fields",
+     "kind": "property",
+     "sig": "val fields: List<FieldInfo>"
+    },
+    {
+     "name": "methods",
+     "kind": "property",
+     "sig": "val methods: List<MethodInfo>"
+    },
+    {
+     "name": "enumCases",
+     "kind": "property",
+     "sig": "val enumCases: List<String>"
+    },
+    {
+     "name": "unionMembers",
+     "kind": "property",
+     "sig": "val unionMembers: List<String>"
+    },
+    {
+     "name": "supertypes",
+     "kind": "property",
+     "sig": "val supertypes: List<String>"
+    },
+    {
+     "name": "annotations",
+     "kind": "property",
+     "sig": "val annotations: List<AnnotationInfo>"
+    },
+    {
+     "name": "field",
+     "kind": "method",
+     "sig": "fun field(name: String): FieldInfo?"
+    },
+    {
+     "name": "method",
+     "kind": "method",
+     "sig": "fun method(name: String): MethodInfo?"
+    },
+    {
+     "name": "annotation",
+     "kind": "method",
+     "sig": "fun annotation(name: String): AnnotationInfo?"
+    },
+    {
+     "name": "hasAnnotation",
+     "kind": "method",
+     "sig": "fun hasAnnotation(name: String): Bool"
+    },
+    {
+     "name": "isInstance",
+     "kind": "method",
+     "sig": "fun isInstance(value: Any): Bool"
+    },
+    {
+     "name": "construct",
+     "kind": "method",
+     "sig": "fun construct(values: ref Map<String, Any>): Result<Any, ReflectError>"
+    },
+    {
+     "name": "enumValue",
+     "kind": "method",
+     "sig": "fun enumValue(name: String): Result<Any, ReflectError>"
+    }
+   ],
+   "statics": []
+  },
+  "Reflect": {
+   "kind": "object",
+   "module": "reflect",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "typeOf",
+     "kind": "method",
+     "sig": "fun <T> typeOf(value: ref T): TypeInfo?"
+    },
+    {
+     "name": "forName",
+     "kind": "method",
+     "sig": "fun forName(name: String): TypeInfo?"
+    },
+    {
+     "name": "types",
+     "kind": "method",
+     "sig": "fun types(): List<TypeInfo>"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun <T> get(target: ref T, field: String): Result<Any?, ReflectError>"
+    },
+    {
+     "name": "fieldValues",
+     "kind": "method",
+     "sig": "fun <T> fieldValues(target: ref T): Result<Map<String, Any?>, ReflectError>"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun <T> set(target: mut ref T, field: String, value: Any?): Result<Unit, ReflectError>"
+    },
+    {
+     "name": "call",
+     "kind": "method",
+     "sig": "fun <T> call(target: ref T, method: String, args: ref List<Any> = …): Result<Any?, ReflectError>"
+    },
+    {
+     "name": "callMut",
+     "kind": "method",
+     "sig": "fun <T> callMut(target: mut ref T, method: String, args: ref List<Any> = …): Result<Any?, ReflectError>"
+    },
+    {
+     "name": "construct",
+     "kind": "method",
+     "sig": "fun <T> construct(values: ref Map<String, Any>): Result<T, ReflectError>"
+    },
+    {
+     "name": "toJson",
+     "kind": "method",
+     "sig": "fun <T> toJson(target: ref T): Result<Json, ReflectError>"
+    }
+   ]
+  },
+  "Sequence": {
+   "kind": "class",
+   "module": "seq",
+   "ctor": null,
+   "members": [
+    {
+     "name": "map",
+     "kind": "method",
+     "sig": "fun <R> map(transform: (T) -> R): Sequence<R>"
+    },
+    {
+     "name": "mapIndexed",
+     "kind": "method",
+     "sig": "fun <R> mapIndexed(transform: (Int, T) -> R): Sequence<R>"
+    },
+    {
+     "name": "mapNotNull",
+     "kind": "method",
+     "sig": "fun <R> mapNotNull(transform: (T) -> R?): Sequence<R>"
+    },
+    {
+     "name": "flatMap",
+     "kind": "method",
+     "sig": "fun <R> flatMap(transform: (T) -> Sequence<R>): Sequence<R>"
+    },
+    {
+     "name": "filter",
+     "kind": "method",
+     "sig": "fun filter(predicate: (T) -> Bool): Sequence<T>"
+    },
+    {
+     "name": "filterNot",
+     "kind": "method",
+     "sig": "fun filterNot(predicate: (T) -> Bool): Sequence<T>"
+    },
+    {
+     "name": "take",
+     "kind": "method",
+     "sig": "fun take(n: Int): Sequence<T>"
+    },
+    {
+     "name": "drop",
+     "kind": "method",
+     "sig": "fun drop(n: Int): Sequence<T>"
+    },
+    {
+     "name": "takeWhile",
+     "kind": "method",
+     "sig": "fun takeWhile(predicate: (T) -> Bool): Sequence<T>"
+    },
+    {
+     "name": "dropWhile",
+     "kind": "method",
+     "sig": "fun dropWhile(predicate: (T) -> Bool): Sequence<T>"
+    },
+    {
+     "name": "onEach",
+     "kind": "method",
+     "sig": "fun onEach(action: (T) -> Unit): Sequence<T>"
+    },
+    {
+     "name": "distinct",
+     "kind": "method",
+     "sig": "fun distinct(): Sequence<T>"
+    },
+    {
+     "name": "chunked",
+     "kind": "method",
+     "sig": "fun chunked(size: Int): Sequence<List<T>>"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(other: Sequence<T>): Sequence<T>"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<T>"
+    },
+    {
+     "name": "toSet",
+     "kind": "method",
+     "sig": "fun toSet(): Set<T>"
+    },
+    {
+     "name": "forEach",
+     "kind": "method",
+     "sig": "fun forEach(action: (T) -> Unit)"
+    },
+    {
+     "name": "count",
+     "kind": "method",
+     "sig": "fun count(): Int"
+    },
+    {
+     "name": "count",
+     "kind": "method",
+     "sig": "fun count(predicate: (T) -> Bool): Int"
+    },
+    {
+     "name": "first",
+     "kind": "method",
+     "sig": "fun first(): T"
+    },
+    {
+     "name": "first",
+     "kind": "method",
+     "sig": "fun first(predicate: (T) -> Bool): T"
+    },
+    {
+     "name": "firstOrNull",
+     "kind": "method",
+     "sig": "fun firstOrNull(): T?"
+    },
+    {
+     "name": "last",
+     "kind": "method",
+     "sig": "fun last(): T"
+    },
+    {
+     "name": "lastOrNull",
+     "kind": "method",
+     "sig": "fun lastOrNull(): T?"
+    },
+    {
+     "name": "elementAtOrNull",
+     "kind": "method",
+     "sig": "fun elementAtOrNull(index: Int): T?"
+    },
+    {
+     "name": "find",
+     "kind": "method",
+     "sig": "fun find(predicate: (T) -> Bool): T?"
+    },
+    {
+     "name": "any",
+     "kind": "method",
+     "sig": "fun any(predicate: (T) -> Bool): Bool"
+    },
+    {
+     "name": "all",
+     "kind": "method",
+     "sig": "fun all(predicate: (T) -> Bool): Bool"
+    },
+    {
+     "name": "none",
+     "kind": "method",
+     "sig": "fun none(predicate: (T) -> Bool): Bool"
+    },
+    {
+     "name": "sumOf",
+     "kind": "method",
+     "sig": "fun sumOf(selector: (T) -> Int): Int"
+    },
+    {
+     "name": "sumOfFloat",
+     "kind": "method",
+     "sig": "fun sumOfFloat(selector: (T) -> Float): Float"
+    },
+    {
+     "name": "fold",
+     "kind": "method",
+     "sig": "fun <R> fold(initial: R, operation: (R, T) -> R): R"
+    },
+    {
+     "name": "joinToString",
+     "kind": "method",
+     "sig": "fun joinToString(separator: String = …): String"
+    }
+   ],
+   "statics": []
+  },
   "Hash": {
    "kind": "object",
    "module": "sys",
@@ -2190,6 +2699,52 @@
      "name": "isDone",
      "kind": "method",
      "sig": "fun isDone(): Bool"
+    }
+   ],
+   "statics": []
+  },
+  "Template": {
+   "kind": "class",
+   "module": "template",
+   "ctor": null,
+   "members": [
+    {
+     "name": "parts",
+     "kind": "property",
+     "sig": "val parts: List<String>"
+    },
+    {
+     "name": "values",
+     "kind": "property",
+     "sig": "val values: List<Any>"
+    },
+    {
+     "name": "build",
+     "kind": "method",
+     "sig": "fun build(transform: (Any) -> String): String"
+    },
+    {
+     "name": "raw",
+     "kind": "method",
+     "sig": "fun raw(): String"
+    }
+   ],
+   "statics": []
+  },
+  "SqlQuery": {
+   "kind": "class",
+   "module": "template",
+   "ctor": null,
+   "members": [
+    {
+     "name": "text",
+     "kind": "property",
+     "sig": "val text: String"
+    },
+    {
+     "name": "params",
+     "kind": "property",
+     "sig": "val params: List<Json>"
     }
    ],
    "statics": []
@@ -2519,6 +3074,22 @@
  },
  "functions": [
   {
+   "name": "sequenceOf",
+   "sig": "fun <T> sequenceOf(vararg items: T): Sequence<T>"
+  },
+  {
+   "name": "emptySequence",
+   "sig": "fun <T> emptySequence(): Sequence<T>"
+  },
+  {
+   "name": "generateSequence",
+   "sig": "fun <T> generateSequence(seed: T, next: (T) -> T?): Sequence<T>"
+  },
+  {
+   "name": "generateSequence",
+   "sig": "fun <T> generateSequence(next: () -> T?): Sequence<T>"
+  },
+  {
    "name": "assertEq",
    "sig": "fun <T> assertEq(actual: ref T, expected: ref T)"
   },
@@ -2545,6 +3116,18 @@
   {
    "name": "fail",
    "sig": "fun fail(message: String): Nothing"
+  },
+  {
+   "name": "sql",
+   "sig": "fun sql(template: Template): SqlQuery"
+  },
+  {
+   "name": "html",
+   "sig": "fun html(template: Template): String"
+  },
+  {
+   "name": "url",
+   "sig": "fun url(template: Template): String"
   }
  ],
  "extensions": [
@@ -2559,6 +3142,18 @@
    "name": "big",
    "kind": "property",
    "sig": "val Int.big: BigInt"
+  },
+  {
+   "receiver": "Sequence<Int>",
+   "name": "sum",
+   "kind": "method",
+   "sig": "fun Sequence<Int>.sum(): Int"
+  },
+  {
+   "receiver": "Sequence<Float>",
+   "name": "sum",
+   "kind": "method",
+   "sig": "fun Sequence<Float>.sum(): Float"
   },
   {
    "receiver": "Int",

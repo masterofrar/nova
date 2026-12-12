@@ -15,7 +15,7 @@ from .codegen import generate
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
 

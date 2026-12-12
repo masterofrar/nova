@@ -24,6 +24,7 @@ class Sequence<T> {
     fun count(): Int
     @native("countWhere") fun count(predicate: (T) -> Bool): Int
     fun first(): T
+    @native("firstMatching") fun first(predicate: (T) -> Bool): T
     fun firstOrNull(): T?
     fun last(): T
     fun lastOrNull(): T?

@@ -282,6 +282,15 @@ function memberItems(doc, pos) {
   if (!m) return null;
   const recv = m[1];
   const items = [];
+  if (/::class\s*\.\s*\w*$/.test(prefix) && STD.types.TypeInfo) {   // User::class.fields
+    for (const x of STD.types.TypeInfo.members) {
+      const it = new vscode.CompletionItem(x.name, x.kind === "property" ? vscode.CompletionItemKind.Property
+        : vscode.CompletionItemKind.Method);
+      it.detail = x.sig;
+      items.push(it);
+    }
+    return items;
+  }
   const push = (list, receiverType) => {
     for (const x of list) {
       const it = new vscode.CompletionItem(x.name, x.kind === "property" ? vscode.CompletionItemKind.Property

@@ -170,6 +170,9 @@ impl<T: Clone + Send + Sync + Show + 'static> NSeq<T> {
     pub fn count(&self) -> i64 { self.iter().count() as i64 }
     pub fn first(&self) -> T { self.iter().next().unwrap_or_else(|| panic!("first() of an empty sequence")) }
     pub fn firstOrNull(&self) -> Option<T> { self.iter().next() }
+    pub fn firstMatching(&self, f: NFn<dyn Fn(T) -> bool + Send + Sync>) -> T {
+        self.iter().find(|x| f(x.clone())).unwrap_or_else(|| panic!("no element of the sequence matches"))
+    }
     pub fn last(&self) -> T { self.iter().last().unwrap_or_else(|| panic!("last() of an empty sequence")) }
     pub fn lastOrNull(&self) -> Option<T> { self.iter().last() }
     pub fn elementAtOrNull(&self, i: i64) -> Option<T> { if i < 0 { None } else { self.iter().nth(i as usize) } }
