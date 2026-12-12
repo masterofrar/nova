@@ -1,0 +1,27 @@
+data class Config(val currency: String, val taxRate: Float)
+
+context(log: Logger, cfg: Config)
+fun price(item: String, amount: Float): String {
+    val total = amount * (1.0 + cfg.taxRate)
+    log.info("priced $item")
+    return "${format(total)} ${cfg.currency}"
+}
+
+context(cfg: Config)
+fun format(x: Float): String = "${Math.round(x, 2)}"
+
+context(log: Logger, cfg: Config)
+fun checkout(items: List<String>): List<String> = items.map { price(it, 10.0) }
+
+fun main() {
+    Log.setTimestamps(false)
+    Log.setStdout(true)
+    val log = Log.logger("shop")
+    val cfg = Config("IQD", 0.15)
+    context(log, cfg) {
+        println(price("pen", 4.0))
+        println(checkout(["a", "b"]))
+    }
+    val total = context(Config("USD", 0.0)) { format(2.5) }
+    println(total)
+}

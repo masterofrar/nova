@@ -1,0 +1,24 @@
+// std.template: tagged templates. Writing name"text $value" calls name(template), where the
+// template keeps the literal text and the values apart. Any function taking a Template can be a tag.
+
+@native("NTemplate")
+class Template {
+    val parts: List<String>
+    val values: List<Any>
+    fun build(transform: (Any) -> String): String
+    fun raw(): String
+}
+
+/// A SQL statement whose values travel separately as `?` parameters (no SQL injection).
+@native("NSqlQuery")
+class SqlQuery {
+    val text: String
+    val params: List<Json>
+}
+
+/// sql"select * from users where name = $name"  ->  SqlQuery("select * from users where name = ?", ["…"])
+@native("tag_sql") fun sql(template: Template): SqlQuery
+/// html"<p>$userText</p>"  ->  the values are HTML-escaped
+@native("tag_html") fun html(template: Template): String
+/// url"/search?q=$query"  ->  the values are percent-encoded
+@native("tag_url") fun url(template: Template): String

@@ -1,0 +1,7 @@
+select * from users where name = ? and age > ?
+["Robert'); drop table users;--", 31]
+<p class="note">&lt;script&gt;alert(&#39;hi&#39;)&lt;/script&gt; &amp; more</p>
+/search?q=nova%20lang%20%26%20more%2Fstuff&page=2
+hello WORLD, you are 31
+[3.5, true, null]
+[{"name":"Robert'); drop table users;--"}]

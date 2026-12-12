@@ -26,6 +26,8 @@ pub mod reflect;
 pub use reflect::*;
 pub mod seq;
 pub use seq::*;
+pub mod template;
+pub use template::*;
 #[cfg(feature = "sqlite")]
 pub mod stdsqlite;
 #[cfg(feature = "sqlite")]

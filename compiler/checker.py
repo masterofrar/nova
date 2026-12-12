@@ -56,7 +56,7 @@ class FunCtx:
 BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
-                "floor", "ceil", "pow", "spawn", "async", "seq", "taskScope", "parFor", "sleep", "cpuCount",
+                "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
                 "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with", "StringBuilder",
                 "compareBy", "compareByDescending", "Rc", "Weak", "SharedRw", "AtomicBool"}
@@ -569,6 +569,14 @@ class Checker:
                              f"Ptr<T> or a @repr(C) class", d.loc)
             if ret is not None and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
                 self.err(f"an exported function can't return a {ret} to C", d.loc)
+        cps = getattr(d, "context_params", None)
+        f.ctx_params = []
+        if cps:
+            if owner is not None or d.receiver is not None or "async" in f.modifiers:
+                self.err("context parameters work on top-level functions in this version (not methods, extensions or async functions)", d.loc)
+            for p in cps:
+                pt = self.resolve_type(p.type, tvars) if p.type is not None else ERROR
+                f.ctx_params.append(ParamInfo(p.name, RefTy(strip_ref(pt))))
         return f
 
     HOF_METHODS = {"map", "filter", "forEach", "forEachIndexed", "any", "all", "none", "count", "find", "first",
@@ -1260,6 +1268,22 @@ class Checker:
         if getattr(d, "accessor_of", None) and cls is not None:
             self.ctx.accessor_field = cls.fields.get(d.accessor_of)
         self.scope = Scope(self.global_scope)
+        saved_frames = getattr(self, "ctx_frames", [])
+        self.ctx_frames = []
+        if getattr(f, "ctx_params", None):
+            frame = []
+            for cp in f.ctx_params:
+                cv = self.scope.define(VarInfo(cp.name, cp.ty, False, "param"))
+                cv.decl_loc = d.loc
+                frame.append((cp.ty.inner, ("param", cp.name)))
+            self.ctx_frames = [frame]
+        try:
+            self.check_fun_body_rest(f, d)
+        finally:
+            self.ctx_frames = saved_frames
+            self.ctx, self.scope = saved_ctx, saved_scope
+
+    def check_fun_body_rest(self, f, d):
         for p, pd in zip(f.params, d.params):
             pv = self.scope.define(VarInfo(p.name, p.ty, False, "param"))
             pv.decl_loc = pd.loc
@@ -1280,7 +1304,6 @@ class Checker:
                 f.ret = self.widen(t, d.body)
             else:
                 self.expect_assignable(d.body, f.ret)
-        self.ctx, self.scope = saved_ctx, saved_scope
 
     def widen(self, t, e):
         if t is NULL:
@@ -1471,6 +1494,22 @@ class Checker:
             self.check_yield(s)
         else:
             self.err("unsupported statement", s.loc)
+
+    def find_context(self, cp, f, loc):
+        """The context value a call passes for context parameter cp, from the nearest context(...) block or
+        the calling function's own context parameters."""
+        want = cp.ty.inner
+        for frame in reversed(getattr(self, "ctx_frames", [])):
+            hits = [src for (t, src) in frame if t == want or (self.assignable(t, want) and not self.is_dyn_type(want))]
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                self.err(f"'{f.name}' needs a {want} from the context, and there are {len(hits)} of them here", loc,
+                         hint="keep one value of each type in a context(...) block")
+                return hits[-1]
+        self.err(f"'{f.name}' needs a {want} in context", loc,
+                 hint=f"call it inside context(value) {{ ... }}, or add context({cp.name}: {want}) to the calling function")
+        return ("missing", cp.name)
 
     def seq_ty(self, elem):
         info = self.classes.get("Sequence")
@@ -3263,6 +3302,16 @@ class Checker:
         e.caps = caps
         return ClassTy(info)
 
+    def x_TemplateValue(self, e, expected, stmt):
+        """The Template a tag function receives: literal parts and boxed values."""
+        for p in e.parts:
+            if not isinstance(p, str):
+                t = self.check_expr(p)
+                if isinstance(strip_ref(t), FnTy) or t in (UNIT, NOTHING) or self.not_send(t):
+                    self.err(f"a {t} can't be a value in a tagged template", p.loc)
+        info = self.classes.get("Template")
+        return ClassTy(info, []) if info else ERROR
+
     def x_ClassLit(self, e, expected, stmt):
         """Point::class / T::class: the TypeInfo of a @Reflect type."""
         tvars = self.cur_tvars()
@@ -4125,6 +4174,8 @@ class Checker:
                                  hint="add @Reflect (or @derive(Json)) to its declaration")
                     else:
                         self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{f.name}' requires of {tv.name}", e.loc)
+        if getattr(f, "ctx_params", None):
+            e.ctx_args = [self.find_context(cp, f, e.loc) for cp in f.ctx_params]
         r = self.subst(self.fun_ret(f, e.loc), subst)
         if "async" in f.modifiers and f.name != "main":
             return ConcTy("Task", r)
@@ -4533,6 +4584,33 @@ class Checker:
                 if len(args) == 2:
                     arg(1)
             return UNIT
+        if name == "context":
+            if len(args) < 2 or not isinstance(args[-1].value, A.Lambda) or args[-1].value.params:
+                self.err("write context(value1, value2) { ... }", e.loc)
+                for a in args:
+                    self.check_expr(a.value)
+                return ERROR
+            frame = []
+            self.ctx_block_count = getattr(self, "ctx_block_count", 0)
+            e.ctx_slots = []
+            for a in args[:-1]:
+                t = strip_ref(self.check_expr(a.value))
+                if t in (UNIT, NOTHING, ERROR) or isinstance(t, NullableTy):
+                    if t is not ERROR:
+                        self.err(f"a context value can't be {t}", a.value.loc)
+                    continue
+                self.ctx_block_count += 1
+                n = self.ctx_block_count
+                frame.append((t, ("block", n)))
+                e.ctx_slots.append(n)
+            if not hasattr(self, "ctx_frames"):
+                self.ctx_frames = []
+            self.ctx_frames.append(frame)
+            try:
+                ft = self.lam_arg_value(args[-1].value, [], None)
+            finally:
+                self.ctx_frames.pop()
+            return ft.ret if isinstance(ft, FnTy) else ERROR
         if name == "seq":
             if not nargs(1):
                 return ERROR

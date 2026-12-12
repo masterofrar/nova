@@ -2,6 +2,8 @@
 // Values go in and come out as Json: Json.of("text"), Json.of(42), Json.of(1.5), Json.of(true), Json.ofNull().
 
 interface Database {
+    fun run(query: SqlQuery): Result<Int, String>
+    fun select(query: SqlQuery): Result<List<Json>, String>
     fun execute(sql: String, vararg params: Json): Result<Int, String>
     fun query(sql: String, vararg params: Json): Result<List<Json>, String>
     fun queryOne(sql: String, vararg params: Json): Result<Json?, String>
@@ -26,6 +28,8 @@ class SqliteConnection {
 /// SQLite through the Database interface. Use ":memory:" for an in-memory database.
 @feature("sqlite")
 class Sqlite(private val conn: SqliteConnection) : Database {
+    override fun run(query: SqlQuery): Result<Int, String> = conn.execute(query.text, query.params)
+    override fun select(query: SqlQuery): Result<List<Json>, String> = conn.query(query.text, query.params)
     override fun execute(sql: String, vararg params: Json): Result<Int, String> = conn.execute(sql, params)
     override fun query(sql: String, vararg params: Json): Result<List<Json>, String> = conn.query(sql, params)
     override fun queryOne(sql: String, vararg params: Json): Result<Json?, String> = conn.queryOne(sql, params)

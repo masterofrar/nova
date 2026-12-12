@@ -1,0 +1,13 @@
+// expect: 'greet' needs a String in context
+// expect: 'greet' needs a String from the context, and there are 2 of them here
+// expect: context parameters work on top-level functions in this version
+context(name: String)
+fun greet(): String = "hi $name"
+class Box(val v: Int) {
+    context(name: String)
+    fun show(): String = name
+}
+fun main() {
+    println(greet())
+    context("a", "b") { println(greet()) }
+}

@@ -1,0 +1,24 @@
+fun shout(t: Template): String = t.build { it.toString().uppercase() }
+
+fun main() {
+    val name = "Robert'); drop table users;--"
+    val age = 31
+    val q = sql"select * from users where name = $name and age > $age"
+    println(q.text)
+    println(q.params)
+    val comment = "<script>alert('hi')</script> & more"
+    println(html"<p class=\"note\">$comment</p>")
+    val term = "nova lang & more/stuff"
+    println(url"/search?q=$term&page=${1 + 1}")
+    println(shout"hello ${"world"}, you are $age")
+    val missing: String? = null
+    val tpl = sql"insert into t values (${3.5}, ${true}, $missing)"
+    println(tpl.params)
+
+    val db = Sqlite.open(":memory:")!!
+    db.executeScript("create table users (name text, age int)")!!
+    db.run(sql"insert into users values ($name, $age)")!!
+    db.run(sql"insert into users values (${"ann"}, ${25})")!!
+    val minAge = 30
+    println(db.select(sql"select name from users where age > $minAge")!!)
+}

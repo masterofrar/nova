@@ -208,8 +208,21 @@ class Parser:
 
     def parse_decl(self, top=False, in_class=False):
         anns = self.parse_annotations()
+        ctxp = None
+        if self.peek().kind == "IDENT" and self.peek().value == "context" and self.peek(1).is_sym("("):
+            # context(log: Logger) fun process() { ... }
+            self.next()
+            ctxp = self.parse_params()
+            self.skip_nl()
         start = self.peek()
         mods = self.parse_modifiers()
+        if ctxp is not None:
+            if not self.peek().is_kw("fun"):
+                self.error("context(...) goes in front of a function: context(log: Logger) fun name() { }", self.peek())
+            f = self.parse_fun(mods)
+            f.annotations = anns
+            f.context_params = ctxp
+            return f
         t = self.peek()
         if t.is_kw("fun"):
             f = self.parse_fun(mods)
@@ -1129,6 +1142,13 @@ class Parser:
             self.next()
             return A.Name(t.loc, t.value)
         if k == "IDENT":
+            nt = self.peek(1)
+            if nt.kind in ("STRING", "TEMPLATE") and not nt.space_before:
+                # tagged template: sql"select ... where id = $id"  ==  sql(Template(...))
+                self.next()
+                lit = self.parse_primary()
+                parts = [lit.value] if isinstance(lit, A.StrLit) else lit.parts
+                return A.Call(t.loc, A.Name(t.loc, t.value), [A.Arg(A.TemplateValue(lit.loc, parts))])
             if self.peek(1).is_sym("::") and self.peek(2).is_kw("class"):
                 # Point::class, T::class
                 self.next(); self.next(); self.next()

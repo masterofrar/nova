@@ -792,6 +792,8 @@ class Gen:
             self.emit("}")
             return
         g, ps, r = self.method_sig(f, None, generic=generic)
+        for cp in getattr(f, "ctx_params", []) or []:
+            ps += (", " if ps else "") + f"{rid(cp.name)}: &{self.rty(cp.ty.inner)}"
         name = self.fname(f) if f.name != "main" else "main"
         if "async" in f.modifiers and f.name != "main":
             self.emit(self.marker(d.loc))
@@ -2008,6 +2010,24 @@ class Gen:
             return ""
         return "::<" + ", ".join(self.rty(t) for t in ts) + ">"
 
+    def g_TemplateValue(self, e, mode):
+        texts, vals = [], []
+        cur = ""
+        for p in e.parts:
+            if isinstance(p, str):
+                cur += p
+            else:
+                texts.append(cur)
+                cur = ""
+                t = p.ty
+                if strip_ref(t) is ANY:
+                    vals.append(f"({self.gen(p)}).clone()")
+                else:
+                    vals.append(f"NAny::new(({self.gen(p)}).clone())")
+        texts.append(cur)
+        return (f"NTemplate::new(vec![{', '.join('Str::new(' + rust_str(x) + ')' for x in texts)}], "
+                f"vec![{', '.join(vals)}])")
+
     def g_ClassLit(self, e, mode):
         t = e.target
         if isinstance(t, TVar):
@@ -2091,7 +2111,11 @@ class Gen:
         if k == "fun":
             f = e.fun
             name = self.fname(f)
-            return f"{name}({self.gen_args(e.resolved)})"
+            args = self.gen_args(e.resolved)
+            for kind, ref in getattr(e, "ctx_args", []) or []:
+                code = rid(ref) if kind == "param" else f"__ctx{ref}"
+                args += (", " if args else "") + code
+            return f"{name}({args})"
         if k == "invoke":
             ft = strip_ref(e.callee.obj.ty)
             if isinstance(ft, NullableTy):
@@ -2315,6 +2339,9 @@ class Gen:
         if name == "assert":
             msg = f"show(&({self.place(args[1].value)}))" if len(args) == 2 else '"assertion failed"'
             return f"if !({self.gen(args[0].value)}) {{ panic!(\"{{}}\", {msg}); }}"
+        if name == "context":
+            binds = " ".join(f"let __ctx{n} = &({self.gen(a.value)});" for n, a in zip(e.ctx_slots, e.args[:-1]))
+            return f"{{ {binds} ({self.g_Lambda(e.args[-1].value, 'value')})() }}"
         if name == "seq":
             lam = e.args[0].value
             clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))

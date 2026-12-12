@@ -81,6 +81,11 @@ class Yield(Stmt if False else Node):
 
 
 @dataclass(eq=False)
+class TemplateValue(Expr):
+    parts: list                     # str | Expr, the body of a tagged template: tag"..."
+
+
+@dataclass(eq=False)
 class ClassLit(Expr):
     type: object                    # TypeRef: Point::class, T::class
 
