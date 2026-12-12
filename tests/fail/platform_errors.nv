@@ -1,0 +1,13 @@
+// expect: `expect fun home` has no `actual fun home` for
+// expect: `actual fun tmp` has no `expect fun tmp`
+// expect: unknown platform 'Solaris'
+// expect: unknown architecture 'Sparc'
+// expect: `actual fun cfg` doesn't match its `expect fun`: expected (String): Int, found (Int): Int
+expect fun home(): String
+@arch(RiscV64) actual fun home(): String = "C:\\"
+actual fun tmp(): String = "/tmp"
+@platform(Solaris) fun old() {}
+@arch(Sparc) fun older() {}
+expect fun cfg(name: String): Int
+actual fun cfg(name: Int): Int = 1
+fun main() {}

@@ -172,6 +172,10 @@ class Parser:
                 self.next()
                 mods.add("value")
                 continue
+            if t.kind == "IDENT" and t.value in ("expect", "actual") and self.peek(1).is_kw("fun"):
+                self.next()
+                mods.add(t.value)
+                continue
             if t.kind == "IDENT" and t.value in ("const", "lateinit") and self.peek(1).kind == "KEYWORD" \
                     and self.peek(1).value in ("val", "var", "fun"):
                 self.next()

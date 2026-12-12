@@ -9,6 +9,7 @@ from .types import *
 from .diagnostics import NovaError, NovaErrors
 from . import derive as D
 from . import consteval as CE
+from . import targets as TG
 
 
 @dataclass(eq=False)
@@ -103,6 +104,9 @@ class Checker:
 
     # ------------------------------------------------------------ declarations
     def run(self):
+        if getattr(self, "target", None) is None:
+            self.target = TG.host()
+        self.prog.decls = self.select_platform(self.prog.decls, top=True)
         decls = self.prog.decls
         # pass 1: names
         for d in decls:
@@ -1806,6 +1810,97 @@ class Checker:
         """Classes whose values compare by content: data and value classes, and @derive(Eq)."""
         return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ())
 
+    # ------------------------------------------------------------ platform-specific code
+    def platform_names(self, args, kind, loc):
+        valid = TG.OS_NAMES if kind == "platform" else TG.ARCH_NAMES
+        out = []
+        for a in args:
+            v = a.value
+            n = v.name if isinstance(v, A.Name) else None
+            if kind == "arch" and n in TG.ARCH_ALIASES:
+                n = TG.ARCH_ALIASES[n]
+            if n not in valid:
+                self.err(f"unknown {'platform' if kind == 'platform' else 'architecture'} "
+                         f"'{v.name if isinstance(v, A.Name) else '?'}'", getattr(v, "loc", loc),
+                         hint="use " + ", ".join(valid))
+                continue
+            out.append(n)
+        return out
+
+    def decl_matches_target(self, d):
+        """@platform(Windows, MacOS) / @arch(Arm64): is this declaration part of the current target?"""
+        ok = True
+        for name, args in getattr(d, "annotations", None) or []:
+            if name == "platform":
+                names = self.platform_names(args, "platform", d.loc)
+                ok = ok and (not names or self.target.nova_os in names)
+            elif name == "arch":
+                names = self.platform_names(args, "arch", d.loc)
+                ok = ok and (not names or self.target.nova_arch in names)
+        return ok
+
+    def select_platform(self, decls, top=False):
+        """Drop declarations for other platforms (they aren't compiled), then pair expect/actual funs."""
+        kept = []
+        for d in decls:
+            if not self.decl_matches_target(d):
+                continue
+            if isinstance(d, A.ClassDecl):
+                d.members = self.select_platform(d.members)
+            elif isinstance(d, A.Companion):
+                d.members = self.select_platform(d.members)
+            kept.append(d)
+        if not top:
+            return kept
+        expects = [d for d in kept if isinstance(d, A.FunDecl) and "expect" in d.modifiers]
+        actuals = [d for d in kept if isinstance(d, A.FunDecl) and "actual" in d.modifiers]
+        tname = f"{self.target.name}"
+        for e in expects:
+            if e.body is not None:
+                self.err(f"`expect fun {e.name}` declares the function without a body; the body goes in an `actual fun`", e.loc)
+            mine = [a for a in actuals if a.name == e.name]
+            if not mine:
+                self.err(f"`expect fun {e.name}` has no `actual fun {e.name}` for {tname}", e.loc,
+                         hint=f"add `@platform({self.target.nova_os}) actual fun {e.name}(...)`, or one without @platform")
+            elif len(mine) > 1:
+                self.err(f"`expect fun {e.name}` has {len(mine)} actual functions for {tname}", mine[1].loc,
+                         hint="mark each with @platform(...) or @arch(...) so only one applies")
+            else:
+                a = mine[0]
+                sig = lambda f: ([(D.type_text(p.type)) for p in f.params], D.type_text(f.ret) if f.ret else "Unit")
+                if sig(a) != sig(e):
+                    self.err(f"`actual fun {a.name}` doesn't match its `expect fun`: expected "
+                             f"({', '.join(sig(e)[0])}): {sig(e)[1]}, found ({', '.join(sig(a)[0])}): {sig(a)[1]}", a.loc)
+        for a in actuals:
+            if not any(e.name == a.name for e in expects):
+                self.err(f"`actual fun {a.name}` has no `expect fun {a.name}`", a.loc,
+                         hint=f"declare it once in shared code: expect fun {a.name}(...)")
+        return [d for d in kept if not (isinstance(d, A.FunDecl) and "expect" in d.modifiers)]
+
+    def platform_when(self, e, stmt):
+        """when (os) { Windows -> ... } / when (arch) { Arm64 -> ... }: keep only the branch for the target.
+        The other branches aren't checked or compiled, like #[cfg] in Rust."""
+        kind = e.subject.name
+        want = self.target.nova_os if kind == "os" else self.target.nova_arch
+        chosen, fallback = None, None
+        for br in e.branches:
+            if not br.conds:
+                fallback = fallback or br
+                continue
+            names = self.platform_names([A.Arg(c) for c in br.conds], "platform" if kind == "os" else "arch", e.loc)
+            if want in names and chosen is None:
+                chosen = br
+        chosen = chosen or fallback
+        e.subject = None
+        e.platform = kind
+        if chosen is None:
+            if not stmt:
+                self.err(f"when ({kind}) has no branch for {want} (building for {self.target.name})", e.loc,
+                         hint="add a branch for it or an `else` branch")
+            e.branches = [A.WhenBranch([], A.Block(e.loc, []), e.loc)]
+        else:
+            e.branches = [A.WhenBranch([], chosen.body, chosen.loc)]
+
     def fold_const_val(self, v, name):
         """`const val`: compute the value now; the program then uses the result."""
         if v.mutable:
@@ -3206,6 +3301,8 @@ class Checker:
         return nv
 
     def x_WhenExpr(self, e, expected, stmt):
+        if isinstance(e.subject, A.Name) and e.subject.name in ("os", "arch") and self.scope.lookup(e.subject.name) is None:
+            self.platform_when(e, stmt)
         e.is_expr = not stmt
         st = None
         subj_var = None
