@@ -1,0 +1,56 @@
+@Reflect
+enum class Level { Low, Mid, High }
+
+@Reflect
+open class Animal(val name: String) {
+    open fun sound(): String = "..."
+}
+
+@Reflect
+class Dog(name: String, var tricks: Int) : Animal(name) {
+    override fun sound(): String = "woof"
+}
+
+@Reflect
+union Shape = Circle | Square
+@derive(Json) data class Circle(val r: Float)
+@derive(Json) data class Square(val side: Float)
+
+fun <T : Reflect> describe(value: ref T): String {
+    val t = T::class
+    return "${t.name} with ${t.fields.size} field(s): ${Json.encode(value)}"
+}
+
+fun <T : Reflect> save(items: ref List<T>): String = Json.encodeText(items)
+
+fun main() {
+    val c = Circle(2.0)
+    println(describe(ref c))
+    val sq = [Square(1.0), Square(2.5)]
+    println(save(ref sq))
+    println(Json.decodeText<List<Square>>("[{\"side\": 3}]")!!)
+
+    val pet: Animal = Dog("rex", 3)
+    val t = Reflect.typeOf(pet)!!
+    println("${t.name} ${t.kind} supertypes=${t.supertypes}")
+    println(t.fields.map { it.name })
+    println(Reflect.get(pet, "name"))
+    println(Reflect.call(pet, "sound"))
+    var pet2: Animal = Dog("max", 1)
+    Reflect.set(mut ref pet2, "tricks", 9)!!
+    println(Reflect.get(pet2, "tricks"))
+
+    val lv = Level::class
+    println("${lv.kind} ${lv.enumCases}")
+    val high = lv.enumValue("High")!!
+    println(high is Level && high == Level.High)
+    println(lv.enumValue("Max").errorOrNull()?.kind)
+    println(Shape::class.unionMembers)
+
+    for (ty in Reflect.types()) print("${ty.name} ")
+    println()
+    println(Reflect.forName("Dog")?.method("sound"))
+    println(Json.encodeText(mapOf("a" to [1, 2], "b" to [])))
+    println(Json.encodeText(Level.Mid))
+    println(Json.encodePretty(Circle(1.5)))
+}

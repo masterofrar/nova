@@ -75,6 +75,11 @@ class FunRef(Expr):
 
 
 @dataclass(eq=False)
+class ClassLit(Expr):
+    type: object                    # TypeRef: Point::class, T::class
+
+
+@dataclass(eq=False)
 class This(Expr):
     pass
 

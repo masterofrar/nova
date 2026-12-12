@@ -323,7 +323,7 @@ def main(argv=None):
         rust = generate_for(checker)
         runner = "run_tests" if cmd == "test" else "run_benches"
         entries = ", ".join(f'("{f.name}", {checker_fname(f)} as fn())' for f in checker.tests)
-        rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n"
+        rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n    __nova_init();\n"
                  f'    std::process::exit(nova_rt::{runner}("{os.path.basename(path)}", &[{entries}]));\n}}\n')
         exe = cargo_build(path, rust, release=(cmd == "bench" or "--release" in argv))
         p = subprocess.run([exe] + [a for a in argv if a != "--release"])

@@ -1,0 +1,19 @@
+Circle with 1 field(s): {"r":2.0}
+[{"side":1.0},{"side":2.5}]
+[Square(side=3.0)]
+Dog class supertypes=[Animal]
+[name, tricks]
+Ok(rex)
+Ok(woof)
+Ok(9)
+enum [Low, Mid, High]
+true
+noSuchField
+[Circle, Square]
+Level Shape Animal Dog Circle Square 
+fun sound(): String
+{"a":[1,2],"b":[]}
+"Mid"
+{
+  "r": 1.5
+}

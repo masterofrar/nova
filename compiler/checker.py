@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from . import ast as A
 from .types import *
 from .diagnostics import NovaError, NovaErrors
+from . import derive as D
 
 
 @dataclass(eq=False)
@@ -94,6 +95,8 @@ class Checker:
 
     # ------------------------------------------------------------ errors
     def err(self, msg, loc, hint=None):
+        if loc is not None and str(getattr(loc, "file", "")).startswith("<derive") and self.errors:
+            return          # a follow-on of an error already reported for the @derive annotation
         self.errors.append(NovaError(msg, loc, hint))
 
     # ------------------------------------------------------------ declarations
@@ -117,12 +120,27 @@ class Checker:
                     tv = TVar(tn)
                     ci.tparams.append(tv)
                     ci.tvars[tn] = tv
+                ci.reflect, ci.derives = D.read_annotations(d, self.err)
+                if ci.reflect and (d.kind == "interface" or "object" in d.modifiers):
+                    self.err(f"@Reflect goes on classes, enums and unions, not on {'interfaces' if d.kind == 'interface' else 'objects'}", d.loc)
+                    ci.reflect = False
+                if ci.reflect and d.type_params:
+                    self.err("@Reflect isn't supported on generic classes yet", d.loc)
+                    ci.reflect = False
+                if ci.derives and nat is None:
+                    D.expand(d, ci.derives, decls, self.err)
 
                 self.classes[d.name] = ci
             elif isinstance(d, A.EnumDecl):
-                self.enums[d.name] = EnumInfo(d.name, d.cases, d)
+                ei = EnumInfo(d.name, d.cases, d)
+                ei.reflect, ei.derives = D.read_annotations(d, self.err)
+                self.enums[d.name] = ei
             elif isinstance(d, A.UnionDecl):
-                self.unions[d.name] = UnionInfo(d.name, [], d)
+                ui = UnionInfo(d.name, [], d)
+                ui.reflect, ui.derives = D.read_annotations(d, self.err)
+                if ui.derives:
+                    self.err("@derive isn't supported on unions; a union compares like its members", d.loc)
+                self.unions[d.name] = ui
             elif isinstance(d, A.TypeAlias):
                 if d.name in self.aliases or d.name in PRIMS:
                     self.err(f"'{d.name}' is already defined", d.loc)
@@ -194,6 +212,9 @@ class Checker:
             if not self.satisfies(a, tv.bound):
                 self.err(f"{a} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", loc)
         self.pending_bounds = None
+        for info in self.classes.values():
+            if getattr(info, "derives", None) or getattr(info, "reflect", False):
+                self.validate_derives(info)
         # pass 4: override checks
         for info in self.classes.values():
             self.check_overrides(info)
@@ -381,6 +402,10 @@ class Checker:
             t = ATOMIC
         elif tr.name == "AtomicBool":
             t = ABOOL
+        elif tr.name == "Reflect" and not tr.args:
+            t = REFLECTABLE
+        elif tr.name == "JsonCodable" and not tr.args:
+            t = JSONABLE
         elif tr.name in ("Comparable", "Equatable") and tr.name not in self.classes:
             t = COMPARABLE if tr.name == "Comparable" else EQUATABLE
         elif tr.name == "Ptr":
@@ -729,9 +754,15 @@ class Checker:
                 return True
             if bound is EQUATABLE and b is COMPARABLE:
                 return True
+            if bound is JSONABLE and b is REFLECTABLE:
+                return True
             if isinstance(bound, ClassTy) and isinstance(b, ClassTy):
                 return self.assignable(b, bound)
             return False
+        if bound is JSONABLE:
+            return self.json_codable(t)
+        if bound is REFLECTABLE:
+            return isinstance(t, (ClassTy, EnumTy)) and getattr(t.info, "reflect", False) and isinstance(t, (ClassTy, EnumTy))
         if bound is COMPARABLE:
             if t in (INT, FLOAT, STRING, CHAR) or isinstance(t, EnumTy):
                 return True
@@ -748,8 +779,8 @@ class Checker:
         if isinstance(t, ClassTy):
             if self.has_compare(t.info):
                 return True
-            return (t.info.is_data or "value" in t.info.modifiers) and self.class_eq_ok(t.info) \
-                and all(self.type_eq_ok(a) for a in t.args)
+            return (t.info.is_data or "value" in t.info.modifiers or "Eq" in getattr(t.info, "derives", ())) \
+                and self.class_eq_ok(t.info) and all(self.type_eq_ok(a) for a in t.args)
         if isinstance(t, ListTy):
             return self.type_eq_ok(t.elem)
         if isinstance(t, NullableTy):
@@ -1165,6 +1196,16 @@ class Checker:
 
     def check_fun_body(self, f: FunInfo):
         d = f.decl
+        if d.body is None and not getattr(d, "defaults_checked", False):
+            # a native or abstract function: its default values still need types
+            d.defaults_checked = True
+            saved_ctx, saved_scope = self.ctx, self.scope
+            self.ctx = FunCtx(f, f.ret, f.owner, None)
+            self.scope = Scope(self.global_scope)
+            for p in f.params:
+                if p.default is not None and getattr(p.default, "ty", None) is None:
+                    self.check_expr(p.default, strip_ref(p.ty))
+            self.ctx, self.scope = saved_ctx, saved_scope
         if d.body is None or getattr(d, "checked", False):
             return
         d.checked = True
@@ -1635,14 +1676,72 @@ class Checker:
             return self.hashable(t.inner)
         if isinstance(t, ListTy) and not isinstance(t, SetTy):
             return self.hashable(t.elem)
-        if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers):
+        if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers or "Hash" in getattr(t.info, "derives", ())):
             return self.class_hashable(t.info) and all(self.hashable(a) for a in t.args)
         return False
+
+    def eq_class(self, info):
+        """Classes whose values compare by content: data and value classes, and @derive(Eq)."""
+        return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ())
+
+    def json_codable(self, t):
+        """Can values of t be written to and read from JSON (Json.encode / Json.decode)?"""
+        t = strip_ref(t)
+        if t in (INT, FLOAT, BOOL, STRING, CHAR) or t in CNUMS or t is JSONVAL_SENTINEL:
+            return True
+        if isinstance(t, NullableTy):
+            return self.json_codable(t.inner)
+        if isinstance(t, (ListTy, SetTy)):
+            return self.json_codable(t.elem)
+        if isinstance(t, MapTy):
+            return t.k is STRING and self.json_codable(t.v)
+        if isinstance(t, EnumTy):
+            return True
+        if isinstance(t, ClassTy):
+            if getattr(t.info, "native", None) in ("NJson", "NBigInt", "NDecimal", "NDateTime", "NDuration"):
+                return True
+            return getattr(t.info, "reflect", False) and not t.info.tparams
+        if isinstance(t, TVar):
+            return t.bound in (REFLECTABLE, JSONABLE)
+        return False
+
+    def validate_derives(self, info):
+        """Check that each derived capability can be built from the class's properties."""
+        derives = getattr(info, "derives", set())
+        fields = [f for f in info.fields.values() if f.stored and f.ty is not None]
+        where = "@derive(" + ", ".join(x for x in D.DERIVES if x in derives) + ")"
+        if info.polymorphic and derives & {"Eq", "Hash", "Ord"}:
+            self.err(f"{where} isn't supported on open or abstract classes", info.decl.loc,
+                     hint="subclasses would compare differently; derive on final classes")
+            return
+        for f in fields:
+            if "Eq" in derives and not self.type_eq_ok(f.ty):
+                self.err(f"{where}: '{f.name}' has type {f.ty}, which can't be compared with ==", f.loc or info.decl.loc)
+            elif "Hash" in derives and not self.hashable(f.ty):
+                self.err(f"{where}: '{f.name}' has type {f.ty}, which can't be hashed", f.loc or info.decl.loc,
+                         hint="Hash needs Int, String, Char, Bool, enums, and classes that derive Hash")
+            elif "Ord" in derives and not self.satisfies(f.ty, COMPARABLE):
+                self.err(f"{where}: '{f.name}' has type {f.ty}, which can't be ordered with < and >", f.loc or info.decl.loc,
+                         hint="Ord needs Int, Float, String, Char, enums, and classes that derive Ord")
+            elif "Json" in derives and not self.json_codable(f.ty) and D.ann_arg(self.field_annotations(info, f.name), "JsonIgnore") is None:
+                self.err(f"{where}: '{f.name}' has type {f.ty}, which can't be written as JSON", f.loc or info.decl.loc,
+                         hint="mark it @JsonIgnore, or use numbers, strings, lists, maps, enums and @derive(Json) classes")
+
+    def field_annotations(self, info, name):
+        d = info.decl
+        for p in d.params:
+            if p.name == name:
+                return getattr(p, "annotations", [])
+        for m in d.members:
+            if isinstance(m, A.PropDecl) and m.name == name:
+                return getattr(m, "annotations", [])
+        return []
 
     def class_hashable(self, info):
         if getattr(info, "hash_ok", None) is None:
             info.hash_ok = True     # assume while checking (recursive types)
-            info.hash_ok = (info.is_data or "value" in info.modifiers) and not info.polymorphic and \
+            info.hash_ok = (info.is_data or "value" in info.modifiers or "Hash" in getattr(info, "derives", ())) \
+                and not info.polymorphic and \
                 all(f.ty is not None and self.hashable(f.ty) for f in info.fields.values() if f.stored)
         return info.hash_ok
 
@@ -2592,8 +2691,9 @@ class Checker:
                 return BOOL
             if (lt is ANY) != (rt is ANY):
                 other = rt if lt is ANY else lt
-                if isinstance(other, ClassTy) and not (other.info.is_data or "value" in other.info.modifiers):
-                    self.err(f"`==` between Any and class '{other.info.name}' needs a data class", e.loc)
+                if isinstance(other, ClassTy) and not self.eq_class(other.info):
+                    self.err(f"`==` between Any and class '{other.info.name}' needs a data class", e.loc,
+                             hint=f"or add @derive(Eq) to {other.info.name}")
                 e.any_eq = True
                 return BOOL
             if lt is ANY and rt is ANY:
@@ -2609,8 +2709,9 @@ class Checker:
                     break
                 if isinstance(tt, ClassTy) and getattr(tt.info, "native", None):
                     break
-                if isinstance(tt, ClassTy) and not (tt.info.is_data or "value" in tt.info.modifiers or self.has_compare(tt.info)):
-                    self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc)
+                if isinstance(tt, ClassTy) and not (self.eq_class(tt.info) or self.has_compare(tt.info)):
+                    self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc,
+                             hint=f"or add @derive(Eq) to {tt.info.name}")
                     break
                 if isinstance(tt, ClassTy) and not self.type_eq_ok(tt):
                     bad = getattr(tt.info, "eq_bad", None)
@@ -3031,6 +3132,25 @@ class Checker:
             info.fields[n] = FieldInfo(n, t, False, info, None, True, "private", e.loc)
         e.caps = caps
         return ClassTy(info)
+
+    def x_ClassLit(self, e, expected, stmt):
+        """Point::class / T::class: the TypeInfo of a @Reflect type."""
+        tvars = self.cur_tvars()
+        t = self.resolve_type(e.type, tvars)
+        e.target = t
+        ti = self.classes.get("TypeInfo")
+        res = ClassTy(ti, []) if ti else ERROR
+        if t is ERROR:
+            return res
+        if isinstance(t, TVar):
+            if t.bound is not REFLECTABLE:
+                self.err(f"{t.name}::class needs `{t.name} : Reflect` in the type parameters", e.loc,
+                         hint=f"write <{t.name} : Reflect>; only @Reflect types carry type information")
+            return res
+        if not isinstance(t, (ClassTy, EnumTy, UnionTy)) or not getattr(t.info, "reflect", False):
+            self.err(f"{t} isn't marked @Reflect, so it has no type information", e.loc,
+                     hint=f"add @Reflect (or @derive(Json)) to the declaration of {t}")
+        return res
 
     def x_FunRef(self, e, expected, stmt):
         v = self.scope.lookup(e.name)
@@ -3859,7 +3979,14 @@ class Checker:
                 subst[tv.name] = ERROR
             elif tv.bound is not None:
                 if not self.satisfies(subst[tv.name], tv.bound):
-                    self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{f.name}' requires of {tv.name}", e.loc)
+                    if tv.bound is JSONABLE:
+                        self.err(f"{subst[tv.name]} can't be written as JSON", e.loc,
+                                 hint=f"add @derive(Json) to its class; numbers, strings, lists, maps, sets, enums and Json already work")
+                    elif tv.bound is REFLECTABLE:
+                        self.err(f"{subst[tv.name]} isn't marked @Reflect", e.loc,
+                                 hint="add @Reflect (or @derive(Json)) to its declaration")
+                    else:
+                        self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{f.name}' requires of {tv.name}", e.loc)
         r = self.subst(self.fun_ret(f, e.loc), subst)
         if "async" in f.modifiers and f.name != "main":
             return ConcTy("Task", r)
@@ -4055,6 +4182,8 @@ class Checker:
             elif a is None:
                 out.append(("default", p.default, pt))
             else:
+                if getattr(self, "_native_call", False) and isinstance(p.ty, RefTy) and isinstance(p.ty.inner, TVar):
+                    a.generic_ref = True     # a native `ref T` takes the value as stored (an open class stays boxed)
                 out.append(("arg", a, pt))
         return out
 

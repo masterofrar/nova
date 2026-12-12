@@ -207,6 +207,9 @@ class PtrTy(Ty):
 ABOOL = Prim("AtomicBool")
 COMPARABLE = Prim("Comparable")   # bound only: values can be ordered with < > and sorted
 EQUATABLE = Prim("Equatable")     # bound only: values can be compared with ==
+REFLECTABLE = Prim("Reflect")     # bound only: a @Reflect type (has T::class, works with Json.encode/decode)
+JSONVAL_SENTINEL = Prim("__never")
+JSONABLE = Prim("JsonCodable")    # bound only: values Json.encode / Json.decode can handle
 
 
 class TVar(Ty):

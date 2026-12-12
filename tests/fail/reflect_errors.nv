@@ -1,0 +1,19 @@
+// expect: Point isn't marked @Reflect, so it has no type information
+// expect: Plain can't be written as JSON
+// expect: unknown derive 'Fast'
+// expect: 'cb' has type () -> Unit, which can't be written as JSON
+// expect: 'items' has type List<Int>, which can't be ordered with < and >
+// expect: T::class needs `T : Reflect` in the type parameters
+// expect: @derive(Default): 'f' has type () -> Int, which has no default value
+data class Point(val x: Int)
+class Plain(val a: Int)
+@derive(Fast) class Speedy(val a: Int)
+@derive(Json) data class Bad(val cb: () -> Unit)
+@derive(Ord) data class Bag(val items: List<Int>)
+@derive(Default) data class NoDef(val f: () -> Int)
+fun <T> name(): String = T::class.name
+fun main() {
+    println(Point::class)
+    val p = Plain(1)
+    println(Json.encode(p))
+}

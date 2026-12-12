@@ -22,6 +22,8 @@ pub mod stdsys;
 pub use stdsys::*;
 pub mod stdnet;
 pub use stdnet::*;
+pub mod reflect;
+pub use reflect::*;
 #[cfg(feature = "sqlite")]
 pub mod stdsqlite;
 #[cfg(feature = "sqlite")]
@@ -365,8 +367,14 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
 }
 
 /// Nova `Any`: a shared, type-tagged value of any type.
-pub trait AnyVal: Show + Send + Sync { fn as_any(&self) -> &dyn std::any::Any; }
-impl<T: Show + Send + Sync + 'static> AnyVal for T { fn as_any(&self) -> &dyn std::any::Any { self } }
+pub trait AnyVal: Show + Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+impl<T: Show + Send + Sync + 'static> AnyVal for T {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+}
 #[derive(Clone)]
 pub struct NAny(pub Arc<dyn AnyVal>);
 impl NAny {

@@ -273,6 +273,8 @@ class Gen:
                 self.emit("}")
         for line in self.after_class:
             self.emit(line)
+        from . import reflectgen
+        reflectgen.generate(self)
         return "\n".join(self.out) + "\n"
 
     def gen_enum(self, e):
@@ -325,6 +327,10 @@ class Gen:
         b = tv.bound
         if b is COMPARABLE:
             extra = " + PartialOrd"
+        elif b is REFLECTABLE:
+            extra = " + NReflectType"
+        elif b is JSONABLE:
+            extra = " + NJsonCodec"
         elif b is EQUATABLE:
             extra = " + PartialEq"
         elif isinstance(b, ClassTy):
@@ -403,11 +409,13 @@ class Gen:
         self.emit("/// Runtime type checks (`is`, `as?`) for every Nova object.")
         self.emit("pub trait NovaObj {")
         self.emit("    fn __any(&self) -> &dyn std::any::Any;")
+        self.emit("    fn __any_mut(&mut self) -> &mut dyn std::any::Any;")
         for q in self.downcast_targets():
             self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ None }}")
         self.emit("}")
         self.emit("impl<T: NovaObj + ?Sized + 'static> NovaObj for ::std::boxed::Box<T> {")
         self.emit("    fn __any(&self) -> &dyn std::any::Any { (**self).__any() }")
+        self.emit("    fn __any_mut(&mut self) -> &mut dyn std::any::Any { (**self).__any_mut() }")
         for q in self.downcast_targets():
             self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ (**self).__as_{q.name}() }}")
         self.emit("}")
@@ -416,6 +424,7 @@ class Gen:
     def gen_novaobj_impl(self, k):
         self.emit(f"impl{self.gparams(k)} NovaObj for {k.name}{self.gparams(k, False)} {{")
         self.emit("    fn __any(&self) -> &dyn std::any::Any { self }")
+        self.emit("    fn __any_mut(&mut self) -> &mut dyn std::any::Any { self }")
         if not k.is_abstract:
             for q in self.downcast_targets():
                 if k.is_subclass_of(q):
@@ -464,7 +473,8 @@ class Gen:
             return
         name = info.name
         derives = "Clone"
-        eq_class = (info.is_data or "value" in info.modifiers) and self.c.class_eq_ok(info)
+        derived = getattr(info, "derives", set())
+        eq_class = (info.is_data or "value" in info.modifiers or "Eq" in derived) and self.c.class_eq_ok(info)
         manual_eq = eq_class and info.base is not None    # compare only its own properties (like Kotlin)
         if eq_class and not manual_eq:
             derives += ", PartialEq"
@@ -679,8 +689,10 @@ class Gen:
                 body = f"{impl.name}__toString{self.turbofish(impl, info)}(self).as_str().to_string()"
             else:
                 body = "self.toString().as_str().to_string()"
-        elif info.is_data or "value" in info.modifiers:
-            parts = [f'"{f.name}=", self.{rid(f.name)}.show()' for f in info.fields.values() if f.ctor_param]
+        elif info.is_data or "value" in info.modifiers or "Debug" in getattr(info, "derives", ()):
+            debug = not (info.is_data or "value" in info.modifiers)
+            parts = [f'"{f.name}=", self.{rid(f.name)}.show()' for f in info.fields.values()
+                     if (f.stored and f.ty is not None) if debug or f.ctor_param]
             fmt = ", ".join("{}{}" for _ in parts)
             args = ", ".join(parts)
             body = f'format!("{getattr(info.decl, "short", name)}({fmt})", {args})'
@@ -795,6 +807,7 @@ class Gen:
             ret = f.ret
             self.emit(f"fn main(){r} {{")
             self.emit("    nova_rt::install_panic_hook();")
+            self.emit("    __nova_init();")
         elif "unsafe" in f.modifiers:
             self.emit("#[allow(unsafe_op_in_unsafe_fn)]")
             self.emit(f"pub unsafe fn {name}{g}({ps}){r} {{")
@@ -1964,6 +1977,25 @@ class Gen:
         t = e.ty if e.ty not in (UNIT, NOTHING, None) else None
         return "unsafe " + self.block_expr(e.block, t)
 
+    def native_fish(self, f, e):
+        """`::<T>` for a generic native call whose type arguments are known (e.g. Json.decode<User>)."""
+        sub = getattr(e, "subst", None) or {}
+        if not f.type_params or not all(tv.name in sub for tv in f.type_params):
+            return ""
+        import re as _re
+        if all(any(_re.search(rf"\b{tv.name}\b", str(p.ty)) for p in f.params) for tv in f.type_params):
+            return ""          # Rust infers them from the arguments (and an open class stays boxed)
+        ts = [sub[tv.name] for tv in f.type_params]
+        if any(t is ERROR or t is None for t in ts):
+            return ""
+        return "::<" + ", ".join(self.rty(t) for t in ts) + ">"
+
+    def g_ClassLit(self, e, mode):
+        t = e.target
+        if isinstance(t, TVar):
+            return f"NTypeInfo::of::<{t.name}>()"
+        return f"NTypeInfo::from_desc(&__REFLECT_{t.info.name})"
+
     def g_FunRef(self, e, mode):
         f = e.fun
         ps = ", ".join(f"__a{i}: {self.rty(p.ty)}" for i, p in enumerate(f.params))
@@ -1978,7 +2010,11 @@ class Gen:
                 items = [self.coerce(self.gen(x), x.ty, pt.elem) for x in a]
                 out.append(f"vec![{', '.join(items)}]")
             elif kind == "default":
-                code = self.coerce(self.gen(a), a.ty, pt) if a is not None else "Default::default()"
+                if isinstance(pt, RefTy) and a is not None and getattr(a, "ty", None) is not None \
+                        and not isinstance(a.ty, RefTy):
+                    code = ("&mut " if pt.mut else "&") + f"({self.coerce(self.gen(a), a.ty, pt.inner)})"
+                else:
+                    code = self.coerce(self.gen(a), a.ty, pt) if a is not None else "Default::default()"
                 out.append(code)
             else:
                 out.append(self.arg_code(a, pt, dyn_fn))
@@ -1986,6 +2022,9 @@ class Gen:
 
     def arg_code(self, a: A.Arg, pt, dyn_fn=False):
         v = a.value
+        if getattr(a, "generic_ref", False) and isinstance(pt, RefTy) and self.is_obj(pt.inner) \
+                and isinstance(v, (A.Name, A.Member, A.This)) and not isinstance(v.ty, RefTy):
+            return ("&mut " if pt.mut else "&") + (self.place_mut(v) if pt.mut else self.place(v))
         if isinstance(pt, RefTy) and self.is_obj(pt.inner) and not pt.mut:
             return self.obj_ref(v)
         if isinstance(pt, RefTy):
@@ -2058,7 +2097,7 @@ class Gen:
         if k == "static_call":
             f = e.fun
             if getattr(f, "native", None) is not None:
-                return f"{f.static_of.native}::{f.native or f.name}({self.gen_args(e.resolved)})"
+                return f"{f.static_of.native}::{f.native or f.name}{self.native_fish(f, e)}({self.gen_args(e.resolved)})"
             return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"
         if k == "ctor" and getattr(e.cls, "native", None):
             return f"{e.cls.native}::new({self.gen_args(e.resolved)})"

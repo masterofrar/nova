@@ -220,7 +220,9 @@ class Parser:
             c.annotations = anns
             return c
         if t.is_kw("enum"):
-            return self.parse_enum()
+            en = self.parse_enum()
+            en.annotations = anns
+            return en
         if t.is_kw("object") and (top or in_class):
             # object Name { ... }  ==  a class whose members are all static
             self.next()
@@ -244,7 +246,9 @@ class Parser:
             od.annotations = anns
             return od
         if t.is_kw("union"):
-            return self.parse_union()
+            un = self.parse_union()
+            un.annotations = anns
+            return un
         if t.kind == "IDENT" and t.value == "typealias" and top:
             self.next()
             name_tok = self.expect_ident("an alias name")
@@ -399,7 +403,9 @@ class Parser:
             default = None
             if self.accept_sym("="):
                 default = self.parse_expr()
-            params.append(A.Param(nt.value, ty, default, nt.loc, prop, vararg, vis, pmods))
+            prm = A.Param(nt.value, ty, default, nt.loc, prop, vararg, vis, pmods)
+            prm.annotations = anns
+            params.append(prm)
             if not self.accept_sym(","):
                 break
         self.expect_sym(")")
@@ -1115,6 +1121,10 @@ class Parser:
             self.next()
             return A.Name(t.loc, t.value)
         if k == "IDENT":
+            if self.peek(1).is_sym("::") and self.peek(2).is_kw("class"):
+                # Point::class, T::class
+                self.next(); self.next(); self.next()
+                return A.ClassLit(t.loc, A.TypeRef(t.loc, t.value, []))
             self.next()
             return A.Name(t.loc, t.value)
         if k == "KEYWORD":

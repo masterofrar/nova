@@ -43,6 +43,12 @@ class Json {
         @native("ofStrings") fun of(values: ref List<String>): Json
         @native("ofInts") fun of(values: ref List<Int>): Json
         @native("ofMap") fun of(values: ref Map<String, String>): Json
+        // Typed encoding: numbers, strings, lists, maps, sets, enums, and @derive(Json) classes
+        fun <T : JsonCodable> encode(value: ref T): Json
+        fun <T : JsonCodable> encodeText(value: ref T): String
+        fun <T : JsonCodable> encodePretty(value: ref T): String
+        fun <T : JsonCodable> decode(json: Json): Result<T, String>
+        fun <T : JsonCodable> decodeText(text: String): Result<T, String>
     }
 }
 

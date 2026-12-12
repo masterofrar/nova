@@ -1,0 +1,30 @@
+{"id":1,"user_name":"ann","role":"Admin","tags":["x","y"],"address":{"city":"Baghdad","zip":null},"visits":0}
+User(id=1, name=ann, role=Admin, tags=[x, y], address=Address(city=Baghdad, zip=null), session=none)
+true
+7
+JSON error at $.role: "Boss" isn't a Role (expected one of Admin, Editor, Viewer)
+JSON error at $.id: expected a whole number but found a string
+[1, 2, 3]
+{"city":"Baghdad","zip":null}
+true
+[Version(major=1, minor=5, patch=0), Version(major=1, minor=5, patch=1), Version(major=2, minor=0, patch=0)]
+User data reflect_derive
+  val id: Int []
+  val name: String [@Json(user_name)]
+  val role: Role []
+  val tags: List<String> []
+  val address: Address? []
+  val session: String [@JsonIgnore]
+  var visits: Int []
+null
+Ok(1)
+hits=42
+ReflectError(readOnly): Counter.label is a val; only var fields can be set
+ReflectError(noSuchField): Counter has no field 'nope'
+ReflectError(readOnly): method 'bump' changes the object; use Reflect.callMut with a `mut ref`
+Ok(made=5)
+Counter
+null
+Settings(volume=0, theme=, muted=false)
+true
+1

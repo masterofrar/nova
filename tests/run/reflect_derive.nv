@@ -1,0 +1,68 @@
+enum class Role { Admin, Editor, Viewer }
+
+@derive(Json)
+data class Address(val city: String, val zip: String? = null)
+
+@derive(Json)
+data class User(
+    val id: Int,
+    @Json("user_name") val name: String,
+    val role: Role,
+    val tags: List<String> = [],
+    val address: Address? = null,
+    @JsonIgnore val session: String = "none"
+) {
+    var visits: Int = 0
+}
+
+@derive(Ord)
+data class Version(val major: Int, val minor: Int, val patch: Int)
+
+@Reflect
+class Counter(var count: Int, val label: String) {
+    mut fun bump(by: Int) { count += by }
+    fun describe(): String = "$label=$count"
+}
+
+@derive(Eq, Hash, Debug, Default)
+class Settings(val volume: Int, val theme: String, val muted: Bool)
+
+fun main() {
+    val u = User(1, "ann", Role.Admin, ["x", "y"], Address("Baghdad"))
+    val text = Json.encodeText(u)
+    println(text)
+    val back = Json.decodeText<User>(text)!!
+    println(back)
+    println(back == u)
+    println(User.fromJsonText("""{"id": 2, "user_name": "bob", "role": "Viewer", "visits": 7}""")!!.visits)
+    println(User.fromJsonText("""{"id": 2, "user_name": "bob", "role": "Boss"}""").errorOrNull())
+    println(Json.decodeText<User>("""{"id": "two"}""").errorOrNull())
+    println(Json.decodeText<List<Int>>("[1, 2, 3]")!!)
+    println(u.toJson()["address"])
+    println(Version(1, 2, 3) < Version(1, 10, 0))
+    println([Version(2, 0, 0), Version(1, 5, 0), Version(1, 5, 1)].sorted())
+
+    val t = User::class
+    println("${t.name} ${t.kind} ${t.module}")
+    for (f in t.fields) println("  $f ${f.annotations}")
+    println(t.method("compareTo"))
+
+    var c = Counter(1, "hits")
+    println(Reflect.get(c, "count"))
+    Reflect.set(mut ref c, "count", 41)!!
+    Reflect.callMut(mut ref c, "bump", [1])!!
+    println(Reflect.call(c, "describe")!!)
+    println(Reflect.set(mut ref c, "label", "x").errorOrNull())
+    println(Reflect.get(c, "nope").errorOrNull())
+    println(Reflect.call(c, "bump", [1]).errorOrNull())
+    val made = Counter::class.construct(mapOf("count" to 5, "label" to "made"))!!
+    println(Reflect.call(made, "describe"))
+    val boxed: Any = c
+    println(Reflect.typeOf(boxed)?.name)
+    println(Reflect.typeOf(5))
+
+    val s = Settings.default()
+    println(s)
+    println(s == Settings(0, "", false))
+    println(setOf(s, Settings(0, "", false)).size)
+}

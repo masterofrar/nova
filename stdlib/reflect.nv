@@ -1,0 +1,76 @@
+// std.reflect: runtime type information for @Reflect types (and @derive(Json) types, which imply it).
+
+@native("NReflectError")
+class ReflectError {
+    val kind: String
+    val message: String
+}
+
+@native("NAnnotationInfo")
+class AnnotationInfo {
+    val name: String
+    val args: List<String>
+    fun arg(index: Int): String?
+}
+
+@native("NFieldInfo")
+class FieldInfo {
+    val name: String
+    val typeName: String
+    fun isMutable(): Bool
+    fun isNullable(): Bool
+    val annotations: List<AnnotationInfo>
+    fun annotation(name: String): AnnotationInfo?
+    fun hasAnnotation(name: String): Bool
+}
+
+@native("NParamInfo")
+class ParamInfo {
+    val name: String
+    val typeName: String
+}
+
+@native("NMethodInfo")
+class MethodInfo {
+    val name: String
+    val params: List<ParamInfo>
+    val returnType: String
+    fun isMut(): Bool
+    val annotations: List<AnnotationInfo>
+    fun annotation(name: String): AnnotationInfo?
+    fun hasAnnotation(name: String): Bool
+}
+
+@native("NTypeInfo")
+class TypeInfo {
+    val name: String
+    val module: String
+    val kind: String
+    val fields: List<FieldInfo>
+    val methods: List<MethodInfo>
+    val enumCases: List<String>
+    val unionMembers: List<String>
+    val supertypes: List<String>
+    val annotations: List<AnnotationInfo>
+    fun field(name: String): FieldInfo?
+    fun method(name: String): MethodInfo?
+    fun annotation(name: String): AnnotationInfo?
+    fun hasAnnotation(name: String): Bool
+    fun isInstance(value: Any): Bool
+    fun construct(values: ref Map<String, Any>): Result<Any, ReflectError>
+    fun enumValue(name: String): Result<Any, ReflectError>
+}
+
+@native("NReflect")
+object Reflect {
+    fun <T> typeOf(value: ref T): TypeInfo?
+    fun forName(name: String): TypeInfo?
+    fun types(): List<TypeInfo>
+    fun <T> get(target: ref T, field: String): Result<Any?, ReflectError>
+    fun <T> fieldValues(target: ref T): Result<Map<String, Any?>, ReflectError>
+    fun <T> set(target: mut ref T, field: String, value: Any?): Result<Unit, ReflectError>
+    fun <T> call(target: ref T, method: String, args: ref List<Any> = []): Result<Any?, ReflectError>
+    fun <T> callMut(target: mut ref T, method: String, args: ref List<Any> = []): Result<Any?, ReflectError>
+    fun <T : Reflect> construct(values: ref Map<String, Any>): Result<T, ReflectError>
+    fun <T> toJson(target: ref T): Result<Json, ReflectError>
+}
