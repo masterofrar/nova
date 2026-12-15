@@ -3033,6 +3033,9 @@ class Gen:
                 return f"{r}.is_uppercase()"
             if name == "isLowerCase":
                 return f"{r}.is_lowercase()"
+            if name in ("uppercase", "lowercase") and bt is CHAR:
+                fn = "to_uppercase" if name == "uppercase" else "to_lowercase"
+                return f"Str::from({r}.{fn}().collect::<String>())"
             if name == "uppercaseChar":
                 return f"{r}.to_uppercase().next().unwrap()"
             if name == "lowercaseChar":

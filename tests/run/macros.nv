@@ -1,0 +1,67 @@
+// a builder, a field-name list and a SQL table, all generated while compiling
+
+@macro
+fun Builder(t: TypeDecl): String {
+    var out = "class ${t.name}Builder {\n"
+    for (f in t.fields) {
+        out += "    var ${f.name}: ${f.type}? = null\n"
+        out += "    mut fun ${f.name}(v: ${f.type}): ${t.name}Builder { ${f.name} = v; return this.copy() }\n"
+    }
+    val args = t.fields.joinToString(", ") { "${it.name}!!" }
+    out += "    fun build(): ${t.name} = ${t.name}($args)\n}\n"
+    return out
+}
+
+@macro
+fun FieldNames(t: TypeDecl): String {
+    val names = t.fields.map { "\"${it.name}\"" }.joinToString(", ")
+    return "extend ${t.name} {\n    companion { fun fieldNames(): List<String> = [$names] }\n}\n" +
+        "val ${t.name.lowercase()}Fields: List<String> = [$names]"
+}
+
+@macro
+fun Table(t: TypeDecl): String {
+    val table = tableName(t)
+    val cols = t.fields.map { "${snake(it.name)} ${sqlType(it.type)}" }.joinToString(", ")
+    return "extend ${t.name} {\n" +
+        "    companion { fun createSql(): String = \"CREATE TABLE $table ($cols)\" }\n" +
+        "    fun insertSql(): String = \"INSERT INTO $table VALUES (\" + " +
+        t.fields.map { "\"\${${it.name}}\"" }.joinToString(" + \", \" + ") + " + \")\"\n}"
+}
+
+@macro fun tableName(t: TypeDecl): String {
+    for (a in t.annotations) if (a.startsWith("Table(")) return a.substring(7, a.length - 2)
+    return snake(t.name) + "s"
+}
+@macro fun sqlType(k: String): String = when (k) {
+    "Int" -> "INTEGER"
+    "Float" -> "REAL"
+    "Bool" -> "BOOLEAN"
+    else -> "TEXT"
+}
+const fun snake(s: String): String {
+    var out = ""
+    for (c in s) {
+        if (c.isUpperCase() && out.isNotEmpty()) out += "_"
+        out += c.lowercase()
+    }
+    return out
+}
+
+@derive(Builder, FieldNames)
+data class User(val name: String, val age: Int)
+
+@derive(Table)
+@Table("people")
+data class Person(val fullName: String, val birthYear: Int, val score: Float)
+
+fun main() {
+    var b = UserBuilder()
+    b.name("Lina")
+    b.age(30)
+    println(b.build())
+    println(userFields)
+    println(Person.createSql())
+    println(User.fieldNames())
+    println(Person("Ada Lovelace", 1815, 9.5).insertSql())
+}

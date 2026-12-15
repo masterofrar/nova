@@ -1,0 +1,27 @@
+// std.macro: what a `@macro` function sees while the program compiles.
+//
+//   @macro
+//   fun Describe(t: TypeDecl): String =
+//       "fun ${t.name}.describe(): String = \"${t.name} with ${t.fields.size} properties\""
+//
+//   @derive(Describe) data class User(val name: String, val age: Int)
+//
+// The returned text is Nova code that is added to the program (and checked like the rest).
+
+data class FieldDecl(
+    val name: String,             // "age"
+    val type: String,             // "Int", "List<String>", "Point?"
+    val mutable: Bool,            // declared with `var`
+    val hasDefault: Bool,         // has a default value in the constructor
+    val annotations: List<String> // ["Json(\"user_name\")"]
+)
+
+data class TypeDecl(
+    val name: String,             // "User"
+    val kind: String,             // "class", "data class", "enum", "interface", "object"
+    val fields: List<FieldDecl>,  // constructor properties, in order, then the other properties
+    val methods: List<String>,    // names of the functions declared in it
+    val cases: List<String>,      // enum cases
+    val typeParams: List<String>, // ["T"]
+    val annotations: List<String> // ["Table(\"users\")"]
+)

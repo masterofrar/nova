@@ -394,6 +394,7 @@ class Interp:
                 return fns[name]()
         elif isinstance(v, Ch):
             fns = {"code": lambda: ord(v.c), "isDigit": lambda: v.c.isdigit(), "isLetter": lambda: v.c.isalpha(),
+                   "isUpperCase": lambda: v.c.isupper(), "isLowerCase": lambda: v.c.islower(),
                    "isWhitespace": lambda: v.c.isspace(), "uppercase": lambda: v.c.upper(),
                    "lowercase": lambda: v.c.lower(), "toString": lambda: v.c,
                    "uppercaseChar": lambda: Ch(v.c.upper()), "lowercaseChar": lambda: Ch(v.c.lower()),
@@ -500,3 +501,219 @@ def literal(v, cg_helpers):
     if isinstance(v, str):
         return f"Str::new({rust_str(v)})"
     return None
+
+
+# ---------------------------------------------------------------- macros: code generators run while compiling
+
+class MObj:
+    """An object at compile time (a TypeDecl, a FieldDecl, a data class made by the macro)."""
+
+    def __init__(self, cls, fields):
+        self.cls = cls
+        self.fields = fields
+
+    def __eq__(self, o):
+        return isinstance(o, MObj) and o.cls == self.cls and o.fields == self.fields
+
+    def __repr__(self):
+        return f"{self.cls}({', '.join(f'{k}={mshow(v)}' for k, v in self.fields.items())})"
+
+
+class MLambda:
+    def __init__(self, lam, env):
+        self.lam = lam
+        self.env = env
+
+
+def mshow(v):
+    if v is None:
+        return "null"
+    if isinstance(v, list):
+        return "[" + ", ".join(mshow(x) for x in v) + "]"
+    if isinstance(v, MObj):
+        return repr(v)
+    return show(v)
+
+
+class MacroInterp(Interp):
+    """Runs `@macro` functions: like a const fun, plus lists, objects, null and lambdas, and calls to
+    any function of the macro's own program."""
+
+    def call_fun_value(self, fv, args, loc):
+        if isinstance(fv, MLambda):
+            lam = fv.lam
+            names = [p.name for p in lam.params] or ["it"]
+            scope = dict(zip(names, args))
+            env = list(fv.env) + [scope]
+            try:
+                return self.block(lam.body, env, want_value=True)
+            except _Ret as r:
+                return r.v
+        raise NotConst("only lambdas can be called here", loc)
+
+    def iterate(self, it, env):
+        if not isinstance(it, A.RangeExpr):
+            v = self.expr(it, env)
+            if isinstance(v, list):
+                return list(v)
+            if isinstance(v, str):
+                return [Ch(c) for c in v]
+        return Interp.iterate(self, it, env)
+
+    def expr_inner(self, e, env):
+        if isinstance(e, A.NullLit):
+            return None
+        if isinstance(e, A.Template):
+            return "".join(p if isinstance(p, str) else mshow(self.expr(p, env)) for p in e.parts)
+        if isinstance(e, A.Lambda):
+            return MLambda(e, list(env))
+        if isinstance(e, A.ListLit):
+            return [self.expr(x, env) for x in e.items]
+        if isinstance(e, A.Elvis):
+            v = self.expr(e.left, env)
+            return v if v is not None else self.expr(e.right, env)
+        if isinstance(e, A.NotNull):
+            v = self.expr(e.expr, env)
+            if v is None:
+                raise ConstFail("`!!` on a null value", e.loc)
+            return v
+        if isinstance(e, A.Index):
+            v, i = self.expr(e.obj, env), self.expr(e.index, env)
+            if isinstance(v, list):
+                if not 0 <= i < len(v):
+                    raise ConstFail(f"index {i} is outside the list (size {len(v)})", e.loc)
+                return v[i]
+        if isinstance(e, A.Member) and getattr(e, "safe", False):
+            v = self.expr(e.obj, env)
+            return None if v is None else self.member(v, e.name, [], e.loc)
+        if isinstance(e, A.Binary) and e.op == "+" and not isinstance(getattr(e, "ty", None), type(None)):
+            a, b = self.expr(e.left, env), self.expr(e.right, env)
+            if isinstance(a, list):
+                return a + (b if isinstance(b, list) else [b])
+            if isinstance(a, str) or isinstance(b, str):
+                return mshow(a) + mshow(b)
+            return self.binop(e.op, a, b, e.loc, getattr(e, "ty", None))
+        if isinstance(e, A.Binary) and e.op in ("==", "!=") :
+            a, b = self.expr(e.left, env), self.expr(e.right, env)
+            return (a == b) if e.op == "==" else (a != b)
+        if isinstance(e, A.Binary) and e.op == "in":
+            a, b = self.expr(e.left, env), self.expr(e.right, env)
+            return a in b if isinstance(b, (list, str)) else False
+        return Interp.expr_inner(self, e, env)
+
+    def stmt(self, s, env, want_value=False):
+        if isinstance(s, A.Assign) and s.op == "+=" and isinstance(s.target, A.Name):
+            scope = self.lookup(env, s.target.name, s.loc)
+            if scope is not None and isinstance(scope[s.target.name], list):
+                v = self.expr(s.value, env)
+                scope[s.target.name] = scope[s.target.name] + (v if isinstance(v, list) else [v])
+                return None
+        if isinstance(s, A.Assign) and s.op == "+=" and isinstance(s.target, A.Name):
+            scope = self.lookup(env, s.target.name, s.loc)
+            if scope is not None and isinstance(scope[s.target.name], str):
+                scope[s.target.name] = scope[s.target.name] + mshow(self.expr(s.value, env))
+                return None
+        return Interp.stmt(self, s, env, want_value)
+
+    def call_expr(self, e, env):
+        c = e.callee
+        if isinstance(c, A.Name):
+            scope = self.lookup(env, c.name, e.loc)
+            if scope is not None:
+                return self.call_fun_value(scope[c.name], [self.expr(a.value, env) for a in e.args], e.loc)
+            args = [self.expr(a.value, env) for a in e.args]
+            if c.name in ("listOf", "mutableListOf", "emptyList"):
+                return list(args)
+            if c.name in ("println", "print"):
+                return None
+            f = getattr(e, "fun", None) or self.c.funs.get(c.name)
+            if f is not None and f.decl is not None and f.decl.body is not None:
+                return self.call(f, args, e.loc)
+            info = self.c.classes.get(c.name)
+            if info is not None and info.decl is not None:
+                names = [p.name for p in info.decl.params]
+                return MObj(info.name, dict(zip(names, args)))
+            if c.name in ("minOf", "maxOf") and args:
+                return min(args) if c.name == "minOf" else max(args)
+            raise NotConst(f"'{c.name}' can't run while compiling", e.loc)
+        if isinstance(c, A.Member):
+            recv = self.expr(c.obj, env)
+            if recv is None and getattr(c, "safe", False):
+                return None
+            args = [self.expr(a.value, env) for a in e.args]
+            return self.member(recv, c.name, args, e.loc, call=True)
+        raise NotConst("this call can't run while compiling", e.loc)
+
+    def call(self, f, args, loc):
+        return self.call_uncached(f, args, loc)
+
+    def member(self, v, name, args, loc, call=False):
+        if isinstance(v, MObj):
+            if name in v.fields:
+                return v.fields[name]
+            raise NotConst(f"{v.cls} has no '{name}'", loc)
+        if isinstance(v, list):
+            f = (lambda i: self.call_fun_value(args[i], [], loc)) if args else None
+
+            def fn(x, i=0):
+                return self.call_fun_value(args[i], [x], loc)
+            if name == "size":
+                return len(v)
+            if name == "isEmpty":
+                return not v
+            if name == "isNotEmpty":
+                return bool(v)
+            if name == "indices":
+                return list(range(len(v)))
+            if name in ("first", "last"):
+                if not v:
+                    raise ConstFail(f"{name}() of an empty list", loc)
+                return v[0] if name == "first" else v[-1]
+            if name in ("firstOrNull", "lastOrNull"):
+                return (v[0] if name == "firstOrNull" else v[-1]) if v else None
+            if name == "contains":
+                return args[0] in v
+            if name == "map":
+                return [fn(x) for x in v]
+            if name == "filter":
+                return [x for x in v if fn(x)]
+            if name == "forEach":
+                for x in v:
+                    fn(x)
+                return None
+            if name == "any":
+                return any(fn(x) for x in v)
+            if name == "all":
+                return all(fn(x) for x in v)
+            if name == "count":
+                return sum(1 for x in v if fn(x)) if args else len(v)
+            if name == "add":
+                v.append(args[0])
+                return True
+            if name == "joinToString":
+                sep = args[0] if args and isinstance(args[0], str) else ", "
+                tr = next((a for a in args if isinstance(a, MLambda)), None)
+                return sep.join(mshow(self.call_fun_value(tr, [x], loc)) if tr else mshow(x) for x in v)
+            if name == "reversed":
+                return list(reversed(v))
+            if name == "withIndex":
+                return [MObj("IndexedValue", {"index": i, "value": x}) for i, x in enumerate(v)]
+        if isinstance(v, str):
+            if name == "replace" and len(args) == 2:
+                return v.replace(mshow(args[0]), mshow(args[1]))
+            if name == "split":
+                return v.split(mshow(args[0]))
+            if name == "lines":
+                return v.split("\n")
+            if name in ("capitalize", "replaceFirstChar") and v:
+                if args and isinstance(args[0], MLambda):
+                    return mshow(self.call_fun_value(args[0], [Ch(v[0])], loc)) + v[1:]
+                return v[0].upper() + v[1:]
+            if name == "decapitalize" and v:
+                return v[0].lower() + v[1:]
+            if name in ("padStart", "padEnd"):
+                n, ch = args[0], (args[1].c if len(args) > 1 and isinstance(args[1], Ch) else " ")
+                return v.rjust(n, ch) if name == "padStart" else v.ljust(n, ch)
+        if v is None:
+            raise ConstFail(f"'{name}' used on null", loc)
+        return Interp.member(self, v, name, args, loc, call)

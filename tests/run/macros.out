@@ -1,0 +1,5 @@
+User(name=Lina, age=30)
+[name, age]
+CREATE TABLE people (full_name TEXT, birth_year INTEGER, score REAL)
+[name, age]
+INSERT INTO people VALUES (Ada Lovelace, 1815, 9.5)

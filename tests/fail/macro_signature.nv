@@ -1,0 +1,5 @@
+// expect: a @macro takes a TypeDecl and returns the code to add
+@macro
+fun Wrong(n: Int): String = ""
+@derive(Wrong) data class User(val name: String)
+fun main() { }

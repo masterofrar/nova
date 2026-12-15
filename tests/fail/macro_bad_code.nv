@@ -1,0 +1,5 @@
+// expect: macro 'Broken' made code that doesn't parse for User
+@macro
+fun Broken(t: TypeDecl): String = "fun (("
+@derive(Broken) data class User(val name: String)
+fun main() { }

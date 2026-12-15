@@ -1,0 +1,5 @@
+// expect: unknown name 'nope'
+@macro
+fun Gen(t: TypeDecl): String = "fun ${t.name}.hello(): Int = nope"
+@derive(Gen) data class User(val name: String)
+fun main() { }

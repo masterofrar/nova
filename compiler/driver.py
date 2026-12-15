@@ -32,6 +32,7 @@ usage:
   nova bench <file.nv> [filter...] time the @Bench functions (release build)
   nova check <file.nv> [--json] [--stdin]
                                    check for errors without building (--json: for editors)
+  nova expand <file.nv>            print the code that @macro functions generated
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
   nova targets                     list the CPU / OS targets and what this machine can build
   nova version
@@ -426,6 +427,14 @@ def main(argv=None):
         front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt,
                   mode="module" if imported_elsewhere(path) else None)
         print("ok: no errors" + (f" for {tgt if tgt == T.UNIVERSAL else tgt.name}" if explicit_target else ""))
+        return 0
+    if cmd == "expand":
+        checker, _ = front_end(path, target=tgt, mode="module")
+        out = getattr(checker, "macro_output", [])
+        if not out:
+            print("(no @macro was used)")
+        for file, code in out:
+            print(f"// ---- {file}\n{code.rstrip()}\n")
         return 0
     if cmd == "emit-rust":
         checker, _ = front_end(path, target=tgt)

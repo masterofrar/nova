@@ -1017,6 +1017,33 @@ fun main() {
 }
 ```
 
+### Code generators (`@macro`)
+
+A function marked `@macro` runs inside the compiler. It receives a `TypeDecl` describing a
+class (its name, properties with their types and annotations, methods, enum cases) and returns
+Nova source code, which joins the program and is checked like the rest. Use it with `@derive`:
+
+```kotlin
+@macro
+fun Builder(t: TypeDecl): String {
+    var out = "class ${t.name}Builder {\n"
+    for (f in t.fields) {
+        out += "    var ${f.name}: ${f.type}? = null\n"
+        out += "    mut fun ${f.name}(v: ${f.type}): ${t.name}Builder { ${f.name} = v; return this.copy() }\n"
+    }
+    val args = t.fields.joinToString(", ") { "${it.name}!!" }
+    return out + "    fun build(): ${t.name} = ${t.name}($args)\n}\n"
+}
+
+@derive(Builder)
+data class User(val name: String, val age: Int)       // UserBuilder now exists
+```
+
+Generated code can add members to the class itself with `extend User { ... }` (including a
+`companion { }`). `nova expand app.nv` prints everything the macros generated. Inside a macro
+you can use strings, numbers, lists, `map`/`filter`/`joinToString`, loops, `when`, and other
+`@macro` or `const` functions; errors in the code it generates point into that code.
+
 ### Tests and benchmarks
 
 Put `@Test` functions in any file and run them with `nova test`. Each test runs on its own;

@@ -137,6 +137,16 @@ class Parser:
         decls, imports = [], []
         self.skip_nl()
         while self.raw().kind != "EOF":
+            if self.raw().kind == "IDENT" and self.raw().value == "extend" and self.peek(1).kind == "IDENT" \
+                    and self.peek(2).is_sym("{"):
+                # extend User { ... }: more members for a class (made by @macro code generators)
+                kw = self.next()
+                name_tok = self.expect_ident("a class name")
+                cd = self.parse_class_rest(kw, "class", name_tok, set())
+                cd.extend = True
+                decls.append(cd)
+                self.skip_nl()
+                continue
             if self.at_kw("import"):
                 iloc = self.next().loc
                 parts = [self.expect_ident().value]
@@ -970,6 +980,7 @@ class Parser:
         left = self.parse_mult()
         while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("+", "-"):
             op = self.take_infix()
+            self.skip_nl()          # `a +` at the end of a line continues on the next
             left = A.Binary(op.loc, op.value, left, self.parse_mult())
         return left
 
@@ -977,6 +988,7 @@ class Parser:
         left = self.parse_as()
         while self.infix_peek().kind == "SYM" and self.infix_peek().value in ("*", "/", "%"):
             op = self.take_infix()
+            self.skip_nl()
             left = A.Binary(op.loc, op.value, left, self.parse_as())
         return left
 

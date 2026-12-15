@@ -1,0 +1,5 @@
+// expect: macro 'Bad' failed for User: index 5 is outside the list (size 2)
+@macro
+fun Bad(t: TypeDecl): String = "val x = 1 // " + t.fields[5].name
+@derive(Bad) data class User(val name: String, val age: Int)
+fun main() { }

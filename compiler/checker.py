@@ -110,6 +110,7 @@ class Checker:
         self.modmap = getattr(self.prog, "modules", None)
         self.gname_reported = set()
         self.prog.decls = self.select_platform(self.prog.decls, top=True)
+        self.run_macros()
         self.desugar_delegation(self.prog.decls)
         decls = self.prog.decls
         # pass 1: names
@@ -263,6 +264,8 @@ class Checker:
             self.err("the program has no `fun main()`", self.prog.loc)
         if self.errors:
             raise NovaErrors(self.errors)
+        if getattr(self, "macro_stage", False):
+            return self           # macros run in the compiler: ownership rules don't apply to them
         from .ownership import check_ownership
         self.errors = check_ownership(self)
         if self.errors:
@@ -533,6 +536,160 @@ class Checker:
                      f"it must borrow from exactly one `ref` parameter", d.loc,
                      hint="return an owned copy instead (e.g. `.toList()` or `.copy()`)" if n == 0 else
                      "take only one borrowed parameter, or return an owned copy")
+
+    # ---------------------------------------------------------------- user macros (@macro)
+
+    def run_macros(self):
+        """`@macro fun Name(t: TypeDecl): String` runs while compiling, for every `@derive(Name)`;
+        the Nova code it returns becomes part of the program."""
+        from . import consteval as CE
+        from .parser import Parser, prelude_decls, hoist_nested
+        from .lexer import tokenize
+        from .diagnostics import register_source
+        import copy as _copy
+        decls = self.prog.decls
+        self.macro_output = []
+        if getattr(self, "macro_stage", False):
+            return                    # checking the macros themselves
+        macros = {d.name: d for d in decls if isinstance(d, A.FunDecl) and d.receiver is None
+                  and any(a[0] == "macro" for a in getattr(d, "annotations", []) or [])}
+        self.macro_output = []
+        if not macros:
+            return
+        uses = []
+        for d in decls:
+            if not isinstance(d, (A.ClassDecl, A.EnumDecl)):
+                continue
+            for ann in getattr(d, "annotations", []) or []:
+                if ann[0] != "derive":
+                    continue
+                keep = []
+                for a in ann[1]:
+                    if isinstance(a.value, A.Name) and a.value.name in macros:
+                        uses.append((d, a.value.name))
+                    else:
+                        keep.append(a)
+                ann[1][:] = keep
+            d.annotations = [a for a in d.annotations if not (a[0] == "derive" and not a[1])]
+        # check the macros on their own: they see the standard library and each other
+        helpers = [_copy.deepcopy(d) for d in decls if isinstance(d, A.FunDecl) and d.receiver is None
+                   and (d.name in macros or "const" in d.modifiers)]
+        stage = Checker(A.Program(self.prog.loc, prelude_decls() + helpers, []))
+        stage.target = self.target
+        stage.run_mode = "module"
+        stage.macro_stage = True
+        try:
+            stage.run()
+        except NovaErrors as es:
+            self.errors += es.errors
+            return
+        for name in {nm for _, nm in uses}:      # other @macro functions are helpers
+            f = stage.funs.get(name)
+            if f is None:
+                continue
+            td = stage.classes.get("TypeDecl")
+            if len(f.params) != 1 or not (isinstance(f.params[0].ty, ClassTy) and f.params[0].ty.info is td) \
+                    or f.ret is not STRING:
+                self.err(f"a @macro takes a TypeDecl and returns the code to add: fun {name}(t: TypeDecl): String",
+                         macros[name].loc)
+                return
+        interp = CE.MacroInterp(stage)
+        added = []
+        for d, name in uses:
+            f = stage.funs[name]
+            try:
+                code = interp.call(f, [self.type_decl_value(d)], d.loc)
+            except (CE.ConstFail, CE.NotConst) as ex:
+                self.err(f"macro '{name}' failed for {d.name}: {ex.msg}", ex.loc or d.loc)
+                continue
+            if not isinstance(code, str):
+                self.err(f"macro '{name}' must return a String of Nova code", d.loc)
+                continue
+            file = f"<macro {name} for {d.name}>"
+            register_source(file, code)
+            self.macro_output.append((file, code))
+            try:
+                prog = Parser(tokenize(code, file)).parse_program()
+            except NovaError as ex:
+                self.err(f"macro '{name}' made code that doesn't parse for {d.name}: {ex.message}", d.loc,
+                         hint="see the code it made with `nova expand <file>`")
+                continue
+            added += prog.decls
+        # `extend User { ... }` from a macro: the members go into User itself
+        by_name = {}
+        for d in decls:
+            if isinstance(d, (A.ClassDecl, A.EnumDecl)):
+                by_name.setdefault(getattr(d, "short", d.name), d)
+                by_name[d.name] = d
+        rest = []
+        for x in added:
+            if isinstance(x, A.ClassDecl) and getattr(x, "extend", False):
+                target = by_name.get(x.name)
+                if target is None:
+                    self.err(f"`extend {x.name}`: no class named {x.name}", x.loc)
+                    continue
+                for m in x.members:
+                    if isinstance(m, A.Companion):
+                        comp = next((c for c in target.members if isinstance(c, A.Companion)), None)
+                        if comp is None:
+                            target.members.append(m)
+                        else:
+                            comp.members.extend(m.members)
+                    else:
+                        target.members.append(m)
+            else:
+                rest.append(x)
+        # macros only run while compiling
+        self.prog.decls = [d for d in decls if not (isinstance(d, A.FunDecl) and d.name in macros)] + rest
+
+    def type_decl_value(self, d):
+        """The compile-time TypeDecl describing a declaration."""
+        from . import consteval as CE
+        from .derive import type_text
+
+        def ann_texts(anns):
+            out = []
+            for an, aa in anns or []:
+                if an in ("derive", "native", "feature", "macro"):
+                    continue
+                vals = []
+                for a in aa:
+                    v = a.value
+                    if isinstance(v, A.StrLit):
+                        vals.append('"' + v.value + '"')
+                    elif isinstance(v, (A.IntLit, A.FloatLit)):
+                        vals.append(str(v.value))
+                    elif isinstance(v, A.BoolLit):
+                        vals.append("true" if v.value else "false")
+                    elif isinstance(v, A.Name):
+                        vals.append(v.name)
+                out.append(an + (f"({', '.join(vals)})" if vals else ""))
+            return out
+        fields, methods, cases = [], [], []
+        if isinstance(d, A.ClassDecl):
+            kind = "interface" if d.kind == "interface" else ("object" if "object" in d.modifiers else
+                                                              ("data class" if "data" in d.modifiers else "class"))
+            for p in d.params:
+                if getattr(p, "prop", None):
+                    fields.append(CE.MObj("FieldDecl", {"name": p.name, "type": type_text(p.type),
+                                                        "mutable": p.prop == "var", "hasDefault": p.default is not None,
+                                                        "annotations": ann_texts(getattr(p, "annotations", []))}))
+            for m in d.members:
+                if isinstance(m, A.PropDecl):
+                    fields.append(CE.MObj("FieldDecl", {"name": m.name, "type": type_text(m.type) if m.type else "?",
+                                                        "mutable": m.mutable, "hasDefault": m.init is not None,
+                                                        "annotations": ann_texts(getattr(m, "annotations", []))}))
+                elif isinstance(m, A.FunDecl):
+                    methods.append(m.name)
+            tps = [n for n, _ in d.type_params]
+        else:
+            kind = "enum"
+            cases = list(d.cases)
+            methods = [m.name for m in d.members if isinstance(m, A.FunDecl)]
+            tps = []
+        return CE.MObj("TypeDecl", {"name": getattr(d, "display", d.name), "kind": kind, "fields": fields,
+                                    "methods": methods, "cases": cases, "typeParams": tps,
+                                    "annotations": ann_texts(getattr(d, "annotations", []))})
 
     # ---------------------------------------------------------------- delegation (`by`)
 
@@ -6240,6 +6397,9 @@ class Checker:
             if name in ("uppercaseChar", "lowercaseChar") and bt is CHAR:
                 want(0)
                 return CHAR
+            if name in ("uppercase", "lowercase") and bt is CHAR:
+                want(0)
+                return STRING
             if name in ("coerceIn",) and bt in (INT, FLOAT):
                 if want(2):
                     arg(0, bt)
