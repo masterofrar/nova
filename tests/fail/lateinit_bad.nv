@@ -1,0 +1,3 @@
+// expect: `lateinit` needs `var name: Type` with no initial value or accessors
+class C { lateinit var name: String = "x" }
+fun main() { }

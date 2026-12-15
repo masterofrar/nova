@@ -401,6 +401,74 @@ class Checker:
 
     # ---------------------------------------------------------------- delegation (`by`)
 
+    def desugar_enum_bodies(self, d):
+        """PLUS { override fun apply(...) = a + b }: the enum's method becomes a `when (this)`
+        over the cases that override it, falling back to its own body."""
+        overrides = {}            # method name -> [(case, FunDecl)]
+        for case, members in d.case_bodies.items():
+            for m in members:
+                if not isinstance(m, A.FunDecl):
+                    self.err(f"{case} {{ }} can only override functions in this version", m.loc)
+                    continue
+                if "override" not in m.modifiers:
+                    self.err(f"'{m.name}' in {case} must be marked `override` (declare it in the enum)", m.loc)
+                    continue
+                overrides.setdefault(m.name, []).append((case, m))
+        by_name = {m.name: m for m in d.members if isinstance(m, A.FunDecl)}
+        for name, items in overrides.items():
+            base = by_name.get(name)
+            if base is None:
+                self.err(f"'{name}' overrides nothing: declare `abstract fun {name}(...)` in enum {d.name}", items[0][1].loc)
+                continue
+            branches = []
+            for case, m in items:
+                if len(m.params) != len(base.params):
+                    self.err(f"'{name}' in {case} must take the same parameters as in the enum", m.loc)
+                    continue
+                body = m.body
+                # the case's own parameter names stand for the enum method's
+                ren = {p.name: b.name for p, b in zip(m.params, base.params) if p.name != b.name}
+                if ren:
+                    def visit(n):
+                        if isinstance(n, A.Name) and n.name in ren:
+                            n.name = ren[n.name]
+                    self.walk(body, visit)
+                blk = body if isinstance(body, A.Block) else A.Block(m.loc, [A.ExprStmt(m.loc, body)])
+                cond = A.Member(m.loc, A.Name(m.loc, d.name), case)
+                branches.append(A.WhenBranch([cond], blk, m.loc))
+            missing = [c for c in d.cases if c not in {cs for cs, _ in items}]
+            if base.body is None:
+                if missing:
+                    self.err(f"enum {d.name}: {', '.join(missing)} must override the abstract '{name}'", d.loc)
+                    continue
+            else:
+                blk = base.body if isinstance(base.body, A.Block) else A.Block(base.loc, [A.ExprStmt(base.loc, base.body)])
+                branches.append(A.WhenBranch([], blk, base.loc))
+            w = A.WhenExpr(base.loc, A.This(base.loc), branches)
+            unit = base.ret is None or base.ret.name == "Unit"
+            base.body = A.Block(base.loc, [A.ExprStmt(base.loc, w)]) if unit else w
+            base.modifiers = set(base.modifiers) - {"abstract"}
+        d.case_bodies = {}
+
+    def inner_outer_member(self, name, loc, field):
+        """Inside an inner class: `name` that belongs to the outer object -> `this.__outer.name`."""
+        cls = self.ctx.cls if self.ctx is not None else None
+        while cls is not None:
+            io = getattr(cls.decl, "inner_of", None) if cls.decl is not None else None
+            if io is None:
+                return None
+            if (cls.find_field(name) if field else cls.find_method(name)) is not None:
+                return None
+            if self.scope.lookup(name) is not None:
+                return None
+            oi = self.classes.get(io)
+            if oi is None:
+                return None
+            if (oi.find_field(name) if field else oi.find_method(name)) is not None:
+                return A.Member(loc, A.Member(loc, A.This(loc), "__outer"), name)
+            return None
+        return None
+
     def check_delegated_local(self, s):
         """`val x by lazy { }` in a function: a hidden local holds the delegate; reading x calls
         getValue(), assigning it (for a `var`) calls setValue()."""
@@ -445,10 +513,42 @@ class Checker:
                              hint="put the property in a class or object to use another delegate")
                 d.decl.delegate = None
                 continue
+            if isinstance(d, A.EnumDecl) and getattr(d, "case_bodies", None):
+                self.desugar_enum_bodies(d)
+                continue
             if not isinstance(d, A.ClassDecl):
                 continue
+            if "inner" in d.modifiers:
+                od = getattr(d, "outer_decl", None)
+                if od is None:
+                    self.err("`inner` goes on a class declared inside another class", d.loc)
+                elif od.type_params:
+                    self.err("an inner class of a generic class isn't supported yet", d.loc)
+                elif not getattr(d, "inner_done", False):
+                    d.inner_done = True
+                    p0 = A.Param("__outer", A.TypeRef(d.loc, od.name), None, d.loc, prop="val", visibility="private")
+                    d.params.insert(0, p0)
+                    d.inner_of = od.name
             new = []
             for m in d.members:
+                if isinstance(m, A.PropDecl) and "lateinit" in m.modifiers:
+                    # lateinit var x: T  ->  a hidden `T?` and an accessor that stops if it's still unset
+                    if not m.mutable or m.type is None or m.init is not None or m.getter is not None:
+                        self.err("`lateinit` needs `var name: Type` with no initial value or accessors", m.loc)
+                    elif m.type.nullable:
+                        self.err("a `lateinit` property can't have a nullable type; use `var x: T? = null`", m.loc)
+                    else:
+                        loc = m.loc
+                        hidden = f"__{m.name}_late"
+                        ht = A.TypeRef(loc, m.type.name, m.type.args, True, None, m.type.fn_params, m.type.fn_ret)
+                        hp = A.PropDecl(loc, hidden, ht, A.NullLit(loc), True, {"private"})
+                        hp.annotations = []
+                        new.append(hp)
+                        msg = A.StrLit(loc, f"lateinit property '{m.name}' has not been initialized")
+                        m.getter = A.Elvis(loc, A.Name(loc, hidden), A.Call(loc, A.Name(loc, "panic"), [A.Arg(msg)]))
+                        m.setter = ("value", A.Block(loc, [A.Assign(loc, A.Name(loc, hidden), "=", A.Name(loc, "value"))]))
+                        m.delegated = True
+                        m.modifiers = set(m.modifiers) - {"lateinit"}
                 if isinstance(m, A.PropDecl) and getattr(m, "delegate", None) is not None:
                     if m.getter is not None or m.setter is not None:
                         self.err(f"'{m.name}' is delegated with `by`, so it can't have its own get()/set()", m.loc)
@@ -931,7 +1031,13 @@ class Checker:
                 if m.setter is not None and m.init is None and not getattr(m, "delegated", False):
                     self.err(f"property '{m.name}' has a setter, so it needs an initial value for its backing field", m.loc)
                 if vmods and m.mutable and m.setter is None:
-                    self.err(f"open, abstract and overriding properties must be `val` in this version", m.loc)
+                    # open/abstract/override var: a virtual setter, so subclasses can take over writes too
+                    if m.type is None:
+                        self.err(f"open, abstract and overriding `var` properties need a declared type", m.loc)
+                    body = None if "abstract" in m.modifiers else \
+                        A.Block(m.loc, [A.Assign(m.loc, A.Name(m.loc, "field"), "=", A.Name(m.loc, "__v"))])
+                    m.setter = ("__v", body)
+                    m.virtual_setter = set(vmods)
                 vis = next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
                 f = FieldInfo(m.name, pt, m.mutable, info, m.init, False, vis, m.loc, stored=stored)
                 info.fields[m.name] = f
@@ -946,7 +1052,7 @@ class Checker:
                 if m.setter is not None:
                     pname, body = m.setter
                     fd = A.FunDecl(m.loc, "set_" + m.name, [A.Param(pname, m.type, None, m.loc)], None, body,
-                                   modifiers={"mut"})
+                                   modifiers={"mut"} | (set(vmods) if m.mutable else set()))
                     fd.accessor_of = m.name
                     if m.type is None:
                         self.err(f"property '{m.name}' with a setter needs a declared type", m.loc)
@@ -1356,6 +1462,18 @@ class Checker:
                 if "override" not in m.modifiers:
                     self.err("toString() must be declared with `override`", m.decl.loc)
                 continue
+            if name in ("equals", "hashCode") and parent_m is None:
+                if "override" not in m.modifiers:
+                    self.err(f"{name}() must be declared with `override`", m.decl.loc)
+                if name == "equals" and (len(m.params) != 1 or self.fun_ret(m, None) is not BOOL):
+                    self.err("equals takes one parameter and returns Bool: override fun equals(other: Any?): Bool",
+                             m.decl.loc)
+                if name == "hashCode" and (m.params or self.fun_ret(m, None) is not INT):
+                    self.err("hashCode takes no parameters and returns Int: override fun hashCode(): Int", m.decl.loc)
+                if name == "equals" and self.user_hash(info) is None:
+                    self.err(f"{info.name} overrides equals() but not hashCode(); equal values must have equal hashes",
+                             m.decl.loc, hint="add `override fun hashCode(): Int = ...` using the same properties")
+                continue
             if m.is_override:
                 if parent_m is None:
                     self.err(f"'{name}' overrides nothing: no base class or interface declares it", m.decl.loc)
@@ -1619,6 +1737,9 @@ class Checker:
         self.push_scope()
         t = UNIT
         for i, s in enumerate(b.stmts):
+            fe = self.foreach_as_loop(s)
+            if fe is not None:
+                b.stmts[i] = s = fe
             last = i == len(b.stmts) - 1
             if last and value_needed and isinstance(s, A.ExprStmt) and not (
                     isinstance(s.expr, A.IfExpr) and s.expr.els is None and expected in (None, UNIT)):
@@ -1633,6 +1754,60 @@ class Checker:
                     t = NOTHING
         self.pop_scope()
         return t
+
+    def foreach_as_loop(self, s):
+        """`xs.forEach { if (it < 0) return it }`: a plain `return` in the lambda leaves the enclosing
+        function (as in Kotlin), so the call becomes a `for` loop; `return@forEach` goes to the next item."""
+        if not isinstance(s, A.ExprStmt) or not isinstance(s.expr, A.Call):
+            return None
+        c = s.expr
+        if not (isinstance(c.callee, A.Member) and c.callee.name in ("forEach", "forEachIndexed") and not c.callee.safe
+                and len(c.args) == 1 and isinstance(c.args[0].value, A.Lambda)):
+            return None
+        lam = c.args[0].value
+        rets = []
+
+        def find(n, top=True):
+            if n is None:
+                return
+            if isinstance(n, list):
+                for x in n:
+                    find(x, False)
+                return
+            if not isinstance(n, (A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                return
+            if not top and isinstance(n, (A.Lambda, A.LocalFun, A.ObjectExpr)):
+                return
+            if isinstance(n, A.Return):
+                rets.append(n)
+            for k, v in vars(n).items():
+                if k != "loc" and isinstance(v, (list, A.Node, A.Arg, A.WhenBranch, A.IsPattern)):
+                    find(v, False)
+        find(lam.body)
+        if not any(getattr(r, "label", None) is None for r in rets) or self.ctx is None or self.ctx.is_lambda:
+            return None
+        params = [p.name for p in lam.params] or ["it"]
+        self.foreach_n = getattr(self, "foreach_n", 0) + 1
+        label = f"forEach{self.foreach_n}"
+        for r in rets:
+            if getattr(r, "label", None) in ("forEach", "forEachIndexed"):
+                r.__class__ = A.Continue      # return@forEach: on to the next item
+                r.label = label
+        recv = c.callee.obj
+        if c.callee.name == "forEachIndexed":
+            if len(params) != 2:
+                return None
+            f = A.For(s.loc, params[1], A.Call(s.loc, A.Member(s.loc, recv, "withIndex"), []), lam.body, label, params[0])
+            f.names = params
+        elif len(params) == 2:
+            f = A.For(s.loc, params[1], recv, lam.body, label, params[0])
+            f.names = params
+        elif len(params) == 1:
+            f = A.For(s.loc, params[0], recv, lam.body, label)
+            f.names = None
+        else:
+            return None
+        return f
 
     def early_exit_smart(self, s):
         """`if (x == null) return ...` narrows x to non-null for the rest of the block."""
@@ -2162,13 +2337,25 @@ class Checker:
             return self.hashable(t.inner)
         if isinstance(t, ListTy) and not isinstance(t, SetTy):
             return self.hashable(t.elem)
-        if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers or "Hash" in getattr(t.info, "derives", ())):
+        if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers or "Hash" in getattr(t.info, "derives", ())
+                                       or self.user_equals(t.info) is not None):
             return self.class_hashable(t.info) and all(self.hashable(a) for a in t.args)
         return False
 
     def eq_class(self, info):
-        """Classes whose values compare by content: data and value classes, and @derive(Eq)."""
-        return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ())
+        """Classes whose values compare by content: data and value classes, @derive(Eq), and
+        classes that override equals()."""
+        return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ()) \
+            or self.user_equals(info) is not None
+
+    def user_equals(self, info):
+        """The class's own `override fun equals(other)`, if it (or a base class) has one."""
+        m = info.find_method("equals")
+        return m if m is not None and m.decl is not None and len(m.params) == 1 else None
+
+    def user_hash(self, info):
+        m = info.find_method("hashCode")
+        return m if m is not None and m.decl is not None and not m.params else None
 
     # ------------------------------------------------------------ platform-specific code
     def platform_names(self, args, kind, loc):
@@ -2361,6 +2548,9 @@ class Checker:
     def class_hashable(self, info):
         if getattr(info, "hash_ok", None) is None:
             info.hash_ok = True     # assume while checking (recursive types)
+            if self.user_equals(info) is not None:
+                info.hash_ok = self.user_hash(info) is not None and not info.polymorphic
+                return info.hash_ok
             info.hash_ok = (info.is_data or "value" in info.modifiers or "Hash" in getattr(info, "derives", ())) \
                 and not info.polymorphic and \
                 all(f.ty is not None and self.hashable(f.ty) for f in info.fields.values() if f.stored)
@@ -3090,6 +3280,11 @@ class Checker:
                 e.this_ty = self.ctx.cls.self_ty()
                 fty = self.subst(f.ty or self.field_type(f, e.loc), self.inst(e.this_ty, f.owner))
                 return self.field_read_type(e, f, fty, self.ctx.fun is not None)
+        outer = self.inner_outer_member(e.name, e.loc, field=True)
+        if outer is not None:
+            e.kind = "this_prop"
+            e.member = outer
+            return self.check_expr(outer)
         en = getattr(self.ctx, "enum_info", None)
         if en is not None and (e.name in en.fields or e.name in ("name", "ordinal")):
             mem = A.Member(e.loc, A.This(e.loc), e.name)
@@ -3371,6 +3566,8 @@ class Checker:
                         self.err(f"values of {tt} can't be compared with `==`; declare <{tt}: Equatable>", e.loc)
                     break
                 if isinstance(tt, ClassTy) and getattr(tt.info, "native", None):
+                    break
+                if isinstance(tt, ClassTy) and self.user_equals(tt.info) is not None:
                     break
                 if isinstance(tt, ClassTy) and not (self.eq_class(tt.info) or self.has_compare(tt.info)):
                     self.err(f"`==` on class '{tt.info.name}' needs a data class (or compare a property)", e.loc,
@@ -4440,6 +4637,10 @@ class Checker:
                     return self.call_method(e, m, self.ctx.cls.self_ty(), implicit=True)
             if getattr(self, "modmap", None) is not None and not getattr(c, "qualified", False):
                 c.name = self.gname(c.name, c.loc)
+            om = self.inner_outer_member(c.name, c.loc, field=False)
+            if om is not None:
+                e.callee = om
+                return self.check_method_call(e, om, expected)
             en = getattr(self.ctx, "enum_info", None)
             global_name = (c.name in self.funs or c.name in self.classes or c.name in BUILTIN_FUNS
                            or c.name in getattr(self, "overloads", {}))
@@ -4468,6 +4669,16 @@ class Checker:
                 return self.call_fun(e, f, expected)
             if c.name in self.classes:
                 info = self.classes[c.name]
+                io = getattr(info.decl, "inner_of", None)
+                if io is not None and not getattr(e, "outer_added", False):
+                    # Inner(...) inside the outer class: the new object gets a copy of `this`
+                    cls = self.ctx.cls if self.ctx is not None else None
+                    if cls is None or not any(a.name == io for a in cls.chain()):
+                        self.err(f"create an inner {info.decl.short if hasattr(info.decl, 'short') else c.name} "
+                                 f"from an object of the outer class: outer.{getattr(info.decl, 'short', c.name)}(...)", e.loc)
+                    else:
+                        e.args.insert(0, A.Arg(A.Call(c.loc, A.Member(c.loc, A.This(c.loc), "copy"), [])))
+                    e.outer_added = True
                 if info.is_interface:
                     self.err(f"'{c.name}' is an interface and can't be created", e.loc)
                     return ERROR
@@ -4570,6 +4781,26 @@ class Checker:
 
     def check_method_call_inner(self, e, c: A.Member, expected):
         self.global_ref(c.obj)
+        if not getattr(e, "outer_added", False) and not c.safe and c.name[:1].isupper() \
+                and not isinstance(c.obj, A.Super) \
+                and any(n.endswith("__" + c.name) and getattr(i.decl, "inner_of", None) for n, i in self.classes.items()) \
+                and not (isinstance(c.obj, A.Name) and (c.obj.name in self.classes or self.nested_name(c.obj.name))
+                         and not self.scope.lookup(c.obj.name)):
+            ot = strip_ref(c.obj.ty) if getattr(c.obj, "ty", None) is not None else None
+            if ot is None and not isinstance(c.obj, A.This):
+                ot = strip_ref(self.check_expr(c.obj))
+            if isinstance(c.obj, A.This) and self.ctx.cls is not None:
+                ot = self.ctx.cls.self_ty()
+            if isinstance(ot, ClassTy):
+                for k in ot.info.chain():
+                    iname = f"{k.name}__{c.name}"
+                    ii = self.classes.get(iname)
+                    if ii is not None and getattr(ii.decl, "inner_of", None) == k.name:
+                        # outer.Inner(args): the inner object gets a copy of outer
+                        e.args.insert(0, A.Arg(A.Call(c.loc, A.Member(c.loc, c.obj, "copy"), [])))
+                        e.outer_added = True
+                        e.callee = A.Name(c.loc, iname)
+                        return self.x_Call(e, expected, False)
         ov = self.object_value_expr(c.obj)
         if ov is not None:
             c.obj = ov

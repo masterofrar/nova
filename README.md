@@ -370,6 +370,43 @@ delegate. A top-level `val` can use `by lazy`; top-level values are already comp
 use. A `lazy` block inside a class can't read the object's other properties (it can't use
 `this`); compute those in a method instead.
 
+### More class features
+
+```kotlin
+class Service {
+    lateinit var db: String                 // set later; reading it before that stops the program
+}
+
+class Outer(val base: Int) {
+    inner class Adder(val n: Int) {         // sees the outer object's members
+        fun total(): Int = base + n
+    }
+}
+val a = Outer(10).Adder(5)                  // a.total() == 15
+
+enum class Op {
+    PLUS { override fun apply(a: Int, b: Int): Int = a + b },
+    TIMES { override fun apply(a: Int, b: Int): Int = a * b };
+    abstract fun apply(a: Int, b: Int): Int
+}
+
+class Money(val cents: Int, val note: String) {           // your own equality
+    override fun equals(other: Any?): Bool = other is Money && other.cents == cents
+    override fun hashCode(): Int = cents                    // required with equals
+}
+
+open class Base { open var level: Int = 1 }               // open/abstract/override `var`
+class Child : Base() {
+    override var level: Int = 5
+        set(value) { field = value * 10 }
+}
+
+fun firstNegative(xs: List<Int>): Int {
+    xs.forEach { if (it < 0) return it }    // leaves the function, as in Kotlin
+    return 0
+}
+```
+
 ### Ownership and borrowing
 
 Every object has one owner. Passing an object to a function moves it, and Nova
@@ -999,15 +1036,15 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - `select` works on channels only.
 
 - `defer` doesn't run when the program panics (`deinit` does).
-- Open, abstract and overriding properties must be `val`. Overriding properties that hold
-  objects return a copy.
+- Overriding properties that hold objects return a copy.
 - Anonymous objects keep copies of the local values they use, and a lambda stored outside
   a method can't use `this` (copy the values it needs into local `val`s).
-- Not supported: `lateinit`, enum constants with their own bodies, `inner` classes,
-  declaration-site variance (`out`/`in` are accepted and ignored), `equals`/`hashCode`
-  overrides (data classes get them automatically).
-- Inside a lambda, a plain `return` is not allowed; the last expression is the lambda's result.
-  To leave early, write `return@name value`, where `name` is the function the lambda was passed
+- Not supported: declaration-site variance (`out`/`in` are accepted and ignored).
+- An `inner` class object holds a copy of the outer object, taken when it is created (objects
+  are values in Nova).
+- A plain `return` inside a lambda works in `forEach`/`forEachIndexed` statements, where it
+  leaves the enclosing function as in Kotlin. In other lambdas the last expression is the result;
+  to leave early, write `return@name value`, where `name` is the function the lambda was passed
   to (for example `return@get` inside `server.get("/x") { ... }`).
 - `filter`, `sortedBy` and similar functions return copies of the objects they keep.
 - Error messages for rare cases come from the Rust backend, labelled as such.

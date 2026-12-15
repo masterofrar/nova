@@ -1,0 +1,3 @@
+// expect-runtime: lateinit property 'name' has not been initialized
+class Service { lateinit var name: String }
+fun main() { val s = Service(); println(s.name) }

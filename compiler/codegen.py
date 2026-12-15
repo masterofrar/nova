@@ -476,8 +476,26 @@ class Gen:
         name = info.name
         derives = "Clone"
         derived = getattr(info, "derives", set())
-        eq_class = (info.is_data or "value" in info.modifiers or "Eq" in derived) and self.c.class_eq_ok(info)
+        user_eq = self.c.user_equals(info)
+        eq_class = (info.is_data or "value" in info.modifiers or "Eq" in derived) and self.c.class_eq_ok(info) \
+            and user_eq is None
         manual_eq = eq_class and info.base is not None    # compare only its own properties (like Kotlin)
+        if user_eq is not None and not info.is_abstract and not info.is_interface:
+            # `override fun equals(other: Any?)`: == calls it; hashCode() feeds Hash
+            gp, ga = self.gparams(info), self.gparams(info, False)
+            pt = user_eq.params[0].ty
+            base_pt = strip_ref(pt)
+            if base_pt is ANY:
+                arg = "NAny::new(o.clone())"
+            elif isinstance(base_pt, NullableTy):
+                arg = "Some(NAny::new(o.clone()))" if base_pt.inner is ANY else "Some(o.clone())"
+            else:
+                arg = "o" if isinstance(pt, RefTy) else "o.clone()"
+            self.after_class.append(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ self.equals({arg}) }} }}")
+            if self.c.user_hash(info) is not None:
+                self.after_class.append(f"impl{gp} Eq for {name}{ga} {{}}")
+                self.after_class.append(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) "
+                                        f"{{ self.hashCode().hash(h); }} }}")
         if eq_class and not manual_eq:
             derives += ", PartialEq"
         if getattr(info, "value_copy", False):

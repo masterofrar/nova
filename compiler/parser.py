@@ -199,6 +199,13 @@ class Parser:
                 self.next()
                 mods.add("unsafe")
                 continue
+            if t.kind == "IDENT" and t.value in ("lateinit", "inner"):
+                nxt = self.peek(1)
+                if (t.value == "lateinit" and nxt.is_kw("var")) or \
+                        (t.value == "inner" and (nxt.is_kw("class") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS))):
+                    self.next()
+                    mods.add(t.value)
+                    continue
             if t.kind == "IDENT" and t.value in ("async", "operator", "infix", "consume"):
                 nxt = self.peek(1)
                 if nxt.is_kw("fun") or (nxt.kind == "KEYWORD" and nxt.value in MODIFIERS) or \
@@ -534,12 +541,26 @@ class Parser:
                     break
         self.expect_sym("{")
         self.push_nl(True)
-        cases, case_args = [], {}
+        cases, case_args, case_bodies = [], {}, {}
         while self.peek().kind == "IDENT":
             cname = self.next().value
             cases.append(cname)
             if self.at_sym("("):
                 case_args[cname] = self.parse_call_args()
+            if self.at_sym("{"):
+                # PLUS { override fun apply(a: Int, b: Int) = a + b }
+                self.next()
+                self.push_nl(False)
+                self.skip_nl()
+                body = []
+                while not self.at_sym("}"):
+                    if self.peek().kind == "EOF":
+                        self.error(f"missing '}}' at end of {cname}", self.peek())
+                    body.append(self.parse_decl(in_class=True))
+                    self.skip_nl()
+                self.pop_nl()
+                self.expect_sym("}")
+                case_bodies[cname] = body
             if not self.accept_sym(","):
                 break
         members = []
@@ -559,7 +580,9 @@ class Parser:
         self.push_nl(True)
         self.expect_sym("}")
         self.pop_nl()
-        return A.EnumDecl(loc, name, cases, params, case_args, members, ifaces)
+        en = A.EnumDecl(loc, name, cases, params, case_args, members, ifaces)
+        en.case_bodies = case_bodies
+        return en
 
     def parse_union(self):
         loc = self.expect_kw("union").loc
@@ -1401,8 +1424,9 @@ def hoist_nested(decls):
     """Classes and enums declared inside a class become top-level types named Outer__Inner."""
     out = []
 
-    def visit(d, prefix):
+    def visit(d, prefix, outer=None):
         if isinstance(d, (A.ClassDecl, A.EnumDecl)) and prefix:
+            d.outer_decl = outer
             d.short = d.name
             d.display = prefix.replace("__", ".") + "." + d.name
             d.name = prefix + "__" + d.name
@@ -1411,7 +1435,7 @@ def hoist_nested(decls):
             kept = []
             for m in d.members:
                 if isinstance(m, (A.ClassDecl, A.EnumDecl)):
-                    visit(m, d.name)
+                    visit(m, d.name, d)
                 else:
                     kept.append(m)
             d.members = kept

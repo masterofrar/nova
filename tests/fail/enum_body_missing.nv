@@ -1,0 +1,7 @@
+// expect: enum Op: TIMES must override the abstract 'apply'
+enum class Op {
+    PLUS { override fun apply(a: Int, b: Int): Int = a + b },
+    TIMES;
+    abstract fun apply(a: Int, b: Int): Int
+}
+fun main() { println(Op.PLUS.apply(1, 2)) }

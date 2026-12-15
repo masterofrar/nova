@@ -1,0 +1,99 @@
+// lateinit, inner classes, enum constants with bodies, equals/hashCode,
+// open/abstract var properties, `return` inside forEach
+
+class Service {
+    lateinit var name: String
+    mut fun setup() { name = "db" }
+}
+
+class Outer(val base: Int) {
+    val label = "outer"
+    inner class Adder(val n: Int) {
+        fun total(): Int = base + n
+        fun describe(): String = "$label adds $n: ${twice(total())}"
+    }
+    fun twice(x: Int): Int = x * 2
+    fun make(k: Int): Adder = Adder(k)
+}
+
+enum class Op(val symbol: String) {
+    PLUS("+") { override fun apply(a: Int, b: Int): Int = a + b },
+    TIMES("*") {
+        override fun apply(a: Int, b: Int): Int = a * b
+        override fun describe(): String = "multiply"
+    },
+    MINUS("-") { override fun apply(x: Int, y: Int): Int = x - y };
+    abstract fun apply(a: Int, b: Int): Int
+    open fun describe(): String = "operator $symbol"
+}
+
+class Money(val cents: Int, val note: String) {
+    override fun equals(other: Any?): Bool = other is Money && other.cents == cents
+    override fun hashCode(): Int = cents
+}
+
+open class Base {
+    open var level: Int = 1
+}
+class Child : Base() {
+    override var level: Int = 5
+        set(value) { field = value * 10 }
+}
+abstract class Shape {
+    abstract var name: String
+}
+class Square : Shape() {
+    override var name: String = "square"
+}
+fun show(b: ref Base): Int = b.level
+
+fun firstNeg(xs: List<Int>): Int {
+    xs.forEach { if (it < 0) return it }
+    return 0
+}
+fun findKey(m: Map<String, Int>, v: Int): String? {
+    m.forEach { k, x -> if (x == v) return k }
+    return null
+}
+fun positions(xs: List<String>): String {
+    var out = ""
+    xs.forEachIndexed { i, s ->
+        if (s == "stop") return out
+        if (s == "skip") return@forEachIndexed
+        out += "$i:$s "
+    }
+    return out + "end"
+}
+
+fun main() {
+    var s = Service()
+    s.setup()
+    println(s.name)
+
+    val o = Outer(10)
+    val a = o.Adder(5)
+    println(a.total())
+    println(a.describe())
+    println(o.make(1).total())
+
+    for (op in Op.entries) println("${op.name} ${op.apply(6, 3)} ${op.describe()}")
+
+    println(Money(5, "a") == Money(5, "b"))
+    println(Money(5, "a") != Money(6, "a"))
+    println(mutableSetOf(Money(1, "x"), Money(1, "y"), Money(2, "z")).size)
+
+    var c = Child()
+    c.level = 7
+    println(c.level)
+    var sq = Square()
+    sq.name = "big square"
+    println(sq.name)
+    val list: List<Base> = [Child(), Base()]
+    for (x in list) println(show(ref x))
+
+    println(firstNeg([3, -2, 5]))
+    println(firstNeg([3, 2]))
+    println(findKey(mapOf("a" to 1, "b" to 2), 2))
+    println(positions(["a", "skip", "c", "stop", "d"]))
+    println(positions(["x"]))
+}
