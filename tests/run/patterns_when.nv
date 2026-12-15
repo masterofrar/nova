@@ -1,0 +1,78 @@
+sealed class Shape
+data class Circle(val r: Float) : Shape()
+data class Rect(val w: Float, val h: Float) : Shape()
+data class Point(val x: Int, val y: Int)
+data class Line(val from: Point, val to: Point)
+enum class Color { RED, GREEN, BLUE }
+data class Pixel(val at: Point, val color: Color)
+
+fun describe(s: ref Shape): String = when (s) {
+    is Circle(r) if r > 10.0 -> "big circle $r"
+    is Circle(r) -> "circle $r"
+    is Rect(w, h) if w == h -> "square $w"
+    is Rect(w, _) -> "rect $w wide"
+}
+
+fun where(p: ref Point): String = when (p) {
+    Point(0, 0) -> "origin"
+    is Point(0, y) -> "on the y axis at $y"
+    is Point(x, 0) -> "on the x axis at $x"
+    is Point(x, y) if x == y -> "diagonal $x"
+    else -> "somewhere"
+}
+
+fun lineKind(l: Line): String = when (l) {
+    is Line(Point(0, 0), to) -> "from the origin to $to"
+    is Line(Point(x1, _), Point(x2, _)) if x1 == x2 -> "vertical at x=$x1"
+    else -> "a line"
+}
+
+fun listKind(xs: ref List<Int>): String = when (xs) {
+    [] -> "empty"
+    [x] -> "one: $x"
+    [1, ..rest] -> "starts with 1, then $rest"
+    [first, .., last] if first == last -> "same ends $first"
+    [a, b, ..] -> "starts $a, $b"
+    else -> "?"
+}
+
+fun pixel(px: Pixel): String = when (px) {
+    is Pixel(Point(x, _), RED) -> "red at x=$x"
+    is Pixel(_, Color.GREEN) -> "green"
+    is Pixel(p, c) -> "$c at $p"
+}
+
+fun grade(n: Int): String = when (n) {
+    in 90..100 -> "A"
+    in 80..89 -> "B"
+    else -> if (n < 0) "?" else "C"
+}
+
+fun main() {
+    for (s in [Circle(20.0), Circle(1.0), Rect(2.0, 2.0), Rect(3.0, 1.0)]) println(describe(s))
+    for (p in [Point(0, 0), Point(0, 5), Point(3, 0), Point(4, 4), Point(1, 2)]) println(where(p))
+    println(lineKind(Line(Point(0, 0), Point(2, 3))))
+    println(lineKind(Line(Point(4, 1), Point(4, 9))))
+    println(lineKind(Line(Point(1, 1), Point(4, 9))))
+    for (xs in [listOf<Int>(), listOf(7), listOf(1, 2, 3), listOf(5, 6, 5), listOf(4, 6, 8)]) println(listKind(xs))
+    println(pixel(Pixel(Point(3, 4), Color.RED)))
+    println(pixel(Pixel(Point(3, 4), Color.GREEN)))
+    println(pixel(Pixel(Point(3, 4), Color.BLUE)))
+    val pair = Pair("age", 41)
+    val msg = when (pair) {
+        is Pair("age", n) if n >= 18 -> "adult $n"
+        is Pair(k, v) -> "$k=$v"
+    }
+    println(msg)
+    val maybe: Point? = Point(1, 1)
+    println(when (maybe) {
+        null -> "nothing"
+        is Point(a, b) -> "point ${a + b}"
+    })
+    val n = 7
+    println(when (n) {
+        1, 2 -> "small"
+        else if n % 2 == 1 -> "odd"
+        else -> "even"
+    })
+}

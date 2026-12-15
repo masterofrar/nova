@@ -1,0 +1,8 @@
+// expect: a branch with several conditions can't bind names
+data class Point(val x: Int, val y: Int)
+fun main() {
+    when (Point(1, 1)) {
+        is Point(0, a), is Point(a, 0) -> println(a)
+        else -> println("no")
+    }
+}

@@ -1,0 +1,21 @@
+sealed class Shape
+data class Circle(val r: Float) : Shape()
+data class Rect(val w: Float, val h: Float) : Shape()
+data class Point(val x: Int, val y: Int)
+
+fun area(s: ref Shape): Float {
+    if (s is Circle(r)) return 3.0 * r * r
+    if (s is Rect(w, h) && w > 0.0) return w * h
+    return 0.0
+}
+
+fun main() {
+    println(area(ref Circle(1.0)))
+    println(area(ref Rect(2.0, 3.0)))
+    val p = Point(3, 4)
+    if (p is Point(x, y) && x < y) println("x=$x below y=$y") else println("no")
+    val onAxis = p is Point(0, _) || p is Point(_, 0)
+    println(onAxis)
+    val pair = Pair("k", 2)
+    if (pair is Pair(k, 2)) println("key $k")
+}

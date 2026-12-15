@@ -237,7 +237,7 @@ class Gen:
         self.emit("#![allow(unused, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_mut, "
                   "unreachable_code, dead_code, unused_parens, unused_variables, unused_braces, "
                   "unreachable_patterns, redundant_semicolons, irrefutable_let_patterns, unused_assignments, "
-                  "arithmetic_overflow, unconditional_panic, unused_unsafe)]")
+                  "arithmetic_overflow, unconditional_panic, unused_unsafe, irrefutable_let_patterns)]")
         self.emit("use nova_rt::*;")
         self.emit()
         for e in c.enums.values():
@@ -1597,6 +1597,8 @@ class Gen:
         return f"{recv}.{name}({self.gen_args(e.op_resolved, m.owner is not None and m.owner.polymorphic)})"
 
     def g_Binary(self, e, mode):
+        if e.op == "&&" and self.has_pattern(e):
+            return f"(if {self.pattern_head(e)} {{ true }} else {{ false }})"
         op = e.op
         if getattr(e, "op_method", None) is not None:
             call = self.op_call(e)
@@ -1830,6 +1832,8 @@ class Gen:
         return name
 
     def g_IsExpr(self, e, mode):
+        if getattr(e, "pattern", None) is not None:
+            return f"(if {self.pattern_head(e)} {{ true }} else {{ false }})"
         st = strip_ref(e.expr.ty)
         target = e.target
         obj = self.place(e.expr)
@@ -1864,9 +1868,38 @@ class Gen:
             return "{ " + self.gen_if(block, value_ty) + " }"
         return self.block_expr(block, value_ty, bind)
 
+    def conj(self, cond):
+        if isinstance(cond, A.Binary) and cond.op == "&&":
+            return self.conj(cond.left) + self.conj(cond.right)
+        return [cond]
+
+    def pattern_head(self, cond):
+        """`a is P(x) && b` -> the parts of a Rust `if let` chain (names bound for what follows)."""
+        parts = []
+        for c in self.conj(cond):
+            if isinstance(c, A.IsExpr) and getattr(c, "pattern", None) is not None:
+                ref = self.gen(c.expr) if isinstance(c.expr.ty, RefTy) else f"&({self.place(c.expr)})"
+                chain = []
+                self.pat_chain(c.pattern, ref, chain)
+                parts += chain or ["true"]
+            else:
+                parts.append(f"({self.gen(c)})")
+        return " && ".join(parts)
+
+    def has_pattern(self, cond):
+        return any(isinstance(c, A.IsExpr) and getattr(c, "pattern", None) is not None for c in self.conj(cond))
+
     def gen_if(self, e, value_ty):
         vt = value_ty if (value_ty is not None and value_ty is not UNIT) else None
         sc = e.smart
+        if getattr(e, "pattern_cond", False):
+            head = "if " + self.pattern_head(e.cond)
+            then = self.branch_code(e.then, vt)
+            if e.els is None:
+                return f"{head} {then}"
+            if isinstance(e.els, A.IfExpr):
+                return f"{head} {then} else {self.gen_if(e.els, vt)}"
+            return f"{head} {then} else {self.branch_code(e.els, vt)}"
         if sc:
             v, kind, target = sc
             head = f"if let Some({self.smart_name(sc)}) = {self.smart_source(v, kind, target)}"
@@ -1917,8 +1950,30 @@ class Gen:
         else_code = None
         for br in e.branches:
             body = self.branch_code(br.body, vt)
-            if not br.conds:
+            guard = getattr(br, "guard", None)
+            if not br.conds and guard is None:
                 else_code = body
+                continue
+            gcode = f" && ({self.gen(guard)})" if guard is not None else ""
+            if not br.conds:
+                parts.append(f"if {self.gen(guard)} {body}")
+                continue
+            if any(isinstance(c, A.Pattern) for c in br.conds):
+                sref = self.subject_ref(subj)
+                if len(br.conds) == 1:
+                    chain = []
+                    self.pat_chain(br.conds[0], sref, chain)
+                    parts.append(f"if {' && '.join(chain) or 'true'}{gcode} {body}")
+                else:
+                    tests = []
+                    for c in br.conds:
+                        if isinstance(c, A.Pattern):
+                            chain = []
+                            self.pat_chain(c, sref, chain)
+                            tests.append(f"(if {' && '.join(chain) or 'true'} {{ true }} else {{ false }})")
+                        else:
+                            tests.append(self.when_cond(c, subj, st))
+                    parts.append(f"if ({' || '.join(tests)}){gcode} {body}")
                 continue
             sc = br.smart
             if sc:
@@ -1932,12 +1987,13 @@ class Gen:
                         f"if let {u.info.name}::{u.info.variant_name(target)}({self.smart_name(sc)}) = {self.var_code(v)}"
                 else:
                     head = f"if let Some({self.smart_name(sc)}) = {self.smart_source(v, kind, target)}"
-                parts.append(f"{head} {body}")
+                parts.append(f"{head}{gcode} {body}")
                 continue
             conds = []
             for c in br.conds:
                 conds.append(self.when_cond(c, subj, st))
-            parts.append(f"if {' || '.join(conds)} {body}")
+            cond = " || ".join(conds)
+            parts.append(f"if ({cond}){gcode} {body}" if gcode else f"if {cond} {body}")
         if else_code is None:
             if vt is not None or e.exhaustive:
                 else_code = "{ unreachable!() }" if parts else None
@@ -1949,6 +2005,71 @@ class Gen:
         if pre:
             return "{ " + pre + code + " }"
         return code
+
+    def subject_ref(self, subj):
+        """Code of type &T for the `when` subject."""
+        v = getattr(subj, "var", None)
+        if v is not None and isinstance(v.ty, RefTy) and not getattr(v, "cell", False):
+            return self.place(subj)
+        return f"&({self.place(subj)})"
+
+    def pat_chain(self, p, code, out):
+        """Append `if let`-chain parts testing pattern p against `code` (of type &T) and binding its names."""
+        k = p.kind
+        t = p.subject_ty
+        if k == "wild":
+            return
+        if k == "bind":
+            out.append(f"let {self.var_name(p.var)} = ({code}).clone()")
+            return
+        if k == "value":
+            if isinstance(p.expr, A.NullLit):
+                out.append(f"({code}).is_none()")
+                return
+            val = self.coerce(self.gen(p.expr), p.expr.ty, t)
+            out.append(f"(*{code}) == ({val})")
+            return
+        if k == "range":
+            out.append(f"({self.place(p.expr)}).contains({code})")
+            return
+        if k == "is":
+            if isinstance(t, UnionTy):
+                out.append(f"matches!({code}, {t.info.name}::{t.info.variant_name(p.target)}(_))")
+            else:
+                out.append(f"({self.downcast_code(f'(*{code})', t, p.target)}).is_some()")
+            return
+        cur = code
+        inner = getattr(p, "inner_ty", t)
+        if getattr(p, "nullable", False):
+            n = self.tmp("pn")
+            out.append(f"let Some({n}) = ({code}).as_ref()")
+            cur = n
+        if k == "list":
+            fixed = len(p.subs)
+            rest = p.rest
+            out.append(f"({cur}).len() {'>=' if rest is not None else '=='} {fixed}")
+            before = p.rest_at if rest is not None else fixed
+            for i, sub in enumerate(p.subs):
+                idx = str(i) if i < before else f"({cur}).len() - {fixed - i}"
+                self.pat_chain(sub, f"&({cur})[{idx}]", out)
+            if rest not in (None, "_"):
+                out.append(f"let {self.var_name(p.rest_var)} = ({cur})[{before}..({cur}).len() - {fixed - before}].to_vec()")
+            return
+        # class pattern
+        target = p.target
+        if p.need_test:
+            n = self.tmp("pc")
+            if isinstance(inner, UnionTy):
+                out.append(f"let {inner.info.name}::{inner.info.variant_name(target)}({n}) = {cur}")
+            else:
+                out.append(f"let Some({n}) = {self.downcast_code(f'(*{cur})', inner, target)}")
+            cur = n
+        info = target.info
+        for sub, f in zip(p.subs, getattr(p, "fields", [])):
+            if sub.kind == "wild":
+                continue
+            fa = self.field_access(f"(*{cur})", info, f, False)
+            self.pat_chain(sub, f"&({fa})", out)
 
     def when_cond(self, c, subj, st):
         if isinstance(c, A.IsPattern):

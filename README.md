@@ -301,6 +301,49 @@ typealias Handler = (String) -> Unit
 const val MAX = 10
 ```
 
+### Pattern matching
+
+`when` branches can take values apart, test what's inside, and add an `if` guard. A lone
+name in a pattern binds that part; `_` skips it; literals, `Color.RED` and `in 1..5` compare.
+
+```kotlin
+sealed class Shape
+data class Circle(val r: Float) : Shape()
+data class Rect(val w: Float, val h: Float) : Shape()
+
+fun describe(s: ref Shape): String = when (s) {
+    is Circle(r) if r > 10.0 -> "big circle"
+    is Circle(r) -> "circle $r"
+    is Rect(w, h) if w == h -> "square $w"
+    is Rect(w, _) -> "rect $w wide"        // every case covered: no `else` needed
+}
+
+when (line) {
+    is Line(Point(0, 0), to) -> "from the origin to $to"            // nested
+    is Line(Point(x1, _), Point(x2, _)) if x1 == x2 -> "vertical"
+    else -> "a line"
+}
+
+when (xs) {                                // lists
+    [] -> "empty"
+    [x] -> "one: $x"
+    [first, .., last] if first == last -> "same ends"
+    [head, ..rest] -> "$head, then $rest"
+}
+
+when (n) {
+    in 90..100 -> "A"
+    else if n < 0 -> "invalid"             // Kotlin-style guard on else
+    else -> "other"
+}
+
+if (shape is Rect(w, h) && w > 0.0) println(w * h)     // also in `if` and `&&`
+```
+
+A pattern that always matches (like `is Rect(w, _)`) counts toward covering a sealed class;
+a branch with an `if` guard doesn't. Class patterns match the properties of the primary
+constructor, in order (data classes, `Pair`, `Triple`).
+
 ### Ownership and borrowing
 
 Every object has one owner. Passing an object to a function moves it, and Nova

@@ -1,0 +1,8 @@
+// expect: 'a' is bound twice in this pattern
+data class Point(val x: Int, val y: Int)
+fun main() {
+    when (Point(1, 1)) {
+        is Point(a, a) -> println(a)
+        else -> println("no")
+    }
+}

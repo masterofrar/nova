@@ -1,0 +1,8 @@
+// expect: a list pattern [...] needs a List, not Int
+fun main() {
+    val n = 3
+    when (n) {
+        [a, b] -> println(a)
+        else -> println("no")
+    }
+}

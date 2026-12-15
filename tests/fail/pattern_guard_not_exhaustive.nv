@@ -1,0 +1,9 @@
+// expect: `when` must cover every case; missing: Rect
+sealed class Shape
+data class Circle(val r: Float) : Shape()
+data class Rect(val w: Float, val h: Float) : Shape()
+fun f(s: ref Shape): String = when (s) {
+    is Circle(r) -> "c"
+    is Rect(w, h) if w == h -> "square"
+}
+fun main() { println(f(ref Circle(1.0))) }

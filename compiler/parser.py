@@ -862,7 +862,10 @@ class Parser:
             t = self.infix_peek()
             if t.is_kw("is"):
                 self.take_infix()
-                left = A.IsExpr(t.loc, left, self.parse_type(allow_ref=False))
+                tr = self.parse_type(allow_ref=False)
+                left = A.IsExpr(t.loc, left, tr)
+                if self.at_sym("(") and not tr.nullable:
+                    left.pattern = self.parse_class_pattern(tr, t.loc)   # x is Point(a, b)
             elif t.is_sym("!") and self.peek(1).is_kw("is") and t.kind != "NEWLINE":
                 self.next()
                 self.next()
@@ -1275,7 +1278,13 @@ class Parser:
                     ct = self.peek()
                     if ct.is_kw("is"):
                         self.next()
-                        conds.append(A.IsPattern(self.parse_type(allow_ref=False), False, ct.loc))
+                        tr = self.parse_type(allow_ref=False)
+                        if self.at_sym("(") and not tr.nullable:
+                            conds.append(self.parse_class_pattern(tr, ct.loc))
+                        else:
+                            conds.append(A.IsPattern(tr, False, ct.loc))
+                    elif ct.is_sym("["):
+                        conds.append(self.parse_pattern())
                     elif ct.is_sym("!") and self.peek(1).is_kw("is"):
                         self.next()
                         self.next()
@@ -1288,14 +1297,92 @@ class Parser:
                     if not self.accept_sym(","):
                         break
                     self.skip_nl()
+            guard = None
+            if self.accept_kw("if"):           # `cond if guard ->`, and Kotlin's `else if guard ->`
+                guard = self.parse_expr()
             self.expect_sym("->")
             self.skip_nl_if_ignoring()
             body = self.parse_body()
-            branches.append(A.WhenBranch(conds, body, bt.loc))
+            br = A.WhenBranch(conds, body, bt.loc)
+            br.guard = guard
+            branches.append(br)
             self.end_stmt()
         self.pop_nl()
         self.expect_sym("}")
         return A.WhenExpr(t.loc, subject, branches)
+
+
+def _pattern_methods():
+    def parse_class_pattern(self, tr, loc):
+        """`Type(p1, p2, ...)` after the type has been read."""
+        self.expect_sym("(")
+        self.push_nl(True)
+        subs = []
+        while not self.at_sym(")"):
+            subs.append(self.parse_pattern())
+            if not self.accept_sym(","):
+                break
+        self.expect_sym(")")
+        self.pop_nl()
+        return A.Pattern(loc, "class", type=tr, subs=subs)
+
+    def parse_pattern(self):
+        t = self.peek()
+        loc = t.loc
+        if t.kind == "IDENT" and t.value == "_":
+            self.next()
+            return A.Pattern(loc, "wild")
+        if t.is_kw("is"):
+            self.next()
+            tr = self.parse_type(allow_ref=False)
+            if self.at_sym("(") and not tr.nullable:
+                return self.parse_class_pattern(tr, loc)
+            return A.Pattern(loc, "is", type=tr)
+        if t.is_kw("in"):
+            self.next()
+            return A.Pattern(loc, "range", expr=self.parse_expr())
+        if t.is_sym("["):
+            self.next()
+            self.push_nl(True)
+            subs, rest, rest_at = [], None, -1
+            while not self.at_sym("]"):
+                if self.at_sym(".."):
+                    self.next()
+                    if rest is not None:
+                        self.error("a list pattern can have only one `..`")
+                    rest_at = len(subs)
+                    nt = self.peek()
+                    if nt.kind == "IDENT":
+                        self.next()
+                        rest = nt.value
+                    else:
+                        rest = "_"
+                else:
+                    subs.append(self.parse_pattern())
+                if not self.accept_sym(","):
+                    break
+            self.expect_sym("]")
+            self.pop_nl()
+            return A.Pattern(loc, "list", subs=subs, rest=rest, rest_at=rest_at)
+        if t.kind == "IDENT":
+            # Name(...) / a.b.Name(...): a class pattern; a lone lowercase name binds
+            j = 0
+            while self.peek(j + 1).is_sym(".") and self.peek(j + 2).kind == "IDENT":
+                j += 2
+            nxt = self.peek(j + 1)
+            if nxt.is_sym("(") or (nxt.is_sym("<")):
+                tr = self.parse_type(allow_ref=False)
+                if self.at_sym("("):
+                    return self.parse_class_pattern(tr, loc)
+                self.error("expected `(` after the type in a pattern")
+            if j == 0 and not (nxt.is_sym(".") or nxt.is_sym("..") or nxt.is_sym("..<")):
+                self.next()
+                return A.Pattern(loc, "bind", name=t.value)
+        return A.Pattern(loc, "value", expr=self.parse_expr())
+    return parse_class_pattern, parse_pattern
+
+
+Parser.parse_class_pattern, Parser.parse_pattern = _pattern_methods()
 
 
 def hoist_nested(decls):

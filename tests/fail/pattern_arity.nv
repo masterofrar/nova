@@ -1,0 +1,9 @@
+// expect: Point has 2 properties to match (x, y), not 3
+data class Point(val x: Int, val y: Int)
+fun main() {
+    val p = Point(1, 2)
+    println(when (p) {
+        is Point(a, b, c) -> a
+        else -> 0
+    })
+}

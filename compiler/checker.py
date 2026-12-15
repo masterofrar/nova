@@ -1907,6 +1907,111 @@ class Checker:
             if v is not None and isinstance(v.ty, RefTy) and not v.ty.mut:
                 self.err(f"'{v.name}' is borrowed read-only; take it as `mut ref` to change it", loc)
 
+    # ------------------------------------------------------------ patterns
+
+    def pattern_fields(self, info, loc):
+        """The properties a class pattern `Type(a, b)` matches, in constructor order."""
+        out = []
+        for p in info.decl.params if info.decl is not None else []:
+            f = info.find_field(p.name)
+            if getattr(p, "prop", None) and f is not None:
+                out.append(f)
+        return out
+
+    def check_pattern(self, p, t, binds):
+        """Type-check pattern p against a value of type t; returns True if it always matches."""
+        t0 = strip_ref(t)
+        p.subject_ty = t0
+        k = p.kind
+        if k == "wild":
+            return True
+        if k == "bind":
+            enum = t0.inner if isinstance(t0, NullableTy) else t0
+            if isinstance(enum, EnumTy) and p.name in enum.info.cases:
+                p.kind = "value"           # `RED` where a Color is expected: the case, as in Rust
+                p.expr = A.Member(p.loc, A.Name(p.loc, enum.info.name), p.name)
+                return self.check_pattern(p, t, binds)
+            if p.name in binds:
+                self.err(f"'{p.name}' is bound twice in this pattern", p.loc)
+            vi = VarInfo(p.name, t0, False)
+            vi.decl_loc = p.loc
+            binds[p.name] = vi
+            p.var = vi
+            return True
+        if k == "value":
+            ct = self.check_expr(p.expr, t0)
+            if not (self.assignable(ct, t0) or self.assignable(t0, ct)):
+                self.err(f"can't compare {t0} with {ct}", p.expr.loc)
+            p.covers_value = (("enum", p.expr.name) if isinstance(p.expr, A.Member) and
+                              getattr(p.expr, "kind", "") == "enum_case" else None)
+            return False
+        if k == "range":
+            self.check_expr(p.expr)
+            return False
+        if k == "is":
+            target = self.rt(p.type)
+            p.target = target
+            self.check_is_target(t0, target, p.loc)
+            return False
+        inner = t0
+        p.nullable = isinstance(t0, NullableTy)
+        if p.nullable:
+            inner = t0.inner
+        if k == "list":
+            if not isinstance(inner, ListTy) or isinstance(inner, SetTy):
+                if t0 is not ERROR:
+                    self.err(f"a list pattern [...] needs a List, not {t0}", p.loc)
+                return False
+            p.inner_ty = inner
+            for sub in p.subs:
+                self.check_pattern(sub, inner.elem, binds)
+            if p.rest not in (None, "_"):
+                if p.rest in binds:
+                    self.err(f"'{p.rest}' is bound twice in this pattern", p.loc)
+                vi = VarInfo(p.rest, ListTy(inner.elem), False)
+                vi.decl_loc = p.loc
+                binds[p.rest] = vi
+                p.rest_var = vi
+            return False
+        # class pattern
+        target = None
+        if not p.type.args and isinstance(inner, ClassTy) and inner.info.tparams:
+            nm = self.type_name(p.type)
+            nn = self.nested_name(nm) or nm
+            if self.classes.get(nn) is inner.info:
+                target = inner            # `is Pair(a, b)` on a Pair<String, Int>
+        if target is None:
+            target = self.rt(p.type)
+        if not isinstance(target, ClassTy):
+            if target is not ERROR:
+                self.err(f"{target} can't be taken apart with a pattern; use a data class", p.loc)
+            return False
+        info = target.info
+        p.need_test = not (isinstance(inner, ClassTy) and inner.info is info)
+        if p.need_test:
+            if inner is not ERROR:
+                self.check_is_target(inner, target, p.loc)
+            if info.tparams:
+                self.err(f"matching the generic class {info.name} needs a value already known to be a {info.name}", p.loc,
+                         hint=f"check it with `is {info.name}` first, or match a non-generic type")
+        else:
+            target = inner                 # keep the type arguments: Pair<Int, String>
+        p.target = target
+        p.inner_ty = inner
+        fields = self.pattern_fields(info, p.loc)
+        if len(p.subs) != len(fields):
+            names = ", ".join(f.name for f in fields) or "none"
+            self.err(f"{info.name} has {len(fields)} properties to match ({names}), not {len(p.subs)}", p.loc,
+                     hint="write `_` for the ones you don't need")
+        p.fields = fields
+        irref = True
+        for sub, f in zip(p.subs, fields):
+            fty = self.subst(f.ty or self.field_type(f, p.loc), self.inst(target, f.owner)) if isinstance(target, ClassTy) else ERROR
+            if not self.check_pattern(sub, fty, binds):
+                irref = False
+        p.covers = target if irref else None
+        return irref and not p.need_test and not p.nullable
+
     def component_names(self, t, n, loc):
         """Accessors for destructuring a value of type t into n parts, or None."""
         t = strip_ref(t)
@@ -3038,6 +3143,9 @@ class Checker:
                 scs = [x for _, x in left_chain]
                 if any(scs) and not any(x and x[1] == "union" for x in scs):
                     chain = scs
+            pb = self.pattern_binds(e.left) if op == "&&" else []
+            if pb:
+                sc, chain = None, None     # `p is Point(x, y) && x > 0`: the names, not smart casts
             if sc:
                 self.push_scope()
                 self.apply_smart(sc)
@@ -3047,7 +3155,13 @@ class Checker:
                 for x in chain:
                     if x:
                         self.apply_smart(x)
+            if pb:
+                self.push_scope()
+                for vi in pb:
+                    self.scope.define(vi)
             self.check_expr(e.right, BOOL)
+            if pb:
+                self.pop_scope()
             if sc or chain:
                 self.pop_scope()
             if chain:
@@ -3259,7 +3373,27 @@ class Checker:
             self.err(f"error type {t.err} doesn't match this function's error type {fr.err}", e.loc)
         return t.ok
 
+    def pattern_binds(self, cond):
+        """Names bound by `x is Type(a, b)` tests among the `&&` parts of a condition."""
+        out = []
+        for c in self.conjuncts(cond):
+            if isinstance(c, A.IsExpr) and getattr(c, "pattern", None) is not None:
+                out += getattr(c, "binds", [])
+        return out
+
+    def has_pattern(self, cond):
+        return any(isinstance(c, A.IsExpr) and getattr(c, "pattern", None) is not None for c in self.conjuncts(cond))
+
     def x_IsExpr(self, e, expected, stmt):
+        if getattr(e, "pattern", None) is not None:
+            t = strip_ref(self.check_expr(e.expr))
+            if e.negated:
+                self.err("`!is` can't take a value apart; write `!(x is Type(...))` or use `is` with `else`", e.loc)
+            binds = {}
+            self.check_pattern(e.pattern, t, binds)
+            e.binds = list(binds.values())
+            e.target = getattr(e.pattern, "target", ERROR)
+            return BOOL
         t = strip_ref(self.check_expr(e.expr))
         target = self.rt(e.type)
         self.check_is_target(t, target, e.loc)
@@ -3330,10 +3464,15 @@ class Checker:
         e.is_expr = not stmt
         if not stmt and e.els is None:
             self.err("`if` used as a value needs an `else` branch", e.loc)
-        sc = self.smart_cast_of(e.cond)
+        pattern = self.has_pattern(e.cond)
+        e.pattern_cond = pattern
+        sc = None if pattern else self.smart_cast_of(e.cond)
         e.smart = sc
         self.push_scope()
-        if sc:
+        if pattern:
+            for vi in self.pattern_binds(e.cond):
+                self.scope.define(vi)
+        elif sc:
             self.apply_smart(sc)
         elif isinstance(e.cond, A.Binary) and e.cond.op == "&&":
             # if (a != null && b is Int) { ... }: both are narrowed inside (Rust `if let` chains)
@@ -3348,7 +3487,7 @@ class Checker:
         self.pop_scope()
         t2 = UNIT
         if e.els is not None:
-            nsc = self.negative_smart_cast_of(e.cond)
+            nsc = None if pattern else self.negative_smart_cast_of(e.cond)
             e.neg_smart = nsc
             self.push_scope()
             if nsc:
@@ -3458,10 +3597,25 @@ class Checker:
         has_else = False
         covered = set()
         for br in e.branches:
-            if not br.conds:
+            guard = getattr(br, "guard", None)
+            if not br.conds and guard is None:
                 has_else = True
             sc = None
+            br_cov = set()
+            binds = {}
             for c in br.conds:
+                if isinstance(c, A.Pattern):
+                    if bst is None:
+                        self.err("a pattern needs a `when (subject)`", c.loc)
+                        continue
+                    self.check_pattern(c, bst, binds)
+                    cov = getattr(c, "covers", None)
+                    if cov is not None and c.kind == "class":
+                        br_cov.add(cov.key())
+                    elif c.kind == "class" and not c.need_test and all(
+                            sub.kind in ("wild", "bind") for sub in c.subs):
+                        br_cov.add(bst.key())
+                    continue
                 if isinstance(c, A.IsPattern):
                     target = self.rt(c.type)
                     c.target = target
@@ -3470,7 +3624,7 @@ class Checker:
                         continue
                     self.check_is_target(bst, target, c.loc)
                     if not c.negated:
-                        covered.add(target.key())
+                        br_cov.add(target.key())
                         if subj_var is not None and len(br.conds) == 1:
                             kind = "union" if isinstance(bst, UnionTy) else ("anycast" if bst is ANY else "downcast")
                             sc = (subj_var, kind, target)
@@ -3488,13 +3642,26 @@ class Checker:
                         if not (self.assignable(ct, bst) or self.assignable(bst, ct)):
                             self.err(f"can't compare {bst} with {ct}", c.loc)
                         if isinstance(c, A.Member) and getattr(c, "kind", "") == "enum_case":
-                            covered.add(("enum", c.name))
+                            br_cov.add(("enum", c.name))
                         if isinstance(c, A.BoolLit):
-                            covered.add(("bool", c.value))
+                            br_cov.add(("bool", c.value))
+                        if isinstance(c, A.NullLit):
+                            br_cov.add(("null",))
+            if binds and len(br.conds) > 1:
+                self.err("a branch with several conditions can't bind names; give each pattern its own branch",
+                         br.loc or e.loc)
+            if guard is None:
+                covered |= br_cov          # a branch with an `if` guard doesn't cover its cases
             br.smart = sc
             self.push_scope()
             if sc:
                 self.apply_smart(sc)
+            for vi in binds.values():
+                self.scope.define(vi)
+            br.binds = list(binds.values())
+            if guard is not None:
+                self.check_expr(guard, BOOL)
+                self.expect_type(guard, BOOL)
             hint = expected if expected is not None else (result if result in CNUMS else None)
             bt = self.check_block(br.body, value_needed=not stmt, expected=hint)
             self.pop_scope()
@@ -3507,7 +3674,10 @@ class Checker:
                 result = self.join(result, bt, br.loc or e.loc)
         # exhaustiveness
         exhaustive = has_else
-        if not has_else and bst is not None:
+        if not has_else and bst is not None and (bst.key() in covered or (
+                isinstance(bst, NullableTy) and ("null",) in covered and bst.inner.key() in covered)):
+            exhaustive = True             # an always-matching pattern covers the whole type
+        elif not has_else and bst is not None:
             if isinstance(bst, EnumTy):
                 exhaustive = all(("enum", c) in covered for c in bst.info.cases)
                 missing = [c for c in bst.info.cases if ("enum", c) not in covered]

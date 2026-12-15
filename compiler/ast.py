@@ -174,6 +174,20 @@ class IsPattern:
 
 
 @dataclass(eq=False)
+class Pattern(Node):
+    """A destructuring pattern in a `when` branch or `is` test.
+    kind: "wild" (_), "bind" (name), "value" (expr), "range" (in expr), "is" (is Type),
+          "class" (Type(p, ...)), "list" ([p, ..rest, p])"""
+    kind: str
+    name: Optional[str] = None
+    expr: Optional[Expr] = None
+    type: Optional[TypeRef] = None
+    subs: list = field(default_factory=list)
+    rest: Optional[str] = None      # list pattern: name of `..rest` ("_" for a bare `..`)
+    rest_at: int = -1               # index in subs where the rest goes
+
+
+@dataclass(eq=False)
 class WhenExpr(Expr):
     subject: Optional[Expr]
     branches: list

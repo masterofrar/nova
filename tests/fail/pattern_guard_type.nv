@@ -1,0 +1,7 @@
+// expect: expected Bool
+fun main() {
+    when (3) {
+        1 if 5 -> println("x")
+        else -> println("y")
+    }
+}

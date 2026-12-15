@@ -1,0 +1,23 @@
+big circle 20.0
+circle 1.0
+square 2.0
+rect 3.0 wide
+origin
+on the y axis at 5
+on the x axis at 3
+diagonal 4
+somewhere
+from the origin to Point(x=2, y=3)
+vertical at x=4
+a line
+empty
+one: 7
+starts with 1, then [2, 3]
+same ends 5
+starts 4, 6
+red at x=3
+green
+BLUE at Point(x=3, y=4)
+adult 41
+point 2
+odd
