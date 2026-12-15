@@ -179,6 +179,12 @@ impl<T: Show> Show for Vec<T> {
         format!("[{}]", parts.join(", "))
     }
 }
+impl<T: Show> Show for [T] {
+    fn show(&self) -> String {
+        let parts: Vec<String> = self.iter().map(|x| x.show()).collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
 impl<T: Show, E: Show> Show for Result<T, E> {
     fn show(&self) -> String {
         match self { Ok(v) => format!("Ok({})", v.show()), Err(e) => format!("Err({})", e.show()) }
@@ -533,6 +539,13 @@ pub fn lassociate_by<T: Clone, K: Clone + Eq + std::hash::Hash>(v: &[T], mut f: 
     let mut m = NMap::new();
     for x in v { m.put(f(x), x.clone()) }
     m
+}
+/// xs.view(from, to): a slice of xs without copying.
+pub fn lview<T>(v: &[T], from: i64, to: i64) -> &[T] {
+    if from < 0 || to < from || to as usize > v.len() {
+        panic!("view({}, {}) is outside the list (size {})", from, to, v.len());
+    }
+    &v[from as usize..to as usize]
 }
 pub fn lget<T>(v: &[T], i: i64) -> &T {
     let n = v.len();

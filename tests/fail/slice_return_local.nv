@@ -1,0 +1,6 @@
+// expect: returns a borrowed value (Slice<Int>) but has no borrowed parameter
+fun bad(): Slice<Int> {
+    val local = [1, 2, 3]
+    return local.view(0, 1)
+}
+fun main() { println(bad()) }

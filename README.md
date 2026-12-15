@@ -421,8 +421,8 @@ fun firstNegative(xs: List<Int>): Int {
 
 Every object has one owner. Passing an object to a function moves it, and Nova
 reports any later use as an error. To lend an object instead, pass it with `ref`
-(read-only) or `mut ref` (changeable). There are no lifetime annotations: borrows
-only live as function parameters and local variables.
+(read-only) or `mut ref` (changeable). There are no lifetime annotations: Nova works out
+what each borrow comes from.
 
 ```kotlin
 fun audit(acc: ref Account): String = "${acc.owner}: ${acc.balance}"
@@ -474,6 +474,41 @@ class Builder {
 }
 val s = Builder().with("hello").with("nova").build()
 ```
+
+### Slices and classes that borrow
+
+A `Slice<T>` is a read-only window into part of a list, with no copying (Rust's `&[T]`).
+It has the usual read operations (`size`, `[i]`, `for`, `map`, `sum`, `contains`, `view`...),
+and `.toList()` makes an owned copy.
+
+```kotlin
+fun total(xs: Slice<Int>): Int = xs.sum()
+
+val nums = [1, 2, 3, 4, 5, 6]
+val part = nums.view(2, 5)               // [3, 4, 5], shares nums' memory
+total(part); total(ref nums)             // a whole list can be passed as a Slice
+```
+
+A class can hold borrowed values (`ref` properties, slices). Its objects then borrow from what
+they were made with, and Nova checks that they don't outlive it:
+
+```kotlin
+class Cursor(val text: ref String) {
+    var pos = 0
+    mut fun next(): Char { val c = text[pos]; pos += 1; return c }
+}
+fun cursorOn(s: ref String): Cursor = Cursor(ref s)   // borrows from s
+
+var src = "hello"
+var c = cursorOn(ref src)
+c.next()
+src = "changed"        // error while `c` is still used: 'src' can't be changed while 'c' borrows it
+```
+
+The rules: a function that returns a borrowed value takes exactly one borrowed parameter (or is
+a method, borrowing from `this`) and never returns a borrow of its own locals; a borrowing class
+can't be open, generic, implement interfaces or be `@Reflect`; borrowed values can't go into
+top-level values, stored lambdas or other threads.
 
 ### Cleanup: deinit and defer
 

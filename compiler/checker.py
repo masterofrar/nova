@@ -64,7 +64,7 @@ BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Ok", "Err", "maxO
                 "compareBy", "compareByDescending", "Rc", "Weak", "SharedRw", "AtomicBool"}
 
 
-RESERVED_TYPES = {"Result", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
+RESERVED_TYPES = {"Result", "List", "Slice", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Shared", "Channel", "Task", "Thread",
                   "Ptr", "CStr", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32",
                   "Rc", "Weak", "SharedRw", "AtomicBool",
                   "AtomicInt", "IntRange", "Int", "Float", "Bool", "Char", "String", "Unit", "Nothing", "Any",
@@ -228,6 +228,7 @@ class Checker:
         # pass 4: override checks
         for info in self.classes.values():
             self.check_overrides(info)
+        self.check_borrowing_classes(decls)
         # pass 5: top-level vals (in order)
         self.scope = self.global_scope
         for d in decls:
@@ -398,6 +399,70 @@ class Checker:
     def rt(self, tr):
         """Resolve a type written inside a function body (type parameters in scope)."""
         return self.resolve_type(tr, self.cur_tvars())
+
+    # ---------------------------------------------------------------- classes that hold borrows
+
+    def holds_borrow(self, t):
+        """Does a value of type t contain a borrow (ref, Slice, or a borrowing class)?"""
+        if isinstance(t, RefTy):
+            return True
+        if isinstance(t, NullableTy):
+            return self.holds_borrow(t.inner)
+        if isinstance(t, ListTy) and not isinstance(t, SliceTy):
+            return self.holds_borrow(t.elem)
+        if isinstance(t, ClassTy):
+            return bool(getattr(t.info, "view", False))
+        return False
+
+    def check_borrowing_classes(self, decls):
+        """A class whose properties hold `ref`/Slice values is a *borrowing class*: its objects borrow
+        from what they were built with (Rust: a struct with a lifetime)."""
+        changed = True
+        while changed:                       # a class holding a borrowing class borrows too
+            changed = False
+            for info in self.classes.values():
+                if getattr(info, "view", False) or getattr(info, "native", None):
+                    continue
+                if any(f.stored and f.ty is not None and self.holds_borrow(f.ty) for f in info.fields.values()):
+                    info.view = True
+                    info.view_mut = any(f.stored and isinstance(f.ty, RefTy) and f.ty.mut for f in info.fields.values())
+                    changed = True
+        for info in self.classes.values():
+            if not getattr(info, "view", False):
+                continue
+            loc = info.decl.loc if info.decl is not None else None
+            why = None
+            if info.polymorphic or info.is_open or info.is_abstract or info.base is not None:
+                why = "be open or abstract, or extend another class"
+            elif info.interfaces or info.is_interface:
+                why = "implement an interface"
+            elif info.tparams:
+                why = "be generic"
+            elif getattr(info, "reflect", False) or "Json" in getattr(info, "derives", ()):
+                why = "be @Reflect or @derive(Json)"
+            elif "object" in info.modifiers or "object_value" in info.modifiers:
+                why = "be an object"
+            if why:
+                self.err(f"'{info.name}' holds a borrowed value (ref or Slice), so it can't {why}", loc,
+                         hint="store an owned copy instead, or keep the borrowing part in a separate class")
+        for d in decls:
+            if isinstance(d, A.TopVal) and getattr(d.decl, "var", None) is not None \
+                    and self.holds_borrow(d.decl.var.ty):
+                self.err("a top-level value can't hold a borrowed value", d.loc)
+
+    def check_borrow_return(self, f, d):
+        """A function returning a borrowed value must say what it borrows from: exactly one
+        borrowed parameter (methods borrow from `this`)."""
+        ret = f.ret
+        if ret is None or not self.holds_borrow(ret) or f.owner is not None:
+            return
+        n = sum(1 for p in f.params if self.holds_borrow(p.ty)) + (1 if f.receiver is not None else 0)
+        if n != 1:
+            what = "has no borrowed parameter" if n == 0 else f"has {n} borrowed parameters"
+            self.err(f"'{d.name}' returns a borrowed value ({ret}) but {what}; "
+                     f"it must borrow from exactly one `ref` parameter", d.loc,
+                     hint="return an owned copy instead (e.g. `.toList()` or `.copy()`)" if n == 0 else
+                     "take only one borrowed parameter, or return an owned copy")
 
     # ---------------------------------------------------------------- delegation (`by`)
 
@@ -713,6 +778,15 @@ class Checker:
             t = tvars[tr.name]
         elif tr.name in PRIMS:
             t = PRIMS[tr.name]
+        elif tr.name == "Slice":
+            if len(tr.args) != 1:
+                self.err("Slice needs one type argument, e.g. Slice<Int>", tr.loc)
+                t = RefTy(SliceTy(ERROR))
+            else:
+                t = RefTy(SliceTy(self.resolve_type(tr.args[0], tvars)))
+            if tr.nullable:
+                t = nullable(t)
+            return t
         elif tr.name in ("List", "MutableList", "ArrayList"):
             if len(tr.args) != 1:
                 self.err("List needs one type argument, e.g. List<Int>", tr.loc)
@@ -1591,6 +1665,9 @@ class Checker:
             self.check_fun_body(info.deinit)
 
     def check_fun_body(self, f: FunInfo):
+        if f.decl is not None and not getattr(f, "_borrow_ret_checked", False):
+            f._borrow_ret_checked = True
+            self.check_borrow_return(f, f.decl)
         d = f.decl
         if d.body is None and not getattr(d, "defaults_checked", False):
             # a native or abstract function: its default values still need types
@@ -2679,6 +2756,9 @@ class Checker:
             return True
         if isinstance(dst, RefTy):
             if isinstance(src, RefTy):
+                if isinstance(dst.inner, SliceTy) and isinstance(src.inner, ListTy) and not isinstance(src.inner, SetTy) \
+                        and not dst.mut:
+                    return self.assignable(src.inner.elem, dst.inner.elem) and self.assignable(dst.inner.elem, src.inner.elem)
                 return (src.mut or not dst.mut) and self.assignable(src.inner, dst.inner)
             return False
         if isinstance(src, RefTy):
@@ -4226,7 +4306,7 @@ class Checker:
                     return
                 if getattr(v, "fn_closure", None):
                     probs.append((f"'{v.name}' can only be called where it is, so a stored function can't use it", n.loc, None))
-                elif isinstance(v.ty, RefTy):
+                elif isinstance(v.ty, RefTy) or self.holds_borrow(v.ty):
                     probs.append((f"'{v.name}' is borrowed, so a stored function can't keep it",
                                   n.loc, f"make an owned copy first: val {v.name}2 = {v.name}.copy()"))
                 elif v not in caps:
@@ -6251,6 +6331,13 @@ class Checker:
             if name in ("reversed", "distinct", "toList", "copy"):
                 want(0)
                 return ListTy(el)
+            if name == "view" and not isinstance(bt, SetTy):
+                # xs.view(from, to): a Slice of xs, no copying; xs can't change while it's in use
+                if n > 2:
+                    self.err("view takes a start and an end index: xs.view(from, to)", e.loc)
+                for i in range(min(n, 2)):
+                    arg(i, INT)
+                return RefTy(SliceTy(el))
             if name in ("take", "drop", "takeLast", "dropLast"):
                 if want(1):
                     arg(0, INT)

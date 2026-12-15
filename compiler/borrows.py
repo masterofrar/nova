@@ -107,6 +107,7 @@ class Borrows:
         self.writes = []          # (pos, roots, node, kind)
         self.reads = []           # (pos, var, node)
         self.lambda_stack = []    # spans of lambdas being walked (start positions)
+        self.cur_fun = f
         if isinstance(body, A.Block):
             self.block(body)
         else:
@@ -132,12 +133,30 @@ class Borrows:
         f = field
         return f is not None and f.stored and f.getter is None and f.setter is None
 
+    def check_returned_borrow(self, value):
+        """A function can't hand back a borrow of its own locals: they end when it returns."""
+        f = getattr(self, "cur_fun", None)
+        if value is None or f is None or self.lambda_stack or not borrowish(getattr(f, "ret", None)):
+            return
+        for root, _ in self.value_roots(value):
+            if isinstance(root, This) or getattr(root, "kind", None) in ("param", "global", "this"):
+                continue
+            if isinstance(getattr(root, "ty", None), RefTy):
+                continue                  # a local that itself borrows from a parameter
+            self.err(f"'{f.decl.name}' returns a borrow of its local '{root.name}', which ends when the function returns",
+                     value.loc, hint="borrow from a parameter instead, or return an owned copy")
+            return
+
     def place_roots(self, e):
         """[(root, path)] for a place expression (what is written or borrowed)."""
         if isinstance(e, A.Name):
             k = getattr(e, "kind", None)
             if k == "var":
                 h = self.by_var.get(e.var)
+                vt = strip_ref(getattr(e.var, "ty", None))
+                if h is not None and isinstance(vt, ClassTy) and getattr(vt.info, "view", False) \
+                        and not getattr(vt.info, "view_mut", False):
+                    return [(e.var, ())]   # changing a Cursor(ref text) changes the cursor, not the text
                 if h is not None and h.kind != "closure":
                     return list(h.roots)
                 return [(e.var, ())]
@@ -187,8 +206,18 @@ class Borrows:
             return self.block_value_roots(e.block)
         if isinstance(e, A.Call):
             recv = getattr(e, "recv", None)
-            if recv is not None and borrowish(getattr(e, "ty", None)):
-                return self.value_roots(recv)
+            if borrowish(getattr(e, "ty", None)):
+                out = self.value_roots(recv) if recv is not None else []
+                # f(ref x) / Parser(ref text): the result borrows from what was lent to it
+                for a in e.args:
+                    if a.ref is not None or borrowish(getattr(a.value, "ty", None)):
+                        out += self.value_roots(a.value)
+                return out
+        if isinstance(e, A.ListLit):
+            out = []
+            for x in e.items if hasattr(e, "items") else []:
+                out += self.value_roots(x)
+            return out
         return []
 
     def block_value_roots(self, b):
@@ -272,6 +301,7 @@ class Borrows:
         elif isinstance(s, A.Return):
             self.expr(s.value)
             self.tick()
+            self.check_returned_borrow(s.value)
         elif isinstance(s, A.While):
             loop = Loop(self.pos + 1)
             self.loops.append(loop)
@@ -689,6 +719,10 @@ def borrowish(t):
         return not is_cheap(t.inner)
     if isinstance(t, NullableTy):
         return borrowish(t.inner)
+    if isinstance(t, ClassTy) and getattr(t.info, "view", False):
+        return True                       # an object of a class that holds `ref`s borrows too
+    if isinstance(t, ListTy) and not isinstance(t, SliceTy):
+        return borrowish(t.elem)
     return False
 
 

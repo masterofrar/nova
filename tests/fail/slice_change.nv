@@ -1,0 +1,7 @@
+// expect: 'nums' can't be changed while 'v' still borrows from it
+fun main() {
+    var nums = mutableListOf(1, 2, 3)
+    val v = nums.view(0, 2)
+    nums.add(4)
+    println(v)
+}

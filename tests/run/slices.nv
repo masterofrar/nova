@@ -1,0 +1,20 @@
+fun total(xs: Slice<Int>): Int {
+    var t = 0
+    for (x in xs) t += x
+    return t
+}
+fun middle(xs: ref List<Int>): Slice<Int> = xs.view(1, xs.size - 1)
+
+fun main() {
+    val nums = [1, 2, 3, 4, 5, 6]
+    val part = nums.view(2, 5)
+    println(part)
+    println("${part.size} ${part[0]} ${part.sum()} ${part.map { it * 10 }} ${part.contains(4)}")
+    println(total(part))
+    println(total(ref nums))
+    println(middle(ref nums))
+    val copy: List<Int> = part.toList()
+    println(copy)
+    println(part.view(1, 3).first())
+    println(nums.view(4))
+}

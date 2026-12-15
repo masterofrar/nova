@@ -9,6 +9,7 @@ Inheritance lowering (see design doc):
   * the root of each hierarchy carries `__as_Q()` downcast methods
 """
 from . import ast as A
+import re
 from .types import *
 from .checker import VarInfo
 
@@ -208,6 +209,8 @@ class Gen:
             return "NAny"
         if isinstance(t, SetTy):
             return f"NSet<{self.rty(t.elem)}>"
+        if isinstance(t, SliceTy):
+            return f"[{self.rty(t.elem)}]"
         if isinstance(t, ListTy):
             return f"Vec<{self.rty(t.elem)}>"
         if isinstance(t, MapTy):
@@ -340,7 +343,9 @@ class Gen:
         return BOUNDS + extra
 
     def gparams(self, info, bounds=True):
-        """`<T: bounds, U: bounds>` for a generic class, or ''."""
+        """`<T: bounds, U: bounds>` for a generic class, or ''. A class holding borrows gets `<'a>`."""
+        if getattr(info, "view", False):
+            return "<'a>"
         if not info.tparams:
             return ""
         if bounds:
@@ -423,7 +428,19 @@ class Gen:
         self.emit("}")
         self.emit()
 
+    def view_ty(self, info, t):
+        """A property type inside a class that holds borrows: every borrow lives for the class's 'a."""
+        code = self.rty(t)
+        if getattr(info, "view", False):
+            code = re.sub(r"&(?!')", "&'a ", code)
+            for c in self.c.classes.values():
+                if getattr(c, "view", False):
+                    code = re.sub(rf"\b{re.escape(c.name)}\b(?!<)", f"{c.name}<'a>", code)
+        return code
+
     def gen_novaobj_impl(self, k):
+        if getattr(k, "view", False):
+            return       # runtime type checks need 'static values; borrowing classes don't have them
         self.emit(f"impl{self.gparams(k)} NovaObj for {k.name}{self.gparams(k, False)} {{")
         self.emit("    fn __any(&self) -> &dyn std::any::Any { self }")
         self.emit("    fn __any_mut(&mut self) -> &mut dyn std::any::Any { self }")
@@ -520,7 +537,7 @@ class Gen:
         if info.base:
             self.emit(f"    pub __base: {self.rty_unboxed(info.base_ty)},")
         for f in self.fields_in_order(info):
-            self.emit(f"    pub {rid(f.name)}: {self.rty(f.ty)},")
+            self.emit(f"    pub {rid(f.name)}: {self.view_ty(info, f.ty)},")
         self.emit("}")
         # trait for open/abstract classes
         if info.polymorphic:
@@ -727,7 +744,7 @@ class Gen:
             if isinstance(p.ty, FnTy):
                 ps.append(f"mut {rid(p.name)}: {self.rty(p.ty, 'storage')}")
             else:
-                ps.append(f"mut {rid(p.name)}: {self.rty(p.ty)}")
+                ps.append(f"mut {rid(p.name)}: {self.view_ty(info, p.ty)}")
         self.emit(f"    pub fn __make({', '.join(ps)}) -> {name}{self.gparams(info, False)} {{")
         saved = self.ctx
         self.ctx = Ctx(cls=info, ctor=True)
@@ -743,7 +760,8 @@ class Gen:
             inits.append("__base: __b")
         for f in info.fields.values():
             if f.ctor_param:
-                inits.append(f"{rid(f.name)}: {rid(f.name)}.clone()" if not is_copy(f.ty) and self.param_used_later(info, f.name)
+                inits.append(f"{rid(f.name)}: {rid(f.name)}.clone()" if not is_copy(f.ty) and not isinstance(f.ty, RefTy)
+                             and self.param_used_later(info, f.name)
                              else f"{rid(f.name)}: {rid(f.name)}")
         # property initializers in order, as locals
         for m in d.members:
@@ -2400,7 +2418,7 @@ class Gen:
             return self.obj_ref(v)
         if isinstance(pt, RefTy):
             if isinstance(v.ty, RefTy):
-                code = self.gen(v)
+                code = self.place(v)          # pass the borrow on (not a copy of what it points to)
                 if pt.mut:
                     return f"&mut *{code}"
                 return code
@@ -3109,7 +3127,11 @@ class Gen:
             if name == "distinct":
                 return f"ldistinct(&{r})"
             if name in ("toList", "copy"):
-                return f"{r}.clone()"
+                return f"{r}.to_vec()" if isinstance(bt, SliceTy) else f"{r}.clone()"
+            if name == "view":
+                lo = a(0) if args else "0_i64"
+                hi = a(1) if len(args) > 1 else f"(({r}).len() as i64)"
+                return f"lview(&{r}, {lo}, {hi})"
             if name in ("take", "drop", "takeLast", "dropLast"):
                 fn = {"take": "ltake", "drop": "ldrop", "takeLast": "ltake_last", "dropLast": "ldrop_last"}[name]
                 return f"{fn}(&{r}, {a(0)})"

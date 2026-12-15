@@ -1,0 +1,7 @@
+// expect: returns a borrowed value (Cursor) but has no borrowed parameter
+class Cursor(val text: ref String) { var pos = 0 }
+fun make(): Cursor {
+    val s = "abc"
+    return Cursor(ref s)
+}
+fun main() { println(make().pos) }

@@ -1,0 +1,7 @@
+// expect: returns a borrow of its local 't'
+class Cursor(val text: ref String) { var pos = 0 }
+fun make(s: ref String): Cursor {
+    val t = "local"
+    return Cursor(ref t)
+}
+fun main() { val x = "a"; println(make(ref x).pos) }

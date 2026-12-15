@@ -1,0 +1,6 @@
+hello
+ world
+middle [2, 3, 4] 9
+Window(items=[2, 3, 4], label=middle)
+3
+12

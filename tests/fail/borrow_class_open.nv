@@ -1,0 +1,3 @@
+// expect: holds a borrowed value (ref or Slice), so it can't be open
+open class Cursor(val text: ref String)
+fun main() { }

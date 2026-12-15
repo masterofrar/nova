@@ -1,0 +1,31 @@
+class Cursor(val text: ref String) {
+    var pos = 0
+    fun peek(): Char = text[pos]
+    mut fun next(): Char {
+        val c = text[pos]
+        pos += 1
+        return c
+    }
+    fun atEnd(): Bool = pos >= text.length
+    fun rest(): String = text.substring(pos)
+}
+
+data class Window(val items: Slice<Int>, val label: String) {
+    fun total(): Int = items.sum()
+}
+
+fun cursorOn(s: ref String): Cursor = Cursor(ref s)
+
+fun main() {
+    val src = "hello world"
+    var c = cursorOn(ref src)
+    while (c.peek() != ' ') print(c.next())
+    println()
+    println(c.rest())
+    val nums = [1, 2, 3, 4, 5]
+    val w = Window(nums.view(1, 4), "middle")
+    println("${w.label} ${w.items} ${w.total()}")
+    println(w)
+    val windows = [Window(nums.view(0, 2), "a"), Window(nums.view(2, 5), "b")]
+    for (x in windows) println(x.total())
+}

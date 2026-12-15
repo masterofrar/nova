@@ -105,6 +105,17 @@ class SetTy(ListTy):
         return f"Set<{self.elem}>"
 
 
+class SliceTy(ListTy):
+    """Slice<T>: a read-only window into part of a list, without copying (Rust `[T]`).
+    Always used borrowed: the type `Slice<T>` means `ref Slice<T>`."""
+
+    def key(self):
+        return ("slice", self.elem.key())
+
+    def __str__(self):
+        return f"Slice<{self.elem}>"
+
+
 class MapTy(Ty):
     def __init__(self, k, v):
         self.k = k
@@ -236,6 +247,8 @@ class RefTy(Ty):
         return ("ref", self.inner.key(), self.mut)
 
     def __str__(self):
+        if isinstance(self.inner, SliceTy) and not self.mut:
+            return str(self.inner)          # a Slice is always borrowed: `Slice<Int>`
         return ("mut ref " if self.mut else "ref ") + str(self.inner)
 
 

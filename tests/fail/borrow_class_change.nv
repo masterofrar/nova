@@ -1,0 +1,8 @@
+// expect: 'src' can't be changed while 'c' still borrows from it
+class Cursor(val text: ref String) { var pos = 0 }
+fun main() {
+    var src = "abc"
+    val c = Cursor(ref src)
+    src = "changed"
+    println(c.pos)
+}

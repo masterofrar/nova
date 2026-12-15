@@ -1,0 +1,5 @@
+// expect-runtime: view(2, 9) is outside the list (size 3)
+fun main() {
+    val xs = [1, 2, 3]
+    println(xs.view(2, 9))
+}
