@@ -242,6 +242,31 @@ impl<T> ListExt<T> for Vec<T> {
     fn last_or_null(&self) -> Option<&T> { self.last() }
 }
 
+/// The same reads and writes for fixed-size arrays and slices (they can't grow or shrink).
+pub trait SliceExt<T> {
+    fn size(&self) -> i64;
+    fn get_at(&self, i: i64) -> &T;
+    fn set_at(&mut self, i: i64, v: T);
+    fn first_or_null(&self) -> Option<&T>;
+    fn last_or_null(&self) -> Option<&T>;
+}
+impl<T> SliceExt<T> for [T] {
+    fn size(&self) -> i64 { self.len() as i64 }
+    fn get_at(&self, i: i64) -> &T {
+        let n = self.len();
+        self.get(i as usize).unwrap_or_else(|| panic!("index {} out of bounds for array of size {}", i, n))
+    }
+    fn set_at(&mut self, i: i64, v: T) {
+        let n = self.len();
+        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => panic!("index {} out of bounds for array of size {}", i, n) }
+    }
+    fn first_or_null(&self) -> Option<&T> { self.first() }
+    fn last_or_null(&self) -> Option<&T> { self.last() }
+}
+impl<T: Show, const N: usize> Show for [T; N] {
+    fn show(&self) -> String { self[..].show() }
+}
+
 pub fn join_to_string<T: Show>(v: &[T], sep: &str) -> Str {
     Str::from(v.iter().map(|x| x.show()).collect::<Vec<_>>().join(sep))
 }

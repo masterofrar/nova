@@ -1,0 +1,5 @@
+// expect: 'T' is declared `out`, so it can't be a parameter type of 'replace'
+class Box<out T>(val item: T) {
+    fun replace(x: T): Box<T> = Box(x)
+}
+fun main() { }

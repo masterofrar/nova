@@ -211,6 +211,8 @@ class Gen:
             return f"NSet<{self.rty(t.elem)}>"
         if isinstance(t, SliceTy):
             return f"[{self.rty(t.elem)}]"
+        if isinstance(t, ArrayTy):
+            return f"[{self.rty(t.elem)}; {t.n}]"
         if isinstance(t, ListTy):
             return f"Vec<{self.rty(t.elem)}>"
         if isinstance(t, MapTy):
@@ -545,6 +547,7 @@ class Gen:
         # inherent impl: constructor + final introduced methods
         self.emit(f"impl{self.gparams(info)} {name}{self.gparams(info, False)} {{")
         self.gen_ctor(info)
+        self.gen_upcast(info)
         for m in info.methods.values():
             if m.name == "toString":
                 continue
@@ -736,6 +739,32 @@ class Gen:
         else:
             body = f'"{getattr(info.decl, "short", name)}".to_string()'
         self.emit(f"impl{self.gparams(info)} Show for {name}{self.gparams(info, False)} {{ fn show(&self) -> String {{ {body} }} }}")
+
+    def gen_upcast(self, info):
+        """`class Box<out T>`: Box<Circle> -> Box<Shape> by converting the T-typed properties."""
+        var = getattr(info.decl, "variance", None) or {}
+        outs = [tv for tv in info.tparams if var.get(tv.name) == "out"]
+        if not outs or info.polymorphic:
+            return
+        new = {tv.name: f"__U{i}" for i, tv in enumerate(outs)}
+        gens = ", ".join(f"{new[tv.name]}: {self.bound_of(tv)}" for tv in outs)
+        fns = ", ".join(f"__f{i}: impl Fn({tv.name}) -> {new[tv.name]}" for i, tv in enumerate(outs))
+        targs = ", ".join(new.get(tv.name, tv.name) for tv in info.tparams)
+        inits = []
+        for f in self.fields_in_order(info):
+            t = f.ty
+            code = f"self.{rid(f.name)}"
+            for i, tv in enumerate(outs):
+                if isinstance(t, TVar) and t.name == tv.name:
+                    code = f"__f{i}({code})"
+                elif isinstance(t, NullableTy) and isinstance(t.inner, TVar) and t.inner.name == tv.name:
+                    code = f"{code}.map(&__f{i})"
+                elif isinstance(t, ListTy) and isinstance(t.elem, TVar) and t.elem.name == tv.name:
+                    code = f"{code}.into_iter().map(&__f{i}).collect()"
+            inits.append(f"{rid(f.name)}: {code}")
+        self.emit(f"    pub fn __upcast<{gens}>(self, {fns}) -> {info.name}<{targs}> {{")
+        self.emit(f"        {info.name} {{ {', '.join(inits)} }}")
+        self.emit("    }")
 
     def gen_ctor(self, info: ClassInfo):
         name = info.name
@@ -1370,6 +1399,10 @@ class Gen:
                 return self.coerce(f"({code}).clone()", src.inner, dst)
             return code
         if isinstance(dst, RefTy):
+            if isinstance(src, RefTy) and not dst.mut and isinstance(src.inner, ListTy) and isinstance(dst.inner, ListTy) \
+                    and not isinstance(dst.inner, SliceTy) and src.inner.elem.key() != dst.inner.elem.key():
+                conv = self.coerce("__e.clone()", src.inner.elem, dst.inner.elem)
+                return f"&(({code}).iter().map(|__e| {conv}).collect::<Vec<_>>())"
             return code
         if isinstance(dst, NullableTy):
             if src is NULL:
@@ -1383,6 +1416,11 @@ class Gen:
         if isinstance(dst, ClassTy) and isinstance(src, ClassTy):
             di, si = dst.info, src.info
             if di is si:
+                if [a.key() for a in src.args] != [a.key() for a in dst.args] and getattr(di.decl, "variance", None):
+                    fs = ", ".join(f"|__e| {self.coerce('__e', a, b)}"
+                                   for tv, a, b in zip(di.tparams, src.args, dst.args)
+                                   if di.decl.variance.get(tv.name) == "out")
+                    return f"({code}).__upcast({fs})"
                 return code
             if di.polymorphic:
                 tn = self.trait_ref(dst)
@@ -1396,6 +1434,9 @@ class Gen:
                     return f"{dst.info.name}::{dst.info.variant_name(m)}({self.coerce(code, src, m)})"
             return code
         if isinstance(dst, ListTy) and isinstance(src, ListTy):
+            if src.elem.key() != dst.elem.key() and src.elem is not NOTHING and not isinstance(dst, (SetTy, SliceTy)):
+                conv = self.coerce("__e", src.elem, dst.elem)
+                return f"({code}).into_iter().map(|__e| {conv}).collect::<Vec<_>>()"
             return code
         if isinstance(dst, FnTy) and isinstance(src, FnTy):
             return code
@@ -1487,6 +1528,8 @@ class Gen:
     def g_ListLit(self, e, mode):
         lt = e.ty
         elem = lt.elem if isinstance(lt, ListTy) else None
+        if isinstance(lt, ArrayTy):
+            return "[" + ", ".join(self.coerce(self.gen(i), i.ty, elem) for i in e.items) + "]"
         if not e.items:
             return f"Vec::<{self.rty(elem)}>::new()"
         items = [self.coerce(self.gen(i), i.ty, elem) for i in e.items]
@@ -2425,6 +2468,12 @@ class Gen:
             if a.ref == "mut":
                 return f"&mut {self.place_mut(v)}"
             if getattr(a, "auto_ref", False) or a.ref == "ref":
+                vt = strip_ref(v.ty)
+                if isinstance(pt.inner, ListTy) and isinstance(vt, ListTy) and not isinstance(pt.inner, SliceTy) \
+                        and vt.elem.key() != pt.inner.elem.key():
+                    # ref List<Circle> where a ref List<Shape> is wanted: lend a converted copy
+                    conv = self.coerce("__e.clone()", vt.elem, pt.inner.elem)
+                    return f"&(({self.place(v)}).iter().map(|__e| {conv}).collect::<Vec<_>>())"
                 if is_copy(pt.inner) and not isinstance(v, (A.Name, A.Member)):
                     return f"&({self.gen(v)})"
                 return f"&{self.place(v)}" if isinstance(v, (A.Name, A.Member, A.This)) else f"&({self.gen(v)})"
@@ -2733,6 +2782,9 @@ class Gen:
             return f"Channel::<{self.rty(e.inner_ty)}>::new({cap})"
         if name == "select":
             return self.gen_select(e)
+        if name == "Array":
+            return (f"{{ let mut __f = {self.lam(e, 1, None)}; "
+                    f"::std::array::from_fn::<{self.rty(e.array_elem)}, {e.array_n}, _>(|__i| __f(__i as i64)) }}")
         if name == "catchPanic":
             return f"catch_panic({self.lam(e, 0, None)})"
         if name == "repeat":
@@ -3127,7 +3179,7 @@ class Gen:
             if name == "distinct":
                 return f"ldistinct(&{r})"
             if name in ("toList", "copy"):
-                return f"{r}.to_vec()" if isinstance(bt, SliceTy) else f"{r}.clone()"
+                return f"{r}.to_vec()" if isinstance(bt, (SliceTy, ArrayTy)) and name == "toList" else f"{r}.clone()"
             if name == "view":
                 lo = a(0) if args else "0_i64"
                 hi = a(1) if len(args) > 1 else f"(({r}).len() as i64)"

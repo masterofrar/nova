@@ -360,14 +360,18 @@ class Parser:
 
     def parse_type_params(self):
         params = []
+        self.last_variance = {}
         if self.accept_sym("<"):
             self.push_nl(True)
             while True:
                 t = self.peek()
+                var = None
                 if (t.kind == "IDENT" and t.value == "out") or t.is_kw("in"):
                     if self.peek(1).kind == "IDENT":
-                        self.next()     # variance markers (out T / in T) are accepted and ignored
+                        var = self.next().value      # `out T`: produced only; `in T`: consumed only
                 name = self.expect_ident("a type parameter").value
+                if var:
+                    self.last_variance[name] = var
                 bound = None
                 if self.accept_sym(":"):
                     bound = self.parse_type()
@@ -482,6 +486,7 @@ class Parser:
 
     def parse_class_rest(self, kw, kind, name_tok, mods):
         tparams = self.parse_type_params()
+        variance = dict(self.last_variance)
         params = []
         if kind == "class" and self.at_sym("(") :
             params = self.parse_params(ctor=True)
@@ -526,7 +531,9 @@ class Parser:
             self.expect_sym("}")
         if kind == "interface":
             mods = mods | {"abstract"}
-        return A.ClassDecl(kw.loc, name_tok.value, kind, params, base, base_args, ifaces, members, mods, tparams)
+        cd = A.ClassDecl(kw.loc, name_tok.value, kind, params, base, base_args, ifaces, members, mods, tparams)
+        cd.variance = variance
+        return cd
 
     def parse_enum(self):
         loc = self.expect_kw("enum").loc
@@ -627,6 +634,9 @@ class Parser:
             ret = self.parse_type()
             tr = A.TypeRef(t.loc, "(fn)", [], False, ref, ps, ret)
             return tr
+        if t.kind == "INT":
+            self.next()                     # Array<Int, 16>: a size in a type
+            return A.TypeRef(t.loc, f"#{t.value}")
         name_tok = self.expect_ident("a type")
         name = name_tok.value
         # Outer.Inner (nested types start with a capital letter; `fun String.foo` stays an extension)

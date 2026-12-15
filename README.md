@@ -417,6 +417,32 @@ fun firstNegative(xs: List<Int>): Int {
 }
 ```
 
+### Generics: variance and fixed-size arrays
+
+A `List<Circle>` can be used where a `List<Shape>` is expected (owned or lent with `ref`).
+A class that only hands its type out can say so with `out`, and gets the same freedom:
+
+```kotlin
+class Bag<out T>(val items: List<T>, val best: T?)    // T only comes out of a Bag
+fun area(b: Bag<Shape>): Float = b.items.sumOf { it.area() }
+area(Bag([Circle(1.0)], null))                          // a Bag<Circle> is a Bag<Shape>
+```
+
+Nova checks the promise: an `out T` can't be a method parameter or a `var`, and an `in T`
+can't be returned. A `mut ref List<Circle>` is never a `mut ref List<Shape>`: the function
+could put a Square into it.
+
+`Array<T, N>` holds exactly N values inline, without a heap allocation (Rust's `[T; N]`).
+It reads like a list, can be changed element by element, and can be lent as a `Slice<T>`:
+
+```kotlin
+const val N = 5
+var squares = Array(N) { i -> i * i }     // [0, 1, 4, 9, 16]
+val corners: Array<Int, 4> = [4, 3, 2, 1]
+squares[0] = 100
+total(ref squares)                        // fun total(xs: Slice<Int>)
+```
+
 ### Ownership and borrowing
 
 Every object has one owner. Passing an object to a function moves it, and Nova
@@ -1083,7 +1109,9 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - Overriding properties that hold objects return a copy.
 - Anonymous objects keep copies of the local values they use, and a lambda stored outside
   a method can't use `this` (copy the values it needs into local `val`s).
-- Not supported: declaration-site variance (`out`/`in` are accepted and ignored).
+- `out`/`in` conversions work for final classes and `List`; on interfaces and open classes the
+  rules are checked but values aren't converted. There are no associated types or const generic
+  parameters other than the size of `Array<T, N>`.
 - An `inner` class object holds a copy of the outer object, taken when it is created (objects
   are values in Nova).
 - A plain `return` inside a lambda works in `forEach`/`forEachIndexed` statements, where it

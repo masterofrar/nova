@@ -116,6 +116,20 @@ class SliceTy(ListTy):
         return f"Slice<{self.elem}>"
 
 
+class ArrayTy(ListTy):
+    """Array<T, N>: exactly N values, stored inline (on the stack); Rust `[T; N]`."""
+
+    def __init__(self, elem, n):
+        self.elem = elem
+        self.n = n
+
+    def key(self):
+        return ("array", self.elem.key(), self.n)
+
+    def __str__(self):
+        return f"Array<{self.elem}, {self.n}>"
+
+
 class MapTy(Ty):
     def __init__(self, k, v):
         self.k = k

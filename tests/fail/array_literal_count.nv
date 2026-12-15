@@ -1,0 +1,2 @@
+// expect: an Array<Int, 3> needs exactly 3 values, not 2
+fun main() { val a: Array<Int, 3> = [1, 2] }

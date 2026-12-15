@@ -55,7 +55,7 @@ class FunCtx:
         self.unsafe = fun is not None and "unsafe" in getattr(fun, "modifiers", set())
 
 
-BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
+BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Array", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "cpuCount",
@@ -229,6 +229,9 @@ class Checker:
         for info in self.classes.values():
             self.check_overrides(info)
         self.check_borrowing_classes(decls)
+        for info in self.classes.values():
+            if getattr(info.decl, "variance", None):
+                self.check_variance(info)
         # pass 5: top-level vals (in order)
         self.scope = self.global_scope
         for d in decls:
@@ -399,6 +402,73 @@ class Checker:
     def rt(self, tr):
         """Resolve a type written inside a function body (type parameters in scope)."""
         return self.resolve_type(tr, self.cur_tvars())
+
+    # ---------------------------------------------------------------- variance (out T / in T)
+
+    def mentions(self, t, name):
+        t = t if t is not None else None
+        if t is None:
+            return False
+        if isinstance(t, TVar):
+            return t.name == name
+        if isinstance(t, (RefTy,)):
+            return self.mentions(t.inner, name)
+        if isinstance(t, NullableTy):
+            return self.mentions(t.inner, name)
+        if isinstance(t, ListTy):
+            return self.mentions(t.elem, name)
+        if isinstance(t, MapTy):
+            return self.mentions(t.k, name) or self.mentions(t.v, name)
+        if isinstance(t, FnTy):
+            return any(self.mentions(p, name) for p in t.params) or self.mentions(t.ret, name)
+        if isinstance(t, ClassTy):
+            return any(self.mentions(a, name) for a in t.args)
+        if isinstance(t, ResultTy):
+            return self.mentions(t.ok, name) or self.mentions(t.err, name)
+        return False
+
+    def check_variance(self, info):
+        """`class Box<out T>`: T is only handed out (val properties, return types), so a Box<Circle>
+        can be used as a Box<Shape>. `in T`: T is only taken in (parameters)."""
+        loc = info.decl.loc
+        for name, var in info.decl.variance.items():
+            for f in info.fields.values():
+                if f.ty is None or not self.mentions(f.ty, name) or f.visibility == "private":
+                    continue
+                if var == "in":
+                    self.err(f"'{name}' is declared `in`, so property '{f.name}' can't have it in its type", f.loc or loc,
+                             hint=f"make it private, or drop `in` from {name}")
+                elif f.mutable:
+                    self.err(f"'{name}' is declared `out`, so '{f.name}' can't be a `var`", f.loc or loc,
+                             hint=f"make it a `val`, or drop `out` from {name}")
+                elif not (isinstance(f.ty, TVar) or (isinstance(f.ty, NullableTy) and isinstance(f.ty.inner, TVar))
+                          or (isinstance(f.ty, ListTy) and isinstance(f.ty.elem, TVar))):
+                    self.err(f"an `out` type parameter can be used in properties as {name}, {name}? or List<{name}> "
+                             f"in this version (not {f.ty})", f.loc or loc)
+            for m in info.methods.values():
+                if m.decl is None or "private" in m.modifiers or getattr(m.decl, "accessor_of", None):
+                    continue
+                if var == "out" and any(self.mentions(p.ty, name) for p in m.params):
+                    self.err(f"'{name}' is declared `out`, so it can't be a parameter type of '{m.name}'",
+                             m.decl.loc, hint=f"a {info.name}<Circle> may be used as a {info.name}<Shape>; "
+                                              f"a {name} parameter would then accept any Shape")
+                if var == "in" and self.mentions(self.fun_ret(m, None), name):
+                    self.err(f"'{name}' is declared `in`, so it can't be the return type of '{m.name}'", m.decl.loc)
+
+    def variance_ok(self, src, dst):
+        """src -> dst for the same generic class, using its `out`/`in` declarations."""
+        info = src.info
+        var = getattr(info.decl, "variance", None) or {}
+        if not var or info.polymorphic or info.is_interface or len(src.args) != len(dst.args):
+            return False
+        for tv, a, b in zip(info.tparams, src.args, dst.args):
+            if a.key() == b.key():
+                continue
+            v = var.get(tv.name)
+            if v == "out" and self.assignable(a, b):
+                continue
+            return False                  # `in` conversions would need adapters: not supported
+        return True
 
     # ---------------------------------------------------------------- classes that hold borrows
 
@@ -778,6 +848,25 @@ class Checker:
             t = tvars[tr.name]
         elif tr.name in PRIMS:
             t = PRIMS[tr.name]
+        elif tr.name == "Array" and tr.name not in self.classes:
+            if len(tr.args) != 2:
+                self.err("Array needs an element type and a size, e.g. Array<Int, 16>", tr.loc)
+                t = ListTy(ERROR)
+            else:
+                elem = self.resolve_type(tr.args[0], tvars)
+                sz = tr.args[1].name
+                n = None
+                if sz.startswith("#"):
+                    n = int(sz[1:])
+                elif isinstance(self.const_values.get(sz), int):
+                    n = self.const_values[sz]
+                if n is None or n < 0:
+                    self.err(f"the size of an Array must be a whole number or a `const val`, not {sz}", tr.loc)
+                    n = 0
+                t = ArrayTy(elem, n)
+            if tr.nullable:
+                t = nullable(t)
+            return t
         elif tr.name == "Slice":
             if len(tr.args) != 1:
                 self.err("Slice needs one type argument, e.g. Slice<Int>", tr.loc)
@@ -2759,6 +2848,8 @@ class Checker:
                 if isinstance(dst.inner, SliceTy) and isinstance(src.inner, ListTy) and not isinstance(src.inner, SetTy) \
                         and not dst.mut:
                     return self.assignable(src.inner.elem, dst.inner.elem) and self.assignable(dst.inner.elem, src.inner.elem)
+                if dst.mut and isinstance(src.inner, (ListTy, ClassTy)) and src.inner.key() != dst.inner.key():
+                    return False      # a `mut ref List<Circle>` is not a `mut ref List<Shape>` (a Square could go in)
                 return (src.mut or not dst.mut) and self.assignable(src.inner, dst.inner)
             return False
         if isinstance(src, RefTy):
@@ -2774,7 +2865,8 @@ class Checker:
             return self.assignable(src, dst.inner)
         if isinstance(src, ClassTy) and isinstance(dst, ClassTy):
             if src.info is dst.info:
-                return [a.key() for a in src.args] == [a.key() for a in dst.args] or ERROR in src.args or ERROR in dst.args
+                return [a.key() for a in src.args] == [a.key() for a in dst.args] or ERROR in src.args or ERROR in dst.args \
+                    or self.variance_ok(src, dst)
             if not src.info.is_subclass_of(dst.info):
                 return False
             if dst.info.tparams:
@@ -2784,9 +2876,17 @@ class Checker:
             if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
                 return True
         if isinstance(src, ListTy) and isinstance(dst, ListTy):
-            if isinstance(src, SetTy) != isinstance(dst, SetTy):
+            if isinstance(dst, SliceTy) and not isinstance(src, SetTy):
+                return src.elem == dst.elem      # a borrowed list or array can be viewed as a Slice
+            if isinstance(src, ArrayTy) or isinstance(dst, ArrayTy):
+                return isinstance(src, ArrayTy) and isinstance(dst, ArrayTy) and src.n == dst.n and src.elem == dst.elem
+            if isinstance(src, SetTy) != isinstance(dst, SetTy) or isinstance(src, SliceTy) != isinstance(dst, SliceTy):
                 return False
-            return src.elem == dst.elem or src.elem is NOTHING
+            if src.elem == dst.elem or src.elem is NOTHING:
+                return True
+            # List<Circle> -> List<Shape>: a converted copy (lists are values, so nothing can sneak in)
+            return not isinstance(src, (SetTy, SliceTy)) and src.elem is not ERROR \
+                and not isinstance(strip_ref(src.elem), RefTy) and self.assignable(src.elem, dst.elem)
         if isinstance(src, FnTy) and isinstance(dst, FnTy):
             return len(src.params) == len(dst.params) and self.assignable(src.ret, dst.ret)
         if isinstance(src, ResultTy) and isinstance(dst, ResultTy):
@@ -3488,6 +3588,18 @@ class Checker:
     def x_ListLit(self, e, expected, stmt):
         exp_elem = None
         et = strip_ref(expected)
+        if isinstance(et, NullableTy):
+            et = et.inner
+        if isinstance(et, ArrayTy):
+            # val a: Array<Int, 3> = [1, 2, 3]
+            for it in e.items:
+                self.check_expr(it, et.elem)
+                self.expect_assignable(it, et.elem)
+            if len(e.items) != et.n:
+                self.err(f"an Array<{et.elem}, {et.n}> needs exactly {et.n} values, not {len(e.items)}", e.loc,
+                         hint=f"or make it with Array({et.n}) {{ i -> ... }}")
+            e.elem_ty = et.elem
+            return et
         if isinstance(et, ListTy):
             exp_elem = et.elem
         if not e.items:
@@ -5344,6 +5456,11 @@ class Checker:
                 inner = self.subst(pt.inner, subst)
                 if not self.assignable(strip_ref(at), inner) and not (isinstance(at, RefTy) and self.assignable(at.inner, inner)):
                     self.err(f"expected {inner} but found {strip_ref(at)}", a.value.loc)
+                elif pt.mut and isinstance(strip_ref(at), (ListTy, ClassTy)) and strip_ref(at).key() != inner.key() \
+                        and inner is not ERROR and strip_ref(at) is not ERROR and not isinstance(inner, TVar):
+                    self.err(f"a `mut ref {strip_ref(at)}` can't be lent as `mut ref {inner}`", a.value.loc,
+                             hint=f"the function could put any {getattr(inner, 'elem', inner)} into it; "
+                                  "pass a list of exactly that type")
                 continue
             if a.ref is not None:
                 self.err(f"parameter '{p.name}' takes ownership; remove `{a.ref}`", a.value.loc)
@@ -5814,6 +5931,31 @@ class Checker:
                     return ResultTy(rt, STRING)
                 self.err("catchPanic needs a block: catchPanic { ... }", e.loc)
             return ERROR
+        if name == "Array":
+            # Array(4) { i -> i * i }: a fixed-size array made by a function of the index
+            if nargs(2):
+                sz = args[0].value
+                n = None
+                if isinstance(sz, A.IntLit):
+                    n = sz.value
+                elif isinstance(sz, A.Name) and isinstance(self.const_values.get(sz.name), int):
+                    n = self.const_values[sz.name]
+                if n is None or n < 0:
+                    self.err("an Array's size must be a whole number or a `const val`; for a size known only "
+                             "while running, use List(n) { ... }", sz.loc)
+                    n = 0
+                self.check_expr(sz, INT)
+                lam = args[1].value
+                if not isinstance(lam, A.Lambda):
+                    self.err("Array(n) needs a lambda: Array(4) { i -> i * i }", lam.loc)
+                    return ERROR
+                t = self.check_lambda(lam, [INT], None)
+                lam.ty = t
+                elem = strip_ref(t.ret) if isinstance(t, FnTy) else ERROR
+                e.array_n = n
+                e.array_elem = elem
+                return ArrayTy(elem, n)
+            return ERROR
         if name == "repeat":
             if nargs(2):
                 arg(0, INT)
@@ -6192,6 +6334,11 @@ class Checker:
             self.check_key_type(bt.elem, e.loc, "set elements")
             e.builtin = "list_toSet"
             return SetTy(bt.elem)
+        if isinstance(bt, ArrayTy) and name in ("add", "addAll", "insert", "removeAt", "remove", "removeLast",
+                                                 "removeFirst", "clear", "removeIf", "removeAll", "retainAll"):
+            self.err(f"an {bt} has a fixed size, so it can't {name}; use a List for a growing collection", e.loc,
+                     hint="convert it with .toList()")
+            return ERROR
         if isinstance(bt, ListTy):
             el = bt.elem
             lp = el if is_cheap(el) else RefTy(el)

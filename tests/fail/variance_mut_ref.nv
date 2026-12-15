@@ -1,0 +1,8 @@
+// expect: a `mut ref List<Circle>` can't be lent as `mut ref List<Shape>`
+open class Shape(val name: String)
+class Circle(val r: Float) : Shape("c")
+fun addSquare(xs: mut ref List<Shape>) { xs.add(Shape("square")) }
+fun main() {
+    var cs = mutableListOf(Circle(1.0))
+    addSquare(mut ref cs)
+}

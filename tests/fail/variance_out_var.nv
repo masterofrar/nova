@@ -1,0 +1,3 @@
+// expect: 'T' is declared `out`, so 'item' can't be a `var`
+class Box<out T>(var item: T)
+fun main() { }

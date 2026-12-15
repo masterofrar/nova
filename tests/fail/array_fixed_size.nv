@@ -1,0 +1,5 @@
+// expect: has a fixed size, so it can't add
+fun main() {
+    var a: Array<Int, 2> = [1, 2]
+    a.add(3)
+}
