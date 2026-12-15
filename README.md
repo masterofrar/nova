@@ -344,6 +344,32 @@ A pattern that always matches (like `is Rect(w, _)`) counts toward covering a se
 a branch with an `if` guard doesn't. Class patterns match the properties of the primary
 constructor, in order (data classes, `Pair`, `Triple`).
 
+### Delegation
+
+`by` hands a property, a local or a whole interface to another object:
+
+```kotlin
+class Settings {
+    val config: String by lazy { loadConfig() }        // computed on first use, then remembered
+    var theme: String by Delegates.observable("light") { old, new -> println("$old -> $new") }
+    var volume: Int by Delegates.vetoable(5) { old, new -> new in 0..10 }   // refuses 50
+}
+
+fun main() {
+    val answer by lazy { expensive() }                  // never computed if never read
+}
+
+interface Printer { fun print(text: String): String; fun name(): String }
+class Loud(val inner: Printer) : Printer by inner {     // forwards everything it doesn't override
+    override fun name(): String = "loud " + inner.name()
+}
+```
+
+Any class with `fun getValue(): T` (and `mut fun setValue(value: T)` for a `var`) can be a
+delegate. A top-level `val` can use `by lazy`; top-level values are already computed on first
+use. A `lazy` block inside a class can't read the object's other properties (it can't use
+`this`); compute those in a method instead.
+
 ### Ownership and borrowing
 
 Every object has one owner. Passing an object to a function moves it, and Nova

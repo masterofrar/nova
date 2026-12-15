@@ -1,0 +1,3 @@
+// expect: a top-level property can only be delegated to `lazy { }`
+var x: Int by Delegates.observable(0) { a, b -> println(b) }
+fun main() { println(x) }

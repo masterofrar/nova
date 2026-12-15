@@ -29,6 +29,8 @@ pub use seq::*;
 pub mod template;
 pub use template::*;
 pub mod platform;
+pub mod delegate;
+pub use delegate::*;
 pub use platform::*;
 #[cfg(feature = "sqlite")]
 pub mod stdsqlite;

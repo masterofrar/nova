@@ -285,6 +285,7 @@ class Parser:
             if in_class:
                 pd = A.PropDecl(v.loc, v.name, v.type, v.init, v.mutable, mods)
                 pd.annotations = anns
+                pd.delegate = getattr(v, "delegate", None)
                 v.const = "const" in mods
                 self.parse_accessors(pd)
                 return pd
@@ -488,6 +489,10 @@ class Parser:
                     base_args = self.parse_call_args()
                 else:
                     ifaces.append(tr)
+                    if self.peek().kind == "IDENT" and self.peek().value == "by":
+                        self.next()           # `: Printer by impl`: forward the interface to impl
+                        nt = self.expect_ident("the name of the property to delegate to")
+                        tr.delegate = A.Name(nt.loc, nt.value)
                 if not self.accept_sym(","):
                     break
         members = []
@@ -698,10 +703,17 @@ class Parser:
         if self.accept_sym(":"):
             ty = self.parse_type(allow_ref=False)
         init = None
+        delegate = None
         if self.accept_sym("="):
             self.skip_nl_if_ignoring()
             init = self.parse_expr()
-        return A.VarDecl(kw.loc, name.value, ty, init, kw.value == "var")
+        elif self.peek().kind == "IDENT" and self.peek().value == "by":
+            self.next()                       # `val x by lazy { ... }`
+            self.skip_nl_if_ignoring()
+            delegate = self.parse_expr()
+        v = A.VarDecl(kw.loc, name.value, ty, init, kw.value == "var")
+        v.delegate = delegate
+        return v
 
     def skip_nl_if_ignoring(self):
         if self.raw().kind == "NEWLINE":

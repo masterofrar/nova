@@ -110,6 +110,7 @@ class Checker:
         self.modmap = getattr(self.prog, "modules", None)
         self.gname_reported = set()
         self.prog.decls = self.select_platform(self.prog.decls, top=True)
+        self.desugar_delegation(self.prog.decls)
         decls = self.prog.decls
         # pass 1: names
         for d in decls:
@@ -397,6 +398,116 @@ class Checker:
     def rt(self, tr):
         """Resolve a type written inside a function body (type parameters in scope)."""
         return self.resolve_type(tr, self.cur_tvars())
+
+    # ---------------------------------------------------------------- delegation (`by`)
+
+    def check_delegated_local(self, s):
+        """`val x by lazy { }` in a function: a hidden local holds the delegate; reading x calls
+        getValue(), assigning it (for a `var`) calls setValue()."""
+        self.delegated_n = getattr(self, "delegated_n", 0) + 1
+        hidden = f"__{s.name}_by{self.delegated_n}"
+        hd = A.VarDecl(s.loc, hidden, None, s.delegate, True)
+        self.check_var_decl(hd)
+        s.hidden_decl = hd
+        get = A.Call(s.loc, A.Member(s.loc, A.Name(s.loc, hidden), "getValue"), [])
+        t = self.check_expr(get)
+        if s.type is not None:
+            dt = self.rt(s.type)
+            self.expect_assignable(get, dt)
+            t = dt
+        t = strip_ref(t)
+        v = self.scope.define(VarInfo(s.name, t, s.mutable))
+        v.delegate_var = hidden
+        v.decl_loc = s.loc
+        s.var = v
+        s.decl_ty = t
+
+    def delegated_read(self, e, v):
+        call = A.Call(e.loc, A.Member(e.loc, A.Name(e.loc, v.delegate_var), "getValue"), [])
+        e.kind = "delegated"
+        e.call = call
+        return strip_ref(self.check_expr(call))
+
+    def desugar_delegation(self, decls):
+        """`val x by D` -> a hidden field holding D and a getter/setter calling D.getValue()/setValue();
+        `class C : I by impl` -> forwarding methods for I's members that C doesn't declare."""
+        import copy as _copy
+        by_name = {d.name: d for d in decls if isinstance(d, A.ClassDecl)}
+        for d in decls:
+            if isinstance(d, A.TopVal) and getattr(d.decl, "delegate", None) is not None:
+                dl = d.decl.delegate
+                if isinstance(dl, A.Call) and isinstance(dl.callee, A.Name) and dl.callee.name == "lazy" \
+                        and len(dl.args) == 1 and isinstance(dl.args[0].value, A.Lambda):
+                    # a top-level val is computed when first used already
+                    d.decl.init = A.Call(dl.loc, A.Name(dl.loc, "run"), [A.Arg(dl.args[0].value)])
+                else:
+                    self.err("a top-level property can only be delegated to `lazy { }`", dl.loc,
+                             hint="put the property in a class or object to use another delegate")
+                d.decl.delegate = None
+                continue
+            if not isinstance(d, A.ClassDecl):
+                continue
+            new = []
+            for m in d.members:
+                if isinstance(m, A.PropDecl) and getattr(m, "delegate", None) is not None:
+                    if m.getter is not None or m.setter is not None:
+                        self.err(f"'{m.name}' is delegated with `by`, so it can't have its own get()/set()", m.loc)
+                    hidden = f"__{m.name}_by"
+                    hp = A.PropDecl(m.loc, hidden, None, m.delegate, True, {"private"})
+                    hp.annotations = []
+                    new.append(hp)
+                    loc = m.loc
+                    m.getter = A.Call(loc, A.Member(loc, A.Name(loc, hidden), "getValue"), [])
+                    if m.mutable:
+                        call = A.Call(loc, A.Member(loc, A.Name(loc, hidden), "setValue"), [A.Arg(A.Name(loc, "value"))])
+                        m.setter = ("value", A.Block(loc, [A.ExprStmt(loc, call)]))
+                    m.init = None
+                    m.delegate = None
+                    m.delegated = True
+                new.append(m)
+            d.members = new
+            for itr in d.interfaces:
+                impl = getattr(itr, "delegate", None)
+                if impl is None:
+                    continue
+                if not isinstance(impl, A.Name):
+                    self.err("`by` needs the name of a constructor property, e.g. `class C(val impl: I) : I by impl`",
+                             impl.loc)
+                    continue
+                iname = self.type_name(itr)
+                idecl = by_name.get(iname)
+                if idecl is None or idecl.kind != "interface":
+                    self.err(f"only interfaces can be delegated with `by`; '{iname}' isn't one", itr.loc)
+                    continue
+                declared = {getattr(m, "name", None) for m in d.members}
+                todo, seen = [idecl], set()
+                while todo:
+                    it = todo.pop(0)
+                    if it.name in seen:
+                        continue
+                    seen.add(it.name)
+                    for m in it.members:
+                        if isinstance(m, A.FunDecl) and m.name not in declared:
+                            loc = itr.loc
+                            args = [A.Arg(A.Name(loc, p.name), ref=(p.type.ref if p.type is not None else None))
+                                    for p in m.params]
+                            body = A.Call(loc, A.Member(loc, A.Name(loc, impl.name), m.name), args)
+                            fd = A.FunDecl(loc, m.name, _copy.deepcopy(m.params), _copy.deepcopy(m.ret), body,
+                                           _copy.deepcopy(m.type_params), None,
+                                           {"override"} | ({"mut"} & set(m.modifiers)))
+                            d.members.append(fd)
+                            declared.add(m.name)
+                        elif isinstance(m, A.PropDecl) and m.name not in declared and m.init is None and m.getter is None:
+                            loc = itr.loc
+                            pd = A.PropDecl(loc, m.name, _copy.deepcopy(m.type), None, False, {"override"})
+                            pd.annotations = []
+                            pd.getter = A.Member(loc, A.Name(loc, impl.name), m.name)
+                            d.members.append(pd)
+                            declared.add(m.name)
+                    for sub in it.interfaces:
+                        sd = by_name.get(self.type_name(sub))
+                        if sd is not None:
+                            todo.append(sd)
 
     # ---------------------------------------------------------------- names across modules
 
@@ -817,7 +928,7 @@ class Checker:
                 stored = m.init is not None or (m.setter is not None and m.getter is None)
                 if not stored and not abstract and m.getter is None:
                     self.err(f"property '{m.name}' must be initialized", m.loc)
-                if m.setter is not None and m.init is None:
+                if m.setter is not None and m.init is None and not getattr(m, "delegated", False):
                     self.err(f"property '{m.name}' has a setter, so it needs an initial value for its backing field", m.loc)
                 if vmods and m.mutable and m.setter is None:
                     self.err(f"open, abstract and overriding properties must be `val` in this version", m.loc)
@@ -1687,6 +1798,8 @@ class Checker:
         frame["yields"].append(s)
 
     def check_var_decl(self, s: A.VarDecl, top=False):
+        if getattr(s, "delegate", None) is not None and not top:
+            return self.check_delegated_local(s)
         dt = self.rt(s.type) if s.type else None
         if s.init is None:
             if dt is None:
@@ -1764,6 +1877,19 @@ class Checker:
 
     def check_assign(self, s: A.Assign):
         tgt = s.target
+        if isinstance(tgt, A.Name):
+            dv = self.scope.lookup(tgt.name)
+            if dv is not None and getattr(dv, "delegate_var", None):
+                if not dv.mutable:
+                    self.err(f"'{tgt.name}' is a `val` and can't be changed", s.loc)
+                value = s.value
+                if s.op != "=":
+                    cur = A.Name(tgt.loc, tgt.name)
+                    value = A.Binary(s.loc, s.op[0], cur, s.value)
+                call = A.Call(s.loc, A.Member(s.loc, A.Name(s.loc, dv.delegate_var), "setValue"), [A.Arg(value)])
+                self.check_expr(call)
+                s.delegated_set = call
+                return
         if s.op == "=" and isinstance(tgt, (A.Name, A.Member)):
             self.mark_takes(tgt, s.value)
         if isinstance(tgt, A.Index):
@@ -2937,6 +3063,8 @@ class Checker:
             if gn != e.name:
                 e.name = gn
                 v = self.scope.lookup(gn)
+        if v is not None and getattr(v, "delegate_var", None):
+            return self.delegated_read(e, v)
         if v:
             if v.kind == "localfun":
                 self.err(f"'{e.name}' is a local function; call it, or use a lambda if you need it as a value", e.loc)

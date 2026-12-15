@@ -1,0 +1,6 @@
+// expect: 'x' is delegated with `by`, so it can't have its own get()/set()
+class C {
+    val x: Int by lazy { 1 }
+        get() = 2
+}
+fun main() { }

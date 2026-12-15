@@ -1,0 +1,31 @@
+// std.delegate: property delegates for `by`
+//   val config by lazy { load() }                      computed on first use, then remembered
+//   var name by Delegates.observable("") { old, new -> println("$old -> $new") }
+//   var age by Delegates.vetoable(0) { old, new -> new >= 0 }
+// Any class with `fun getValue(): T` (and `mut fun setValue(value: T)` for a var) can be a delegate.
+
+@native("NLazy")
+class Lazy<T> {
+    fun getValue(): T
+    fun isInitialized(): Bool
+}
+
+@native("nlazy") fun <T> lazy(initializer: () -> T): Lazy<T>
+
+@native("NObservable")
+class Observable<T> {
+    fun getValue(): T
+    mut fun setValue(value: T)
+}
+
+@native("NVetoable")
+class Vetoable<T> {
+    fun getValue(): T
+    mut fun setValue(value: T)
+}
+
+@native("NDelegates")
+object Delegates {
+    fun <T> observable(initial: T, onChange: (T, T) -> Unit): Observable<T>
+    fun <T> vetoable(initial: T, check: (T, T) -> Bool): Vetoable<T>
+}

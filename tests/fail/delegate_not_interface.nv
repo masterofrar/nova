@@ -1,0 +1,4 @@
+// expect: only interfaces can be delegated with `by`; 'Base' isn't one
+open class Base { open fun f(): Int = 1 }
+class C(val b: Base) : Base by b
+fun main() { }

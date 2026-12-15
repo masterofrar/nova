@@ -1,0 +1,58 @@
+interface Printer {
+    fun print(text: String): String
+    fun name(): String
+}
+class Plain : Printer {
+    override fun print(text: String): String = "plain: $text"
+    override fun name(): String = "plain"
+}
+class Loud(val inner: Printer) : Printer by inner {
+    override fun name(): String = "loud " + inner.name()
+}
+
+class Settings {
+    var loads = 0
+    val config: String by lazy { "config loaded" }
+    var theme: String by Delegates.observable("light") { old, new -> println("theme: $old -> $new") }
+    var volume: Int by Delegates.vetoable(5) { old, new -> new in 0..10 }
+}
+
+val big by lazy { (1..1000).sum() }
+
+fun expensive(): Int {
+    println("computing...")
+    return 42
+}
+
+class Report {
+    val total: Int by lazy { expensive() }
+}
+
+fun main() {
+    val answer by lazy { expensive() }
+    println("before")
+    println(answer)
+    println(answer + 1)
+    var level by Delegates.observable(1) { old, new -> println("level $old -> $new") }
+    level = 2
+    level += 3
+    println(level)
+    val unused by lazy { expensive() }
+    val r = Report()
+    println("report made")
+    println(r.total + r.total)
+
+    val p = Loud(Plain())
+    println(p.print("hi"))
+    println(p.name())
+    var s = Settings()
+    println(s.config)
+    println(s.config)
+    s.theme = "dark"
+    s.theme = "blue"
+    println(s.theme)
+    s.volume = 8
+    s.volume = 50
+    println(s.volume)
+    println(big)
+}

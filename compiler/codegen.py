@@ -1017,6 +1017,9 @@ class Gen:
             for part in getattr(s, "parts", []):
                 self.gen_stmt(part, indent)
             return
+        if isinstance(s, A.VarDecl) and getattr(s, "hidden_decl", None) is not None:
+            self.gen_stmt(s.hidden_decl, indent)      # `val x by D`: only the delegate is stored
+            return
         if isinstance(s, A.VarDecl) and getattr(getattr(s, "var", None), "cell", False) \
                 and not getattr(s, "_celling", False):
             orig = s.name
@@ -1156,6 +1159,9 @@ class Gen:
         self.emit(f"{pad}}}")
 
     def gen_assign(self, s, pad):
+        if getattr(s, "delegated_set", None) is not None:
+            self.emit(f"{pad}{self.gen(s.delegated_set)};")
+            return
         tgt = s.target
         op = s.op
         if getattr(s, "op_set", False):
@@ -1412,6 +1418,8 @@ class Gen:
 
     def g_Name(self, e, mode):
         k = getattr(e, "kind", None)
+        if k == "delegated":
+            return self.gen(e.call)
         if k == "object_value":
             return self.obj_value(e.obj_info)
         if k == "var" and getattr(e.var, "fn_closure", None):
