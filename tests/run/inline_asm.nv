@@ -1,0 +1,24 @@
+fun addAsm(a: Int, b: Int): Int {
+    var r = a
+    when (arch) {
+        X86_64 -> unsafe { asm("add {r}, {b}", r = inout(r), b = b) }
+        Arm64 -> unsafe { asm("add {r}, {r}, {b}", r = inout(r), b = b) }
+        else -> r = a + b
+    }
+    return r
+}
+
+fun timesThree(x: Int): Int {
+    var out = 0
+    when (arch) {
+        X86_64 -> unsafe { asm("lea {o}, [{x} + {x} * 2]", o = out(out), x = x) }
+        else -> out = x * 3
+    }
+    return out
+}
+
+fun main() {
+    println(addAsm(40, 2))
+    println(timesThree(14))
+    unsafe { asm("nop") }
+}

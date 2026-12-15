@@ -3985,11 +3985,13 @@ class Checker:
         for a, p in zip(args, m.params):
             if isinstance(p.ty, RefTy) and a.ref is None:
                 a.ref = "mut" if p.ty.mut else "ref"
-        self.check_args(args, m.params, loc, f"operator '{m.name}'")
+        rt = strip_ref(getattr(recv, "ty", None)) if recv is not None else None
+        sub = self.inst(rt, m.owner) if isinstance(rt, ClassTy) and m.owner is not None and rt.args else {}
+        self.check_args(args, m.params, loc, f"operator '{m.name}'", dict(sub))
         node.op_method = m
         node.op_recv = recv
-        node.op_resolved = self.resolve_args(args, m.params, {})
-        return self.fun_ret(m, loc)
+        node.op_resolved = self.resolve_args(args, m.params, dict(sub))
+        return self.subst(self.fun_ret(m, loc), sub) if sub else self.fun_ret(m, loc)
 
     def x_RangeExpr(self, e, expected, stmt):
         self.check_expr(e.start, INT)
@@ -5682,7 +5684,7 @@ class Checker:
         e.builtin = name
         args = e.args
         for a in args:
-            if a.name is not None:
+            if a.name is not None and name != "asm":
                 self.err(f"{name}() doesn't take named arguments", a.value.loc)
 
         def arg(i, exp=None):
@@ -6036,10 +6038,38 @@ class Checker:
                 self.err(f"'{root.var.name}' is a `val`; take the address of a `var`", v.loc)
             return PtrTy(strip_ref(t))
         if name == "asm":
-            if len(args) != 1 or not isinstance(args[0].value, A.StrLit):
+            # asm("add {r}, {b}", r = inout(total), b = step): Rust-style operands by name.
+            # A plain value is an input register; out(x) / inout(x) write a local variable.
+            if not args or not isinstance(args[0].value, A.StrLit):
                 self.err('write asm("instruction") with a plain string', e.loc)
                 return UNIT
             self.need_unsafe("inline assembly", e.loc)
+            ops = []
+            regs = (INT, FLOAT, BOOL, CHAR) + tuple(CNUMS)
+            for a in args[1:]:
+                if a.name is None:
+                    self.err('asm operands are named: asm("mov {o}, {a}", o = out(x), a = y)', a.value.loc)
+                    continue
+                v = a.value
+                mode = "in"
+                if isinstance(v, A.Call) and isinstance(v.callee, A.Name) and v.callee.name in ("out", "inout") \
+                        and len(v.args) == 1:
+                    mode = v.callee.name
+                    v = v.args[0].value
+                    if not (isinstance(v, A.Name)):
+                        self.err(f"{mode}(...) takes a local variable", v.loc)
+                        continue
+                    t = strip_ref(self.check_expr(v))
+                    var = getattr(v, "var", None)
+                    if var is None or var.kind not in ("local",) or not var.mutable or getattr(var, "cell", False):
+                        self.err(f"{mode}(...) needs a local `var`", v.loc)
+                        continue
+                else:
+                    t = strip_ref(self.check_expr(v))
+                if t not in regs and not isinstance(t, PtrTy) and t is not ERROR:
+                    self.err(f"an asm operand must be a number, Bool, Char or Ptr (not {t})", v.loc)
+                ops.append((a.name, mode, v))
+            e.asm_ops = ops
             return UNIT
         if name == "cpuCount":
             nargs(0)

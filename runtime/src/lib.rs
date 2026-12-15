@@ -31,6 +31,8 @@ pub use template::*;
 pub mod platform;
 pub mod delegate;
 pub mod flow;
+pub mod arena;
+pub use arena::*;
 pub use flow::*;
 pub use delegate::*;
 pub use platform::*;

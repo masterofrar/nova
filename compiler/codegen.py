@@ -2729,7 +2729,13 @@ class Gen:
             return f"NPtr::of(&mut {self.place_mut(args[0].value)})"
         if name == "asm":
             text = args[0].value.value.replace("\\", "\\\\").replace('"', '\\"')
-            return f'::std::arch::asm!("{text}")'
+            ops = []
+            for nm, mode, v in getattr(e, "asm_ops", []):
+                if mode == "in":
+                    ops.append(f"{nm} = in(reg) {self.gen(v)}")
+                else:
+                    ops.append(f"{nm} = {mode}(reg) {self.place_mut(v)}")
+            return f'::std::arch::asm!("{text}"' + "".join(", " + o for o in ops) + ")"
         if name in ("emptyList", "List"):
             return f"Vec::<{self.rty(e.elem_ty)}>::new()"
         if name == "Map":

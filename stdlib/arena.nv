@@ -1,0 +1,27 @@
+// std.arena: a pool of objects named by handles (a safe custom allocator).
+//   val nodes = Arena<Node>()
+//   val a = nodes.add(Node("a"))          // ArenaId<Node>
+//   nodes[a].name; nodes.set(a, Node("b")); nodes.remove(a)
+// Ids are small values, can be stored anywhere (also in the objects themselves, so graphs
+// with cycles are easy), and a handle to a removed object is detected instead of reusing memory.
+
+@native("NHandle")
+class ArenaId<T> {
+    fun index(): Int
+}
+
+@native("NArena")
+class Arena<T>() {
+    mut fun add(value: T): ArenaId<T>
+    operator fun get(handle: ArenaId<T>): ref T
+    fun getOrNull(handle: ArenaId<T>): ref T?
+    operator fun contains(handle: ArenaId<T>): Bool
+    mut fun set(handle: ArenaId<T>, value: T)
+    mut fun update(handle: ArenaId<T>, transform: (T) -> T)
+    mut fun remove(handle: ArenaId<T>): T
+    fun size(): Int
+    fun isEmpty(): Bool
+    mut fun clear()
+    fun handles(): List<ArenaId<T>>
+    fun values(): List<T>
+}

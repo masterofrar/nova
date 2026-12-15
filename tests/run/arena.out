@@ -1,0 +1,8 @@
+ababa
+20
+2 true
+a false 1
+true false true
+true
+[c, b]
+Err(ArenaId(0) refers to an object that was removed from its arena)

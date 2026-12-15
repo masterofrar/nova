@@ -1,0 +1,5 @@
+// expect: an asm operand must be a number, Bool, Char or Ptr (not String)
+fun main() {
+    val s = "x"
+    unsafe { asm("nop {a}", a = s) }
+}

@@ -1,0 +1,26 @@
+data class Node(val name: String, val next: ArenaId<Node>?, val weight: Int)
+
+fun main() {
+    var nodes = Arena<Node>()
+    val a = nodes.add(Node("a", null, 1))
+    val b = nodes.add(Node("b", a, 2))
+    nodes.set(a, Node("a", b, 1))            // a cycle: a -> b -> a
+    var cur = a
+    var path = ""
+    for (i in 0 until 5) {
+        path += nodes[cur].name
+        cur = nodes[cur].next!!
+    }
+    println(path)
+    nodes.update(b) { it.copy(weight = it.weight * 10) }
+    println(nodes[b].weight)
+    println("${nodes.size()} ${a in nodes}")
+    val removed = nodes.remove(a)
+    println("${removed.name} ${a in nodes} ${nodes.size()}")
+    val c = nodes.add(Node("c", null, 3))    // reuses a's slot
+    println("${c.index() == a.index()} ${a in nodes} ${c in nodes}")
+    println(nodes.getOrNull(a) == null)
+    println(nodes.values().map { it.name })
+    val r = catchPanic { nodes[a].name }
+    println(r)
+}

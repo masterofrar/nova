@@ -1,0 +1,5 @@
+// expect: out(...) needs a local `var`
+fun main() {
+    val r = 0
+    unsafe { asm("mov {o}, 1", o = out(r)) }
+}

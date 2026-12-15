@@ -597,6 +597,32 @@ fun main() {
 - `unsafe { }` blocks and `unsafe fun` mark code that can break memory safety. Calling C,
   calling an `unsafe fun`, reading or writing through a `Ptr` (`read`, `write`, `p[i]`,
   `offset`, `readVolatile`, `writeVolatile`) and `asm("...")` need it.
+- `asm` takes operands by name, as in Rust: a plain value is an input register, `out(x)` and
+  `inout(x)` write a local `var`. Pick the instructions per CPU with `when (arch)`:
+
+```kotlin
+var r = a
+when (arch) {
+    X86_64 -> unsafe { asm("add {r}, {b}", r = inout(r), b = b) }
+    Arm64 -> unsafe { asm("add {r}, {r}, {b}", r = inout(r), b = b) }
+    else -> r = a + b
+}
+```
+
+- `Arena<T>` is a pool allocator: objects live in one block and are named by `ArenaId<T>`
+  values, which can be stored anywhere (graphs with cycles need no `Rc`). Removing an object
+  frees its slot for reuse, and an old id to it is caught (it stops with an error instead of
+  reaching the new object):
+
+```kotlin
+data class Node(val name: String, val next: ArenaId<Node>?)
+var nodes = Arena<Node>()
+val a = nodes.add(Node("a", null))
+val b = nodes.add(Node("b", a))
+nodes.set(a, Node("a", b))                 // a -> b -> a
+println(nodes[nodes[a].next!!].name)       // b
+```
+
 - C number types: `Int8`, `Int16`, `Int32`, `UInt8` … `UInt64`, `Float32`, with
   `toInt32()`, `toInt()` and friends. `Int` is 64-bit, `Float` is a C `double`.
 - Every build checks for number overflow and stops with an error instead of wrapping.
