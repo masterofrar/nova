@@ -1,5 +1,86 @@
 {
  "types": {
+  "ArenaId": {
+   "kind": "class",
+   "module": "arena",
+   "ctor": null,
+   "members": [
+    {
+     "name": "index",
+     "kind": "method",
+     "sig": "fun index(): Int"
+    }
+   ],
+   "statics": []
+  },
+  "Arena": {
+   "kind": "class",
+   "module": "arena",
+   "ctor": null,
+   "members": [
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(value: T): ArenaId<T>"
+    },
+    {
+     "name": "get",
+     "kind": "method",
+     "sig": "fun get(handle: ArenaId<T>): ref T"
+    },
+    {
+     "name": "getOrNull",
+     "kind": "method",
+     "sig": "fun getOrNull(handle: ArenaId<T>): ref T?"
+    },
+    {
+     "name": "contains",
+     "kind": "method",
+     "sig": "fun contains(handle: ArenaId<T>): Bool"
+    },
+    {
+     "name": "set",
+     "kind": "method",
+     "sig": "fun set(handle: ArenaId<T>, value: T)"
+    },
+    {
+     "name": "update",
+     "kind": "method",
+     "sig": "fun update(handle: ArenaId<T>, transform: (T) -> T)"
+    },
+    {
+     "name": "remove",
+     "kind": "method",
+     "sig": "fun remove(handle: ArenaId<T>): T"
+    },
+    {
+     "name": "size",
+     "kind": "method",
+     "sig": "fun size(): Int"
+    },
+    {
+     "name": "isEmpty",
+     "kind": "method",
+     "sig": "fun isEmpty(): Bool"
+    },
+    {
+     "name": "clear",
+     "kind": "method",
+     "sig": "fun clear()"
+    },
+    {
+     "name": "handles",
+     "kind": "method",
+     "sig": "fun handles(): List<ArenaId<T>>"
+    },
+    {
+     "name": "values",
+     "kind": "method",
+     "sig": "fun values(): List<T>"
+    }
+   ],
+   "statics": []
+  },
   "Json": {
    "kind": "class",
    "module": "data",
@@ -522,6 +603,150 @@
      "sig": "fun version(): String"
     }
    ]
+  },
+  "Lazy": {
+   "kind": "class",
+   "module": "delegate",
+   "ctor": null,
+   "members": [
+    {
+     "name": "getValue",
+     "kind": "method",
+     "sig": "fun getValue(): T"
+    },
+    {
+     "name": "isInitialized",
+     "kind": "method",
+     "sig": "fun isInitialized(): Bool"
+    }
+   ],
+   "statics": []
+  },
+  "Observable": {
+   "kind": "class",
+   "module": "delegate",
+   "ctor": null,
+   "members": [
+    {
+     "name": "getValue",
+     "kind": "method",
+     "sig": "fun getValue(): T"
+    },
+    {
+     "name": "setValue",
+     "kind": "method",
+     "sig": "fun setValue(value: T)"
+    }
+   ],
+   "statics": []
+  },
+  "Vetoable": {
+   "kind": "class",
+   "module": "delegate",
+   "ctor": null,
+   "members": [
+    {
+     "name": "getValue",
+     "kind": "method",
+     "sig": "fun getValue(): T"
+    },
+    {
+     "name": "setValue",
+     "kind": "method",
+     "sig": "fun setValue(value: T)"
+    }
+   ],
+   "statics": []
+  },
+  "Delegates": {
+   "kind": "object",
+   "module": "delegate",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "observable",
+     "kind": "method",
+     "sig": "fun <T> observable(initial: T, onChange: (T, T) -> Unit): Observable<T>"
+    },
+    {
+     "name": "vetoable",
+     "kind": "method",
+     "sig": "fun <T> vetoable(initial: T, check: (T, T) -> Bool): Vetoable<T>"
+    }
+   ]
+  },
+  "Flow": {
+   "kind": "class",
+   "module": "flow",
+   "ctor": null,
+   "members": [
+    {
+     "name": "collect",
+     "kind": "method",
+     "sig": "fun collect(action: (T) -> Unit)"
+    },
+    {
+     "name": "map",
+     "kind": "method",
+     "sig": "fun <R> map(transform: (T) -> R): Flow<R>"
+    },
+    {
+     "name": "filter",
+     "kind": "method",
+     "sig": "fun filter(predicate: (T) -> Bool): Flow<T>"
+    },
+    {
+     "name": "onEach",
+     "kind": "method",
+     "sig": "fun onEach(action: (T) -> Unit): Flow<T>"
+    },
+    {
+     "name": "take",
+     "kind": "method",
+     "sig": "fun take(n: Int): Flow<T>"
+    },
+    {
+     "name": "toList",
+     "kind": "method",
+     "sig": "fun toList(): List<T>"
+    },
+    {
+     "name": "count",
+     "kind": "method",
+     "sig": "fun count(): Int"
+    },
+    {
+     "name": "first",
+     "kind": "method",
+     "sig": "fun first(): T"
+    },
+    {
+     "name": "firstOrNull",
+     "kind": "method",
+     "sig": "fun firstOrNull(): T?"
+    },
+    {
+     "name": "fold",
+     "kind": "method",
+     "sig": "fun <R> fold(initial: R, operation: (R, T) -> R): R"
+    }
+   ],
+   "statics": []
+  },
+  "FieldDecl": {
+   "kind": "class",
+   "module": "macro",
+   "ctor": "FieldDecl(name: String, type: String, mutable: Bool, hasDefault: Bool, annotations: List<String>)",
+   "members": [],
+   "statics": []
+  },
+  "TypeDecl": {
+   "kind": "class",
+   "module": "macro",
+   "ctor": "TypeDecl(name: String, kind: String, fields: List<FieldDecl>, methods: List<String>, cases: List<String>, typeParams: List<String>, annotations: List<String>)",
+   "members": [],
+   "statics": []
   },
   "Math": {
    "kind": "object",
@@ -3998,6 +4223,18 @@
   }
  },
  "functions": [
+  {
+   "name": "lazy",
+   "sig": "fun <T> lazy(initializer: () -> T): Lazy<T>"
+  },
+  {
+   "name": "flowOf",
+   "sig": "fun <T> flowOf(vararg items: T): Flow<T>"
+  },
+  {
+   "name": "delay",
+   "sig": "fun delay(ms: Int)"
+  },
   {
    "name": "sequenceOf",
    "sig": "fun <T> sequenceOf(vararg items: T): Sequence<T>"

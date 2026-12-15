@@ -20,7 +20,11 @@ fun main() {
 }
 ```
 
-**Status: prototype, Stages 1 to 5 done, plus cross-platform builds for x86-64 and ARM64.** The core language works, including C#/Java-style
+**Status: prototype, Stages 1 to 6 done (language, safety, concurrency, compile time, standard
+library, platforms).** Programs can span many files (modules), and the language closes the main
+gaps with Kotlin, Rust, C++ and C#: closures that share variables, pattern matching, delegation,
+slices and borrowing classes, variance, fixed-size arrays, user code generators (`@macro`), a
+task-pool scheduler with flows, panic recovery, inline assembly and arena allocation. The core language works, including C#/Java-style
 inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop),
 concurrency (threads, channels, parallel loops, async/await), and reflection and compile-time
 features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, tagged templates,
@@ -60,7 +64,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.6.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.7.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -1165,6 +1169,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
 | 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
+| 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; List covariance and `out`/`in`; `Array<T, N>`; `@macro` code generators; task pool and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | VS Code extension (errors, hover, go to definition, outline, standard-library completion, snippets, run/build/test) | **started** |
 | | `nova new/fmt`, a package manager, a language server for other IDEs | planned |

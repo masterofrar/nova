@@ -340,5 +340,51 @@
       "",
       "// call it: if (Cpu.has(\"$1\")) unsafe { $2(...) } else ..."
     ]
+  },
+  "when with patterns": {
+    "prefix": "whenp",
+    "description": "Match and take apart a value",
+    "body": [
+      "when (${1:value}) {",
+      "    is ${2:Circle}(${3:r}) if ${4:r > 1.0} -> ${5}",
+      "    is ${6:Rect}(${7:w}, _) -> ${8}",
+      "    else -> ${0}",
+      "}"
+    ]
+  },
+  "Flow": {
+    "prefix": "flow",
+    "description": "A cold stream of values",
+    "body": [
+      "fun ${1:numbers}(): Flow<${2:Int}> = flow {",
+      "    for (i in 1..${3:10}) emit(${4:i})",
+      "}"
+    ]
+  },
+  "Macro": {
+    "prefix": "macro",
+    "description": "A code generator used with @derive(Name)",
+    "body": [
+      "@macro",
+      "fun ${1:Describe}(t: TypeDecl): String {",
+      "    val names = t.fields.joinToString(\", \") { it.name }",
+      "    return \"fun \\${t.name}.${2:describe}(): String = \\\"\\${t.name}(\\$names)\\\"\"",
+      "}"
+    ]
+  },
+  "Delegated property": {
+    "prefix": "bylazy",
+    "description": "A value computed on first use",
+    "body": [
+      "val ${1:name}: ${2:String} by lazy { ${0} }"
+    ]
+  },
+  "Arena": {
+    "prefix": "arena",
+    "description": "A pool of objects named by ids",
+    "body": [
+      "var ${1:nodes} = Arena<${2:Node}>()",
+      "val ${3:id} = $1.add(${4:$2()})"
+    ]
   }
 }
