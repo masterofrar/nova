@@ -1,0 +1,24 @@
+async fun square(n: Int): Int = n * n
+
+async fun fib(n: Int): Int {
+    if (n < 12) return slowFib(n)
+    val a = fib(n - 1)
+    val b = fib(n - 2)
+    return a.await + b.await
+}
+fun slowFib(n: Int): Int = if (n < 2) n else slowFib(n - 1) + slowFib(n - 2)
+
+fun main() {
+    val start = Instant.now()
+    val tasks = (1..100000).map { square(it % 1000) }
+    var total = 0
+    for (t in tasks) total += t.await
+    println(total)
+    println(fib(24).await)
+    val ch = Channel<Int>(10)
+    val producer = async { for (i in 1..50) ch.send(i); ch.close() }
+    val consumers = (1..4).map { async { var s = 0; for (x in ch) s += x; s } }
+    println(consumers.awaitAll().sum())
+    producer.await
+    println(start.elapsed().inSeconds() < 60.0)
+}

@@ -2744,6 +2744,15 @@ class Gen:
         if name == "context":
             binds = " ".join(f"let __ctx{n} = &({self.gen(a.value)});" for n, a in zip(e.ctx_slots, e.args[:-1]))
             return f"{{ {binds} ({self.g_Lambda(e.args[-1].value, 'value')})() }}"
+        if name == "flow":
+            lam = e.args[0].value
+            t = self.rty(e.flow_elem)
+            clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
+            body = self.g_Lambda(lam, 'value', None, move=False)
+            code = f"NFlow::<{t}>::new(move |__emit: &mut dyn FnMut({t})| {{ ({body})() }})"
+            return f"{{ {clones} {code} }}" if clones else code
+        if name == "emit":
+            return f"__emit({self.coerce(self.gen(e.args[0].value), e.args[0].value.ty, e.emit_ty)})"
         if name == "seq":
             lam = e.args[0].value
             clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
@@ -2917,6 +2926,8 @@ class Gen:
 
     def builtin_method(self, e, recv_override, bt):
         name = e.builtin
+        if name == "asFlow" and isinstance(bt, ListTy):
+            return f"flow_of(({self.place(e.recv)}).to_vec())"
         if name == "asSequence" and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
             if bt is RANGE:
                 return f"seq_from_range({self.gen(e.recv)})"

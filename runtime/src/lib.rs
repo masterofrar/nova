@@ -30,6 +30,8 @@ pub mod template;
 pub use template::*;
 pub mod platform;
 pub mod delegate;
+pub mod flow;
+pub use flow::*;
 pub use delegate::*;
 pub use platform::*;
 #[cfg(feature = "sqlite")]
@@ -279,6 +281,7 @@ pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if conc::panics_deferred() { return; }   // reported where the task is awaited
+        if info.payload().is::<flow::FlowStop>() { return; }   // take(n)/first() stopping a flow early
         if catching_panic(panic_text(info)) { return; }   // inside catchPanic { }: it becomes an Err
         if stdsys::capture_panic(panic_text(info)) { return; }   // a test is running: the runner reports it
         eprintln!("error: {}", panic_text(info));

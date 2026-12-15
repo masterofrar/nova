@@ -1,5 +1,7 @@
 //! Concurrency runtime: threads, tasks, structured scopes, Shared, Channel, atomics, parallel helpers.
-//! Stage 3 prototype: each task runs on its own OS thread; `.await` blocks the waiting thread.
+//! `async` tasks run on a pool of worker threads (one per CPU). A thread that waits for a task runs
+//! other queued tasks meanwhile, and a worker that blocks (sleep, channel, join) lets the pool add a
+//! thread, so tasks can wait for each other without deadlock. `spawn { }` is still a real thread.
 
 use crate::Show;
 use std::cell::{Cell, RefCell};
@@ -76,6 +78,82 @@ pub fn task_scope<T>(body: impl FnOnce() -> T) -> T {
     }
 }
 
+// ---------------------------------------------------------------- the task pool
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Pool {
+    queue: Mutex<VecDeque<Job>>,
+    cv: Condvar,
+    workers: AtomicI64,     // worker threads alive
+    blocked: AtomicI64,     // workers inside a blocking call
+    target: i64,            // workers kept when idle (one per CPU)
+}
+
+thread_local! { static IS_WORKER: Cell<bool> = const { Cell::new(false) }; }
+
+fn pool() -> &'static Pool {
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = cpu_count().max(2);
+        Pool { queue: Mutex::new(VecDeque::new()), cv: Condvar::new(), workers: AtomicI64::new(0),
+               blocked: AtomicI64::new(0), target: n }
+    })
+}
+
+fn add_worker() {
+    let p = pool();
+    p.workers.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        IS_WORKER.with(|w| w.set(true));
+        let p = pool();
+        loop {
+            let job = {
+                let mut q = lock(&p.queue);
+                loop {
+                    if let Some(j) = q.pop_front() { break Some(j); }
+                    let (g, t) = p.cv.wait_timeout(q, Duration::from_millis(2000)).unwrap_or_else(|e| e.into_inner());
+                    q = g;
+                    if t.timed_out() && q.is_empty() && p.workers.load(Ordering::SeqCst) > p.target { break None; }
+                }
+            };
+            match job { Some(j) => j(), None => break }
+        }
+        p.workers.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+fn submit(job: Job) {
+    let p = pool();
+    lock(&p.queue).push_back(job);
+    p.cv.notify_one();
+    let w = p.workers.load(Ordering::SeqCst);
+    if w < p.target || w - p.blocked.load(Ordering::SeqCst) <= 0 { add_worker(); }
+}
+
+/// Run one queued task on this thread, if there is one (used while waiting).
+fn help_one() -> bool {
+    let job = lock(&pool().queue).pop_front();
+    match job { Some(j) => { j(); true } None => false }
+}
+
+/// Mark a blocking wait (sleep, channel, join): the pool may add a worker meanwhile.
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    if !IS_WORKER.with(|w| w.get()) { return f(); }
+    let p = pool();
+    p.blocked.fetch_add(1, Ordering::SeqCst);
+    if p.workers.load(Ordering::SeqCst) - p.blocked.load(Ordering::SeqCst) <= 0 && !lock(&p.queue).is_empty() {
+        add_worker();
+    }
+    struct Unblock;
+    impl Drop for Unblock { fn drop(&mut self) { pool().blocked.fetch_sub(1, Ordering::SeqCst); } }
+    let _u = Unblock;
+    f()
+}
+
+/// How many worker threads the task pool has right now (for tests and tuning).
+pub fn pool_threads() -> i64 { pool().workers.load(Ordering::SeqCst) }
+
 // ---------------------------------------------------------------- tasks and threads
 
 trait Waitable: Send + Sync { fn wait_done(&self); }
@@ -84,8 +162,13 @@ struct TaskState<T> { slot: Mutex<(bool, Option<Result<T, String>>)>, cv: Condva
 
 impl<T: Send> Waitable for TaskState<T> {
     fn wait_done(&self) {
-        let mut g = lock(&self.slot);
-        while !g.0 { g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner()); }
+        loop {
+            if lock(&self.slot).0 { return; }
+            if help_one() { continue; }
+            let g = lock(&self.slot);
+            if g.0 { return; }
+            let _ = blocking(|| self.cv.wait_timeout(g, Duration::from_millis(5)));
+        }
     }
 }
 
@@ -98,15 +181,24 @@ impl<T: Send + 'static> Task<T> {
         let scope = if structured { current_scope() } else { None };
         if let Some(s) = &scope { lock(&s.tasks).push(st.clone() as Arc<dyn Waitable>); }
         let st2 = st.clone();
-        std::thread::spawn(move || {
-            IN_TASK.with(|c| c.set(true));
+        let job = move || {
+            // the job may run on a thread that is waiting for another task: keep its state apart
+            let was_task = IN_TASK.with(|c| c.replace(true));
+            let saved = SCOPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
             if let Some(s) = &scope { SCOPES.with(|v| v.borrow_mut().push(s.clone())); }
             let r = catch_unwind(AssertUnwindSafe(f)).map_err(|e| panic_message(&*e));
+            SCOPES.with(|v| *v.borrow_mut() = saved);
+            IN_TASK.with(|c| c.set(was_task));
             if let (Err(m), Some(s)) = (&r, &scope) { s.fail(m); }
             let mut g = lock(&st2.slot);
             *g = (true, Some(r));
             st2.cv.notify_all();
-        });
+        };
+        if structured {
+            submit(Box::new(job));
+        } else {
+            std::thread::spawn(job);
+        }
         Task { st }
     }
     /// `async { }`: joins the surrounding taskScope, if any.
@@ -114,13 +206,20 @@ impl<T: Send + 'static> Task<T> {
     /// `spawn { }`: a plain thread.
     pub fn spawn_thread(f: impl FnOnce() -> T + Send + 'static) -> Task<T> { Task::start(f, false) }
 
-    /// Wait for the result. A failure inside the task is raised again here.
-    pub fn await_(self) -> T {
-        let mut g = lock(&self.st.slot);
-        while !g.0 { g = self.st.cv.wait(g).unwrap_or_else(|p| p.into_inner()); }
-        match g.1.take().expect("task result already taken") {
-            Ok(v) => v,
-            Err(m) => { drop(g); panic!("{}", m) }
+    /// Wait for the result. A failure inside the task is raised again here. While waiting, this
+    /// thread runs other queued tasks, so thousands of tasks share a few threads.
+    pub fn await_(&self) -> T where T: Clone {
+        loop {
+            if lock(&self.st.slot).0 { break; }
+            if help_one() { continue; }
+            let g = lock(&self.st.slot);
+            if g.0 { break; }
+            let _ = blocking(|| self.st.cv.wait_timeout(g, Duration::from_millis(5)));
+        }
+        let g = lock(&self.st.slot);
+        match g.1.as_ref().expect("task has no result") {
+            Ok(v) => v.clone(),           // a task can be awaited more than once (and while borrowed)
+            Err(m) => { let m = m.clone(); drop(g); panic!("{}", m) }
         }
     }
     pub fn is_done(&self) -> bool { lock(&self.st.slot).0 }
@@ -128,7 +227,7 @@ impl<T: Send + 'static> Task<T> {
 
 impl<T> Show for Task<T> { fn show(&self) -> String { "Task".to_string() } }
 
-pub fn await_all<T: Send + 'static>(v: Vec<Task<T>>) -> Vec<T> { v.into_iter().map(|t| t.await_()).collect() }
+pub fn await_all<T: Send + Clone + 'static>(v: Vec<Task<T>>) -> Vec<T> { v.into_iter().map(|t| t.await_()).collect() }
 
 /// Sleep, waking early (with "cancelled") if the surrounding taskScope is cancelled.
 pub fn sleep_ms(ms: i64) {
@@ -137,7 +236,7 @@ pub fn sleep_ms(ms: i64) {
         check_cancelled();
         if left == 0 { break; }
         let step = left.min(10);
-        std::thread::sleep(Duration::from_millis(step));
+        blocking(|| std::thread::sleep(Duration::from_millis(step)));
         left -= step;
     }
 }
@@ -204,7 +303,7 @@ impl<T> Channel<T> {
     pub fn send(&self, v: T) {
         let mut g = lock(&self.0.st);
         while g.queue.len() >= g.cap && !g.closed {
-            g = self.0.not_full.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
+            g = blocking(|| self.0.not_full.wait_timeout(g, Duration::from_millis(20))).unwrap_or_else(|p| p.into_inner()).0;
             drop(g); check_cancelled(); g = lock(&self.0.st);
         }
         if g.closed { panic!("send on a closed channel"); }
@@ -217,7 +316,7 @@ impl<T> Channel<T> {
         loop {
             if let Some(v) = g.queue.pop_front() { self.0.not_full.notify_one(); return Some(v); }
             if g.closed { return None; }
-            g = self.0.not_empty.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|p| p.into_inner()).0;
+            g = blocking(|| self.0.not_empty.wait_timeout(g, Duration::from_millis(20))).unwrap_or_else(|p| p.into_inner()).0;
             drop(g); check_cancelled(); g = lock(&self.0.st);
         }
     }

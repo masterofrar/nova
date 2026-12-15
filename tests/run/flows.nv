@@ -1,0 +1,21 @@
+fun numbers(limit: Int): Flow<Int> = flow {
+    for (i in 1..limit) {
+        delay(5)
+        emit(i)
+    }
+}
+
+fun main() {
+    numbers(5).map { it * 10 }.collect { println(it) }
+    println(numbers(10).filter { it % 2 == 0 }.toList())
+    println(numbers(1000000).take(3).toList())
+    println(numbers(4).fold(0) { acc, x -> acc + x })
+    val words = listOf("a", "bb", "ccc").asFlow()
+    println(words.map { it.length }.toList())
+    println(flowOf(7, 8, 9).first())
+    var seen = 0
+    numbers(3).onEach { seen += 1 }.collect { }
+    println(seen)
+    val f = flow { emit("x"); emit("y") }
+    println(f.count() + f.count())
+}

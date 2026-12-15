@@ -710,6 +710,24 @@ val total = taskScope {                       // every task inside finishes befo
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
 `.await` or channel wait. The scope then raises the first real error.
 
+### Flows
+
+A `Flow<T>` is a cold stream, as in Kotlin: its block runs every time it's collected, and each
+value goes straight to the collector.
+
+```kotlin
+fun ticks(n: Int): Flow<Int> = flow {
+    for (i in 1..n) { delay(100); emit(i) }
+}
+
+ticks(5).map { it * 10 }.filter { it > 20 }.collect { println(it) }
+ticks(1000000).take(3).toList()          // stops the producer after three values
+listOf("a", "bb").asFlow().map { it.length }.toList()
+```
+
+Operators: `map`, `filter`, `onEach`, `take`, `collect`, `toList`, `count`, `first`,
+`firstOrNull`, `fold`; `flowOf(...)` and `list.asFlow()` make flows from values.
+
 ### Reflection and compile-time features
 
 Reflection is opt-in: only types marked `@Reflect` carry type information, so everything else
@@ -1127,9 +1145,11 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 
 ### Known limits of the prototype
 
-- Every async task and every `spawn` runs on its own operating-system thread, and `.await`
-  blocks the thread that waits. That's fine for hundreds of tasks, but not for many
-  thousands. A lightweight scheduler (epoll/kqueue/IOCP) is planned behind the same syntax.
+- `async` tasks share a pool of worker threads (one per CPU); a thread waiting in `.await`
+  runs other tasks meanwhile, so 100,000 small tasks are fine. A task that sleeps or waits for
+  I/O still holds its thread while waiting (the pool adds threads so nothing deadlocks); an
+  event-driven I/O scheduler (epoll/kqueue/IOCP) is planned behind the same syntax.
+  `spawn { }` always starts a real thread.
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 

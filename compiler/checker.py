@@ -55,7 +55,7 @@ class FunCtx:
         self.unsafe = fun is not None and "unsafe" in getattr(fun, "modifiers", set())
 
 
-BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Array", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
+BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Array", "flow", "emit", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "cpuCount",
@@ -5894,6 +5894,52 @@ class Checker:
             finally:
                 self.ctx_frames.pop()
             return ft.ret if isinstance(ft, FnTy) else ERROR
+        if name == "flow":
+            # flow { emit(x) }: a cold stream; its block runs each time the flow is collected
+            if not nargs(1):
+                return ERROR
+            lam = args[0].value
+            if not isinstance(lam, A.Lambda) or lam.params:
+                self.err("write flow { ... emit(value) ... }", lam.loc)
+                return ERROR
+            elem = None
+            if e.type_args:
+                elem = self.rt(e.type_args[0])
+            else:
+                xt = strip_ref(expected)
+                if isinstance(xt, ClassTy) and xt.info.name == "Flow" and xt.args:
+                    elem = xt.args[0]
+            if not hasattr(self, "flow_stack"):
+                self.flow_stack = []
+            frame = {"elem": elem, "emits": []}
+            self.flow_stack.append(frame)
+            try:
+                self.thread_lambda(lam, "flow { }")
+            finally:
+                self.flow_stack.pop()
+            if frame["elem"] is None:
+                self.err("this flow never emits, so its element type is unknown", e.loc,
+                         hint="emit a value, or give the type: flow<Int> { ... }")
+                frame["elem"] = ERROR
+            for em in frame["emits"]:
+                em.emit_ty = frame["elem"]
+            e.flow_elem = frame["elem"]
+            info = self.classes.get("Flow")
+            return ClassTy(info, [frame["elem"]]) if info else ERROR
+        if name == "emit":
+            stack = getattr(self, "flow_stack", [])
+            if not stack:
+                self.err("emit(...) can only be used inside flow { ... }", e.loc)
+                return UNIT
+            if nargs(1):
+                frame = stack[-1]
+                t = self.check_expr(args[0].value, frame["elem"])
+                if frame["elem"] is None:
+                    frame["elem"] = self.widen(strip_ref(t), args[0].value)
+                else:
+                    self.expect_assignable(args[0].value, frame["elem"])
+                frame["emits"].append(e)
+            return UNIT
         if name == "seq":
             if not nargs(1):
                 return ERROR
@@ -6319,6 +6365,9 @@ class Checker:
         if name == "toString":
             want(0)
             return STRING
+        if name == "asFlow" and n == 0 and isinstance(bt, ListTy) and not isinstance(bt, SetTy):
+            info = self.classes.get("Flow")
+            return ClassTy(info, [bt.elem]) if info else ERROR
         if name == "asSequence" and n == 0 and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
             return self.seq_ty(bt.elem if isinstance(bt, ListTy) else (INT if bt is RANGE else CHAR))
         if name == "copy" and n == 0 and bt is not ERROR:

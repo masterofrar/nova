@@ -1,0 +1,2 @@
+// expect: emit(...) can only be used inside flow { ... }
+fun main() { emit(1) }

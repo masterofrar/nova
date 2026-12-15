@@ -1,0 +1,22 @@
+// std.flow: cold streams. A flow's block runs each time it's collected:
+//   val numbers = flow { for (i in 1..3) { delay(100); emit(i) } }
+//   numbers.map { it * 10 }.collect { println(it) }
+
+@native("NFlow")
+class Flow<T> {
+    fun collect(action: (T) -> Unit)
+    fun <R> map(transform: (T) -> R): Flow<R>
+    fun filter(predicate: (T) -> Bool): Flow<T>
+    fun onEach(action: (T) -> Unit): Flow<T>
+    fun take(n: Int): Flow<T>
+    fun toList(): List<T>
+    fun count(): Int
+    fun first(): T
+    fun firstOrNull(): T?
+    fun <R> fold(initial: R, operation: (R, T) -> R): R
+}
+
+@native("flow_of") fun <T> flowOf(vararg items: T): Flow<T>
+
+
+fun delay(ms: Int) = sleep(ms)
