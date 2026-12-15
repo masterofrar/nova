@@ -928,6 +928,7 @@ class Gen:
             last = i == len(b.stmts) - 1
             if isinstance(s, A.Defer):
                 frame["items"].append(s.body)
+                self.defer_panic_guard(s, pad)
                 continue
             if last and value_ty is not None and isinstance(s, A.ExprStmt) and getattr(s, "is_value", False):
                 self.emit(pad + self.marker(s.loc))
@@ -951,6 +952,60 @@ class Gen:
         if frame["items"] and not (b.stmts and self.diverges(b.stmts[-1])):
             for line in self.deferred_code([frame], indent):
                 self.emit(pad + line)
+
+    def defer_panic_guard(self, s, pad):
+        """Normal exits run a defer block inline; this guard runs it if an error (panic) leaves the
+        scope instead. It reaches the block's variables through raw pointers: the guard is declared
+        after them, so it is dropped (and runs) while they still exist."""
+        used, writes, blocked = {}, set(), []
+
+        def root(t):
+            while isinstance(t, (A.Member, A.Index)):
+                t = t.obj
+            return getattr(t, "var", None) if isinstance(t, A.Name) else None
+
+        def visit(n):
+            if isinstance(n, (A.This, A.Super)) or (isinstance(n, A.Name) and getattr(n, "kind", None) in
+                                                     ("field", "this_prop", "delegated")):
+                blocked.append(n)
+            elif isinstance(n, A.Name) and getattr(n, "kind", None) == "var" and n.var.kind not in ("global", "localfun"):
+                if getattr(n.var, "fn_closure", None):
+                    blocked.append(n)
+                used[id(n.var)] = n.var
+            elif isinstance(n, A.Assign):
+                v = root(n.target)
+                if v is not None:
+                    writes.add(id(v))
+            elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False):
+                v = root(n.recv)
+                if v is not None:
+                    writes.add(id(v))
+            elif isinstance(n, A.Arg) and getattr(n, "ref", None) == "mut":
+                v = root(n.value)
+                if v is not None:
+                    writes.add(id(v))
+        self.c.walk(s.body, visit)
+        if blocked or getattr(self.ctx, "ctor", False):
+            return            # uses the object itself: runs on normal exits only
+        ptrs = {}
+        for k, v in used.items():
+            p = self.tmp("dp")
+            if isinstance(v.ty, RefTy) and not getattr(v, "cell", False):
+                # a borrowed parameter: point at what it borrows, and hand the block a reference again
+                m = v.ty.mut
+                self.emit(f"{pad}let {p} = &raw {'mut' if m else 'const'} *{self.var_name(v)};")
+                ptrs[k] = (p, f"(&{'mut ' if m else ''}*{p})")
+                continue
+            mut = k in writes and not getattr(v, "cell", False)
+            self.emit(f"{pad}let {p} = &raw {'mut' if mut else 'const'} {self.var_name(v)};")
+            ptrs[k] = (p, f"(*{p})")
+        saved = getattr(self, "ptr_vars", None)
+        self.ptr_vars = ptrs
+        try:
+            body = self.block_expr(s.body, None)
+        finally:
+            self.ptr_vars = saved
+        self.emit(f"{pad}let {self.tmp('dg')} = NDeferGuard(Some(move || unsafe {{ {body}; }}));")
 
     def block_expr(self, b, value_ty, extra_bind=None):
         """Generate a block as a Rust expression `{ ... }` with value."""
@@ -1420,6 +1475,9 @@ class Gen:
         return f"vec![{', '.join(items)}]"
 
     def var_code(self, v: VarInfo):
+        pv = getattr(self, "ptr_vars", None)
+        if pv and id(v) in pv and not getattr(v, "cell", False):
+            return pv[id(v)][1]
         if v.kind == "global":
             return f"(*{getattr(v, 'rust_name', None) or rid(v.name)})"
         if getattr(v, "cell", False):
@@ -1428,6 +1486,9 @@ class Gen:
 
     def var_name(self, v: VarInfo):
         """The Rust variable itself (for a shared variable: its NVar handle)."""
+        pv = getattr(self, "ptr_vars", None)
+        if pv and id(v) in pv:
+            return pv[id(v)][1]
         return getattr(v, "rust_name", None) or rid(v.name)
 
     def smart_name(self, sc):
@@ -2654,6 +2715,8 @@ class Gen:
             return f"Channel::<{self.rty(e.inner_ty)}>::new({cap})"
         if name == "select":
             return self.gen_select(e)
+        if name == "catchPanic":
+            return f"catch_panic({self.lam(e, 0, None)})"
         if name == "repeat":
             lam = self.lam(e, 1, None)
             return f"{{ let mut __f = {lam}; for __i in 0..({self.gen(args[0].value)}) {{ __f(__i); }} }}"

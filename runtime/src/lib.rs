@@ -248,6 +248,7 @@ pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if conc::panics_deferred() { return; }   // reported where the task is awaited
+        if catching_panic(panic_text(info)) { return; }   // inside catchPanic { }: it becomes an Err
         if stdsys::capture_panic(panic_text(info)) { return; }   // a test is running: the runner reports it
         eprintln!("error: {}", panic_text(info));
     }));
@@ -607,4 +608,48 @@ pub unsafe fn cstr_arg(p: *const std::ffi::c_char) -> Str {
 pub fn str_to_c(s: &Str) -> *mut std::ffi::c_char { NCStr::new(s).0.into_raw() }
 pub unsafe fn free_c_string(p: *mut std::ffi::c_char) {
     if !p.is_null() { drop(unsafe { std::ffi::CString::from_raw(p) }) }
+}
+
+
+// ---------------------------------------------------------------- catchPanic { } and defer on panic
+
+thread_local! {
+    static CATCHING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAUGHT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn catching_panic(msg: String) -> bool {
+    if CATCHING.with(|c| c.get()) == 0 { return false; }
+    CAUGHT.with(|c| *c.borrow_mut() = Some(msg));
+    true
+}
+
+/// `catchPanic { ... }`: Ok(value), or Err(message) if the block stopped with an error.
+/// Destructors (deinit) and `defer` blocks run while the error travels out.
+pub fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, Str> {
+    CATCHING.with(|c| c.set(c.get() + 1));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CATCHING.with(|c| c.set(c.get() - 1));
+    match r {
+        Ok(v) => Ok(v),
+        Err(p) => {
+            let msg = CAUGHT.with(|c| c.borrow_mut().take()).unwrap_or_else(|| {
+                if let Some(s) = p.downcast_ref::<&str>() { s.to_string() }
+                else if let Some(s) = p.downcast_ref::<String>() { s.clone() } else { "unknown error".to_string() }
+            });
+            Err(Str::from(msg))
+        }
+    }
+}
+
+/// Runs a `defer` block when an error (panic) leaves its scope; normal exits run it inline.
+pub struct NDeferGuard<F: FnMut()>(pub Option<F>);
+impl<F: FnMut()> Drop for NDeferGuard<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(mut f) = self.0.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f()));
+            }
+        }
+    }
 }

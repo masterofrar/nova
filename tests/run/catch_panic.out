@@ -1,0 +1,10 @@
+closing file1
+Ok(10)
+closing file5
+Err(n is too big: 5)
+recovered from: n is too big: 5
+false
+still running, count=1
+[cleanup after 2]
+inner defer ran: [cleanup after 1]
+Err(broken)

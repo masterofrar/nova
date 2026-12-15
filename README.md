@@ -163,6 +163,16 @@ fun nextYear(s: String): Result<Int, String> {
 
 Ignoring a `Result` is a compile error.
 
+An error that stops the program (a failed `!!`, an index out of range, `panic(...)`) can be
+caught where you choose, as a `Result`:
+
+```kotlin
+val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 is out of range ...")
+println(r.errorOrNull())
+```
+
+While the error travels out, `deinit` and `defer` blocks run as usual.
+
 ### Classes and inheritance
 
 - Classes are final unless marked `open` or `abstract`. Methods are final unless marked
@@ -1035,7 +1045,6 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 
-- `defer` doesn't run when the program panics (`deinit` does).
 - Overriding properties that hold objects return a copy.
 - Anonymous objects keep copies of the local values they use, and a lambda stored outside
   a method can't use `this` (copy the values it needs into local `val`s).

@@ -55,7 +55,7 @@ class FunCtx:
         self.unsafe = fun is not None and "unsafe" in getattr(fun, "modifiers", set())
 
 
-BUILTIN_FUNS = {"println", "print", "readLine", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
+BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
                 "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "cpuCount",
@@ -5719,6 +5719,21 @@ class Checker:
             return ConcTy("Channel", inner)
         if name == "select":
             return self.check_select(e)
+        if name == "catchPanic":
+            # catchPanic { risky() } : Result<T, String> -- Err(message) if it stopped with an error
+            if nargs(1):
+                lam = args[0].value
+                if isinstance(lam, A.Lambda) and not lam.params:
+                    lam.implicit_it = False
+                    t = self.check_lambda(lam, [], None)
+                    lam.ty = t
+                    rt = t.ret if isinstance(t, FnTy) else ERROR
+                    if rt is NOTHING:
+                        rt = UNIT
+                    e.catch_ty = rt
+                    return ResultTy(rt, STRING)
+                self.err("catchPanic needs a block: catchPanic { ... }", e.loc)
+            return ERROR
         if name == "repeat":
             if nargs(2):
                 arg(0, INT)
