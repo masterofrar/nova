@@ -85,3 +85,6 @@ class Once() {
 @native fun assertClose(actual: Float, expected: Float, tolerance: Float = 0.000000001)
 @native fun assertFails(action: () -> Unit): String
 @native fun fail(message: String): Nothing
+
+/// How many worker threads the task pool has right now.
+@native("pool_threads") fun poolThreads(): Int

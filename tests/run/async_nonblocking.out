@@ -1,0 +1,10 @@
+sum = 3998000
+fast = true
+few threads = true
+channel = 210
+fib = 610
+caught = Err(boom)
+defer = 7, log = 101
+panicked = Err(bad), log = 100
+x7 8 7 2 8
+acc=10

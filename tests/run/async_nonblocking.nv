@@ -1,0 +1,99 @@
+// Async code gives its thread back while it waits: thousands of sleeping tasks share a few threads.
+
+async fun work(i: Int): Int {
+    delay(200)
+    return i * 2
+}
+
+async fun total(n: Int): Int {
+    val tasks = List<Task<Int>>()
+    for (i in 0 until n) { tasks.add(work(i)) }
+    var sum = 0
+    for (t in tasks) { sum += t.await }
+    return sum
+}
+
+async fun fib(n: Int): Int {
+    if (n < 2) { return n }
+    val a = fib(n - 1)
+    val b = fib(n - 2)
+    return a.await + b.await
+}
+
+async fun failing(): Int {
+    delay(5)
+    panic("boom")
+    return 1
+}
+
+async fun deferOnPanic(log: Shared<Int>): Int {
+    defer { log.lock() += 100 }
+    delay(5)
+    panic("bad")
+    return 0
+}
+
+async fun withDefer(log: Shared<Int>): Int {
+    defer { log.lock() += 100 }
+    delay(5)
+    log.lock() += 1
+    return 7
+}
+
+async fun seven(): Int { delay(2); return 7 }
+
+class Box(var v: Int)
+
+async fun mixes(sh: Shared<Int>): String {
+    sh.lock() += seven().await
+    val b = Box(1)
+    b.v += seven().await
+    var s = "x"
+    s += "${seven().await}"
+    val items = List<Int>()
+    items.add(seven().await)
+    var count = 0
+    val f = { count += 1 }
+    f()
+    sleep(10.ms)
+    f()
+    return "$s ${b.v} ${items[0]} $count ${sh.lock()}"
+}
+
+fun main() {
+    val t0 = Instant.now()
+    println("sum = ${total(2000).await}")
+    println("fast = ${t0.elapsed().inMillis() < 3000.0}")
+    val sleepers = List<Task<Unit>>()
+    for (i in 0 until 3000) { sleepers.add(async { delay(100) }) }
+    for (t in sleepers) { t.await }
+    println("few threads = ${poolThreads() <= cpuCount() + 4}")
+
+    val ch = Channel<Int>(4)
+    val prod = async {
+        for (i in 1..20) { ch.send(i) }
+        ch.close()
+    }
+    val cons = async {
+        var s = 0
+        for (x in ch) { s += x }
+        s
+    }
+    println("channel = ${cons.await}")
+    prod.await
+
+    println("fib = ${fib(15).await}")
+    println("caught = ${catchPanic { failing().await }}")
+    val log = Shared(0)
+    println("defer = ${withDefer(log).await}, log = ${log.lock()}")
+    val log2 = Shared(0)
+    println("panicked = ${catchPanic { deferOnPanic(log2).await }}, log = ${log2.lock()}")
+    println(mixes(Shared(1)).await)
+    val b = async {
+        var acc = 0
+        var i = 0
+        while (i < 5) { delay(1); acc += i; i += 1 }
+        "acc=$acc"
+    }
+    println(b.await)
+}

@@ -58,7 +58,7 @@ class FunCtx:
 BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Array", "flow", "emit", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
-                "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "cpuCount",
+                "floor", "ceil", "pow", "spawn", "async", "seq", "context", "taskScope", "parFor", "sleep", "delay", "cpuCount",
                 "Shared", "Channel", "AtomicInt", "select", "setOf", "mutableSetOf", "hashSetOf", "emptySet",
                 "mapOf", "mutableMapOf", "hashMapOf", "emptyMap", "Set", "with", "StringBuilder",
                 "compareBy", "compareByDescending", "Rc", "Weak", "SharedRw", "AtomicBool"}
@@ -5997,7 +5997,7 @@ class Checker:
             self.lam_arg_value(args[1].value, [INT], UNIT)
             self.pure_lambda(args[1].value, "parFor")
             return UNIT
-        if name == "sleep":
+        if name in ("sleep", "delay"):
             if nargs(1):
                 at = strip_ref(self.check_expr(args[0].value))
                 if isinstance(at, ClassTy) and getattr(at.info, "native", None) == "NDuration":

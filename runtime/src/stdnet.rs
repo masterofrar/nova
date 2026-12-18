@@ -28,7 +28,22 @@ impl NDns {
 
 // ---------------------------------------------------------------- TCP
 
-struct Conn { reader: Mutex<BufReader<TcpStream>>, writer: Mutex<TcpStream>, peer: String }
+struct Conn { reader: Mutex<BufReader<TcpStream>>, writer: Mutex<TcpStream>, peer: String, pending: Mutex<Vec<u8>>, raw: crate::conc::reactor::Raw }
+
+#[cfg(unix)]
+fn raw_of(s: &TcpStream) -> crate::conc::reactor::Raw { use std::os::fd::AsRawFd; s.as_raw_fd() }
+#[cfg(windows)]
+fn raw_of(s: &TcpStream) -> crate::conc::reactor::Raw { use std::os::windows::io::AsRawSocket; s.as_raw_socket() as usize }
+#[cfg(unix)]
+fn raw_listener(s: &TcpListener) -> crate::conc::reactor::Raw { use std::os::fd::AsRawFd; s.as_raw_fd() }
+#[cfg(windows)]
+fn raw_listener(s: &TcpListener) -> crate::conc::reactor::Raw { use std::os::windows::io::AsRawSocket; s.as_raw_socket() as usize }
+
+fn take_line(buf: &mut Vec<u8>) -> Option<Str> {
+    let i = buf.iter().position(|&b| b == b'\n')?;
+    let line: Vec<u8> = buf.drain(..=i).collect();
+    Some(s(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string()))
+}
 
 #[derive(Clone)]
 pub struct NTcpConnection(Arc<Conn>);
@@ -39,7 +54,13 @@ impl NTcpConnection {
     fn wrap(st: TcpStream) -> Result<NTcpConnection, Str> {
         let peer = st.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let w = st.try_clone().map_err(e2s)?;
-        Ok(NTcpConnection(Arc::new(Conn { reader: Mutex::new(BufReader::new(st)), writer: Mutex::new(w), peer })))
+        let raw = raw_of(&st);
+        Ok(NTcpConnection(Arc::new(Conn { reader: Mutex::new(BufReader::new(st)), writer: Mutex::new(w), peer,
+                                          pending: Mutex::new(Vec::new()), raw })))
+    }
+    /// connect() inside async code: the handshake runs on its own short-lived thread, not the pool.
+    pub async fn connect_async(host: Str, port: i64, timeout: Option<NDuration>) -> Result<NTcpConnection, Str> {
+        crate::conc::Task::spawn_thread(move || NTcpConnection::connect(host, port, timeout)).wait().await
     }
     pub fn connect(host: Str, port: i64, timeout: Option<NDuration>) -> Result<NTcpConnection, Str> {
         let addr = resolve(host.as_str(), port)?;
@@ -54,12 +75,69 @@ impl NTcpConnection {
         let _ = self.0.writer.lock().unwrap().set_write_timeout(d);
     }
     pub fn readLine(&self) -> Option<Str> {
+        let mut pend = self.0.pending.lock().unwrap();
+        if let Some(l) = take_line(&mut pend) { return Some(l); }
         let mut line = String::new();
-        match self.0.reader.lock().unwrap().read_line(&mut line) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(s(line.trim_end_matches(['\n', '\r']))),
+        let got = self.0.reader.lock().unwrap().read_line(&mut line);
+        let mut all = std::mem::take(&mut *pend);
+        all.extend_from_slice(line.as_bytes());
+        match got {
+            Ok(0) | Err(_) if all.is_empty() => None,
+            _ => Some(s(String::from_utf8_lossy(&all).trim_end_matches(['\n', '\r']).to_string())),
         }
     }
+
+    // ---- the same operations inside async code: they wait for the socket without holding a thread
+
+    async fn fill_async(&self) -> bool {
+        crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::READ).await;
+        let mut buf = vec![0u8; 16384];
+        let n = { let mut r = self.0.reader.lock().unwrap(); r.read(&mut buf).unwrap_or(0) };
+        if n == 0 { return false; }
+        self.0.pending.lock().unwrap().extend_from_slice(&buf[..n]);
+        true
+    }
+    pub async fn readLine_async(&self) -> Option<Str> {
+        loop {
+            {
+                let mut pend = self.0.pending.lock().unwrap();
+                if let Some(l) = take_line(&mut pend) { return Some(l); }
+                let has = !self.0.reader.lock().unwrap().buffer().is_empty();
+                if has {
+                    let mut r = self.0.reader.lock().unwrap();
+                    let b = r.buffer().to_vec();
+                    r.consume(b.len());
+                    pend.extend_from_slice(&b);
+                    continue;
+                }
+            }
+            if !self.fill_async().await {
+                let mut pend = self.0.pending.lock().unwrap();
+                if pend.is_empty() { return None; }
+                let rest = std::mem::take(&mut *pend);
+                return Some(s(String::from_utf8_lossy(&rest).trim_end_matches(['\n', '\r']).to_string()));
+            }
+        }
+    }
+    pub async fn read_async(&self, max: i64) -> Vec<u8> {
+        {
+            let mut pend = self.0.pending.lock().unwrap();
+            if !pend.is_empty() {
+                let n = (max.max(1) as usize).min(pend.len());
+                return pend.drain(..n).collect();
+            }
+        }
+        if self.0.reader.lock().unwrap().buffer().is_empty() {
+            crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::READ).await;
+        }
+        self.read(max)
+    }
+    pub async fn writeBytes_async(&self, b: &Vec<u8>) -> Result<(), Str> {
+        crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::WRITE).await;
+        self.writeBytes(b)
+    }
+    pub async fn write_async(&self, text: Str) -> Result<(), Str> { self.writeBytes_async(&text.as_str().as_bytes().to_vec()).await }
+    pub async fn writeLine_async(&self, text: Str) -> Result<(), Str> { self.write_async(s(format!("{}\n", text.as_str()))).await }
     pub fn read(&self, max: i64) -> Vec<u8> {
         let mut buf = vec![0u8; max.clamp(1, 1 << 24) as usize];
         match self.0.reader.lock().unwrap().read(&mut buf) { Ok(n) => { buf.truncate(n); buf } Err(_) => vec![] }
@@ -91,6 +169,20 @@ impl NTcpListener {
     }
     pub fn localPort(&self) -> i64 { self.1 }
     pub fn accept(&self) -> Result<NTcpConnection, Str> { NTcpConnection::wrap(self.0.accept().map_err(e2s)?.0) }
+    /// accept() inside async code.
+    pub async fn accept_async(&self) -> Result<NTcpConnection, Str> {
+        loop {
+            crate::conc::reactor::ready(raw_listener(&self.0), crate::conc::reactor::READ).await;
+            let _ = self.0.set_nonblocking(true);
+            let r = self.0.accept();
+            let _ = self.0.set_nonblocking(false);
+            match r {
+                Ok((st, _)) => { let _ = st.set_nonblocking(false); return NTcpConnection::wrap(st); }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e2s(e)),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- UDP

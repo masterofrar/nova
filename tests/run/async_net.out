@@ -1,0 +1,3 @@
+clients ok = 200
+lines = 600
+pool small = true

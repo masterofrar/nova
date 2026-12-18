@@ -685,11 +685,25 @@ pub fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, Str> {
     }
 }
 
+thread_local! {
+    /// Set while an async task that panicked is being dropped, so its defer blocks still run.
+    pub static DROPPING_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A raw pointer a defer guard may carry into async code (it only runs on the owning task).
+pub struct NSendPtr<T: ?Sized>(pub *mut T);
+unsafe impl<T: ?Sized> Send for NSendPtr<T> {}
+unsafe impl<T: ?Sized> Sync for NSendPtr<T> {}
+impl<T: ?Sized> NSendPtr<T> {
+    #[inline] pub fn get(&self) -> *mut T { self.0 }
+    #[inline] pub fn c(p: *const T) -> Self { NSendPtr(p as *mut T) }
+}
+
 /// Runs a `defer` block when an error (panic) leaves its scope; normal exits run it inline.
 pub struct NDeferGuard<F: FnMut()>(pub Option<F>);
 impl<F: FnMut()> Drop for NDeferGuard<F> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if std::thread::panicking() || DROPPING_FAILED.with(|c| c.get()) {
             if let Some(mut f) = self.0.take() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f()));
             }

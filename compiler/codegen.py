@@ -88,6 +88,11 @@ def fmt_float(v):
     return r + "_f64"
 
 
+ASYNC_IO = {"NTcpConnection": ("readLine", "read", "write", "writeLine", "writeBytes"),
+            "NTcpListener": ("accept",)}
+ASYNC_STATIC = {("NTcpConnection", "connect")}
+
+
 class Ctx:
     """Code generation context for one function body."""
 
@@ -97,6 +102,7 @@ class Ctx:
         self.ret = ret
         self.ctor = ctor
         self.tmp = 0
+        self.async_ = False               # directly inside async code: waits give the thread back
 
 
 BOUNDS = "Clone + Show + Send + Sync + 'static"
@@ -864,14 +870,17 @@ class Gen:
         entry = f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None
         name = "main" if entry else self.fname(f)      # under `nova test` the program's main is an ordinary function
         if "async" in f.modifiers and f.name != "main":
+            # async fun: a Rust future on Nova's executor; waiting inside it gives the thread back
             self.emit(self.marker(d.loc))
-            self.emit(f"fn {name}__body{g}({ps}){r} {{")
-            self.gen_body(f, Ctx(ret=f.ret), indent=1)
+            plain = ", ".join(f"{rid(p.name)}: {self.rty(p.ty, 'storage' if not isinstance(p.ty, FnTy) else 'param')}" for p in f.params)
+            self.emit(f"async fn {name}__body{g}({plain}){r} {{")
+            ctx = Ctx(ret=f.ret)
+            ctx.async_ = True
+            self.gen_body(f, ctx, indent=1)
             self.emit("}")
             args = ", ".join(rid(p.name) for p in f.params)
-            plain = ", ".join(f"{rid(p.name)}: {self.rty(p.ty, 'storage' if not isinstance(p.ty, FnTy) else 'param')}" for p in f.params)
             self.emit(f"pub fn {name}{g}({plain}) -> Task<{self.rty(f.ret)}> {{")
-            self.emit(f"    Task::spawn_async(move || {name}__body({args}))")
+            self.emit(f"    Task::spawn_future({name}__body({args}))")
             self.emit("}")
             return
         self.emit(self.marker(d.loc))
@@ -1040,18 +1049,21 @@ class Gen:
             if isinstance(v.ty, RefTy) and not getattr(v, "cell", False):
                 # a borrowed parameter: point at what it borrows, and hand the block a reference again
                 m = v.ty.mut
-                self.emit(f"{pad}let {p} = &raw {'mut' if m else 'const'} *{self.var_name(v)};")
-                ptrs[k] = (p, f"(&{'mut ' if m else ''}*{p})")
+                self.emit((f"{pad}let {p} = NSendPtr(&raw mut *{self.var_name(v)});" if m else f"{pad}let {p} = NSendPtr::c(&raw const *{self.var_name(v)});"))
+                ptrs[k] = (p, f"(&{'mut ' if m else ''}*{p}.get())")
                 continue
             mut = k in writes and not getattr(v, "cell", False)
-            self.emit(f"{pad}let {p} = &raw {'mut' if mut else 'const'} {self.var_name(v)};")
-            ptrs[k] = (p, f"(*{p})")
+            self.emit((f"{pad}let {p} = NSendPtr(&raw mut {self.var_name(v)});" if mut else f"{pad}let {p} = NSendPtr::c(&raw const {self.var_name(v)});"))
+            ptrs[k] = (p, f"(*{p}.get())")
         saved = getattr(self, "ptr_vars", None)
+        saved_async = getattr(self.ctx, "async_", False)
         self.ptr_vars = ptrs
+        self.ctx.async_ = False          # the guard runs inside Drop, which can't wait asynchronously
         try:
             body = self.block_expr(s.body, None)
         finally:
             self.ptr_vars = saved
+            self.ctx.async_ = saved_async
         self.emit(f"{pad}let {self.tmp('dg')} = NDeferGuard(Some(move || unsafe {{ {body}; }}));")
 
     def block_expr(self, b, value_ty, extra_bind=None):
@@ -1259,6 +1271,12 @@ class Gen:
         elif s.iter_kind == "string":
             it = f"({self.place(s.iterable)}).as_str().chars().collect::<Vec<char>>()"
         elif s.iter_kind == "channel":
+            if getattr(self.ctx, "async_", False) and not s.index_var:
+                # for (x in ch) in async code: receive without holding the thread
+                self.emit(f"{pad}{lbl}while let Some({var}) = ({self.place(s.iterable)}).recv_async().await {{")
+                self.gen_block_stmts(s.body, indent + 1)
+                self.emit(f"{pad}}}")
+                return
             it = f"({self.place(s.iterable)}).iter()"
         elif s.iter_kind == "sequence":
             it = f"({self.place(s.iterable)}).iter()"
@@ -1675,6 +1693,8 @@ class Gen:
                 return code if mode == "place" else f"&({code})"
             return self.read(code, e.ty if e.ty is not None else f.ty, mode)
         if k == "await":
+            if getattr(self.ctx, "async_", False):
+                return f"({self.place(e.obj)}).wait().await"
             return f"({self.gen(e.obj)}).await_()"
         if k == "static_val":
             v = e.static_var
@@ -2243,14 +2263,22 @@ class Gen:
         return self.g_Binary(b, "value")
 
     # ------------------------------------------------------------ lambdas
-    def g_Lambda(self, e, mode, by_ref=None, move=False):
+    def g_Lambda(self, e, mode, by_ref=None, move=False, as_async=False):
+        saved = getattr(self.ctx, "async_", False)
+        self.ctx.async_ = as_async
+        try:
+            return self.g_Lambda_async_wrap(e, mode, by_ref, move, as_async)
+        finally:
+            self.ctx.async_ = saved
+
+    def g_Lambda_async_wrap(self, e, mode, by_ref=None, move=False, as_async=False):
         self.defer_frames.append({"kind": "fn", "label": None, "items": []})
         try:
-            return self.g_Lambda_inner(e, mode, by_ref, move)
+            return self.g_Lambda_inner(e, mode, by_ref, move, as_async)
         finally:
             self.defer_frames.pop()
 
-    def g_Lambda_inner(self, e, mode, by_ref=None, move=False):
+    def g_Lambda_inner(self, e, mode, by_ref=None, move=False, as_async=False):
         """by_ref: list of bools; param i is received as &T (list helpers)."""
         ps = []
         binds = []
@@ -2285,6 +2313,8 @@ class Gen:
         body = self.block_expr(e.body, ret if ret not in (UNIT, None) else None,
                                extra_bind=" ".join(binds) if binds else None)
         kw = "move " if (move or stored) else ""
+        if as_async:
+            return f"(async move {body})"
         code = f"({kw}|{', '.join(ps)}|{r} {body})"
         if stored:
             code = self.nfn(FnTy(list(e.param_tys), ret), code)
@@ -2541,7 +2571,10 @@ class Gen:
         if k == "static_call":
             f = e.fun
             if getattr(f, "native", None) is not None:
-                return f"{f.static_of.native}::{f.native or f.name}{self.native_fish(f, e)}({self.gen_args(e.resolved)})"
+                nm = f.native or f.name
+                if getattr(self.ctx, "async_", False) and (f.static_of.native, nm) in ASYNC_STATIC:
+                    return f"{f.static_of.native}::{nm}_async({self.gen_args(e.resolved)}).await"
+                return f"{f.static_of.native}::{nm}{self.native_fish(f, e)}({self.gen_args(e.resolved)})"
             return f"{f.static_of.name}::{rid(f.name)}({self.gen_args(e.resolved)})"
         if k == "ctor" and getattr(e.cls, "native", None):
             return f"{e.cls.native}::new({self.gen_args(e.resolved)})"
@@ -2570,6 +2603,10 @@ class Gen:
             name = m.native or m.name
             if getattr(e.callee, "safe", False):
                 return self.safe_call(e, lambda recv: f"{recv}.{name}({self.gen_args(e.resolved)})")
+            owner_native = getattr(m.owner, "native", None) if m.owner is not None else None
+            if getattr(self.ctx, "async_", False) and name in ASYNC_IO.get(owner_native, ()):
+                # socket I/O inside async code: wait for readiness without holding a thread
+                return f"({self.place(e.recv)}).{name}_async({self.gen_args(e.resolved)}).await"
             return f"({self.place(e.recv)}).{name}({self.gen_args(e.resolved)})"
         if k == "method":
             m = e.fun
@@ -2767,14 +2804,22 @@ class Gen:
         if name in ("spawn", "async"):
             lam = e.args[0].value
             clones = " ".join(f"let {rid(v.name)} = {self.var_code(v)}.clone();" for v in lam.captures if is_cheap(v.ty))
-            fn = "spawn_thread" if name == "spawn" else "spawn_async"
-            code = f"Task::{fn}({self.g_Lambda(lam, 'value', None, move=True)})"
+            if name == "async":
+                # async { }: an async block on the executor
+                closure = self.g_Lambda(lam, 'value', None, move=True, as_async=True)
+                code = f"Task::spawn_future({closure})"
+            else:
+                code = f"Task::spawn_thread({self.g_Lambda(lam, 'value', None, move=True)})"
             return f"{{ {clones} {code} }}" if clones else code
         if name == "taskScope":
             return f"task_scope({self.g_Lambda(e.args[0].value, 'value')})"
         if name == "parFor":
             return f"par_for({self.gen(args[0].value)}, {self.lam(e, 1, None)})"
-        if name == "sleep":
+        if name in ("sleep", "delay"):
+            if getattr(self.ctx, "async_", False):
+                if getattr(e, "sleep_duration", False):
+                    return f"delay_async(({self.gen(args[0].value)}).std().as_millis() as i64).await"
+                return f"delay_async({self.gen(args[0].value)}).await"
             if getattr(e, "sleep_duration", False):
                 return f"::std::thread::sleep(({self.gen(args[0].value)}).std())"
             return f"sleep_ms({self.gen(args[0].value)})"
@@ -3294,12 +3339,18 @@ class Gen:
                     return f"{r}.set({self.coerce(a(0), args[0].value.ty, bt.inner)})"
             if bt.kind == "Channel":
                 if name == "send":
+                    if getattr(self.ctx, "async_", False):
+                        return f"{r}.send_async({self.coerce(a(0), args[0].value.ty, bt.inner)}).await"
                     return f"{r}.send({self.coerce(a(0), args[0].value.ty, bt.inner)})"
+                if name == "receive" and getattr(self.ctx, "async_", False):
+                    return f"{r}.recv_async().await"
                 m = {"receive": "receive", "tryReceive": "try_receive", "close": "close", "isClosed": "is_closed"}
                 if name in m:
                     return f"{r}.{m[name]}()"
             if bt.kind in ("Thread", "Task"):
                 if name in ("join", "await"):
+                    if getattr(self.ctx, "async_", False):
+                        return f"({self.place(e.recv)}).wait().await"
                     return f"({self.gen(e.recv)}).await_()"
                 if name == "isDone":
                     return f"{r}.is_done()"

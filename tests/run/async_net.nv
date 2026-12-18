@@ -1,0 +1,50 @@
+// Async sockets: hundreds of connections served by a few pool threads.
+
+import std.net
+
+async fun serve(conn: TcpConnection): Int {
+    var n = 0
+    while (true) {
+        val line = conn.readLine() ?: break
+        conn.writeLine("echo: $line")!!
+        n += 1
+    }
+    conn.close()
+    return n
+}
+
+async fun server(l: TcpListener, clients: Int): Int {
+    val handlers = List<Task<Int>>()
+    for (i in 0 until clients) {
+        val c = l.accept()!!
+        handlers.add(serve(c))
+    }
+    var total = 0
+    for (h in handlers) { total += h.await }
+    return total
+}
+
+async fun client(port: Int, id: Int): String {
+    val c = TcpConnection.connect("127.0.0.1", port)!!
+    var last = ""
+    for (k in 0 until 3) {
+        c.writeLine("c$id-$k")!!
+        last = c.readLine() ?: ""
+    }
+    c.close()
+    return last
+}
+
+fun main() {
+    val l = TcpListener.bind("127.0.0.1", 0)!!
+    val port = l.localPort
+    val n = 200
+    val srv = server(l, n)
+    val cs = List<Task<String>>()
+    for (i in 0 until n) { cs.add(client(port, i)) }
+    var ok = 0
+    for (i in 0 until n) { if (cs[i].await == "echo: c$i-2") { ok += 1 } }
+    println("clients ok = $ok")
+    println("lines = ${srv.await}")
+    println("pool small = ${poolThreads() <= cpuCount() + 4}")
+}
