@@ -103,10 +103,10 @@
       "patterns": [
         { "name": "keyword.control.nova", "match": "\\b(if|else|when|while|for|do|in|return|break|continue|is|as|until|downTo|step|select|defer|yield|yieldAll)\\b" },
         { "name": "storage.modifier.nova", "match": "\\b(open|abstract|override|data|sealed|private|protected|internal|public|mut|ref|operator|async|companion|object|init|get|set|value|infix|const|constructor|out|consume|unsafe|extern|deinit|context|expect|actual|lateinit|inner|by)\\b" },
-        { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import|typealias|extend)\\b" },
+        { "name": "storage.type.nova", "match": "\\b(fun|val|var|class|interface|enum|union|import|typealias|extend|type)\\b" },
         { "name": "constant.language.nova", "match": "\\b(true|false|null)\\b" },
         { "name": "variable.language.nova", "match": "\\b(this|super|it|field)\\b" },
-        { "name": "keyword.other.concurrency.nova", "match": "\\b(spawn|taskScope|parFor|await)\\b" }
+        { "name": "keyword.other.concurrency.nova", "match": "\\b(spawn|taskScope|parFor|await|delay)\\b" }
       ]
     },
     "types": {

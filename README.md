@@ -23,8 +23,10 @@ fun main() {
 **Status: prototype, Stages 1 to 6 done (language, safety, concurrency, compile time, standard
 library, platforms).** Programs can span many files (modules), and the language closes the main
 gaps with Kotlin, Rust, C++ and C#: closures that share variables, pattern matching, delegation,
-slices and borrowing classes, variance, fixed-size arrays, user code generators (`@macro`), a
-task-pool scheduler with flows, panic recovery, inline assembly and arena allocation. The core language works, including C#/Java-style
+slices and borrowing classes, variance (also for interfaces and open classes), associated
+types, const generics, fixed-size arrays, user code generators (`@macro`), a task-pool scheduler
+whose async tasks don't hold threads while they wait, flows, panic recovery, inline assembly and
+arena allocation. The core language works, including C#/Java-style
 inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C interop),
 concurrency (threads, channels, parallel loops, async/await), and reflection and compile-time
 features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, tagged templates,
@@ -64,7 +66,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.7.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.8.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
@@ -396,7 +398,17 @@ class Outer(val base: Int) {
         fun total(): Int = base + n
     }
 }
-val a = Outer(10).Adder(5)                  // a.total() == 15
+val o = Outer(10)
+val a = o.Adder(5)                          // a.total() == 15
+
+class Account(var balance: Int) {
+    inner class Teller {                    // changes the outer object: borrows it with `mut ref`
+        mut fun deposit(n: Int) { balance += n }
+    }
+}
+var acc = Account(100)
+var t = acc.Teller()
+t.deposit(50)                               // acc.balance == 150
 
 enum class Op {
     PLUS { override fun apply(a: Int, b: Int): Int = a + b },
@@ -421,6 +433,11 @@ fun firstNegative(xs: List<Int>): Int {
 }
 ```
 
+An inner object borrows its outer object rather than copying it, so it always sees the
+outer object as it is. Like any borrow, it can't outlive the outer object, and the outer object
+can't be changed by others while the inner one is in use. An inner class that changes the
+outer object holds a `mut ref` to it, so it can't be copied.
+
 ### Generics: variance and fixed-size arrays
 
 A `List<Circle>` can be used where a `List<Shape>` is expected (owned or lent with `ref`).
@@ -436,6 +453,23 @@ Nova checks the promise: an `out T` can't be a method parameter or a `var`, and 
 can't be returned. A `mut ref List<Circle>` is never a `mut ref List<Shape>`: the function
 could put a Square into it.
 
+Interfaces and open classes convert too. Nova wraps the value in a small adapter that converts
+what comes out (`out`) and what goes in (`in`), and calls on the adapter still reach the original
+object's own methods:
+
+```kotlin
+interface Source<out T> { mut fun next(): T }
+interface Sink<in T> { fun put(x: T) }
+
+val cats: Source<Cat> = CatShelter()
+val animals: Source<Animal> = cats         // reads Cats as Animals
+val printer: Sink<Animal> = Printer()
+val catSink: Sink<Cat> = printer            // anything that takes Animals takes Cats
+```
+
+The adapter converts `T`, `T?`, `List<T>` and `ref T` in method signatures. An open class also
+needs `val` properties, since the adapter keeps a converted copy of its data.
+
 `Array<T, N>` holds exactly N values inline, without a heap allocation (Rust's `[T; N]`).
 It reads like a list, can be changed element by element, and can be lent as a `Slice<T>`:
 
@@ -445,6 +479,50 @@ var squares = Array(N) { i -> i * i }     // [0, 1, 4, 9, 16]
 val corners: Array<Int, 4> = [4, 3, 2, 1]
 squares[0] = 100
 total(ref squares)                        // fun total(xs: Slice<Int>)
+```
+
+### Associated types
+
+An interface can leave a type for each implementation to choose, as in Rust and Swift:
+
+```kotlin
+interface Container {
+    type Item
+    fun get(i: Int): Item
+    fun size(): Int
+}
+
+class IntBag(val items: List<Int>) : Container {
+    type Item = Int
+    override fun get(i: Int): Int = items[i]
+    override fun size(): Int = items.size
+}
+
+fun <C : Container> first(c: ref C): C.Item = c.get(0)   // C.Item: whatever C chose
+fun total(c: ref Container<Item = Int>): Int { ... }     // any Container of Ints
+
+first(ref IntBag([3, 4]))                                 // 3
+```
+
+An associated type can have a bound (`type Key : Comparable`), an interface that extends one
+passes it on, and `IntBag.Item` names the chosen type directly.
+
+### Const generic parameters
+
+A type parameter can be a number known at compile time:
+
+```kotlin
+fun <const N: Int> sum(a: ref Array<Int, N>): Int { ... }     // any array size
+fun <const N: Int> squares(): Array<Int, N> = Array(N) { i -> i * i }
+
+class Matrix<const R: Int, const C: Int>(val cells: Array<Float, R>) {
+    fun size(): Int = R * C                                     // N, R, C are values too
+}
+
+val a: Array<Int, 3> = [1, 2, 3]
+sum(ref a)                             // N = 3, worked out from the array
+val sq: Array<Int, 4> = squares()      // N = 4, from the declared type
+val m = Matrix<2, 3>([1.0, 2.0])
 ```
 
 ### Ownership and borrowing
@@ -739,6 +817,31 @@ val total = taskScope {                       // every task inside finishes befo
 
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
 `.await` or channel wait. The scope then raises the first real error.
+
+Async code gives its thread back whenever it waits. Inside an `async fun` or `async { }` block,
+`.await`, `sleep`/`delay`, channel `send`/`receive`, `for (x in channel)` and the TCP calls
+(`connect`, `accept`, `readLine`, `read`, `write`, `writeLine`, `writeBytes`) suspend the task
+and free its thread. A timer thread and an I/O watcher (`poll` on Linux and macOS, `WSAPoll` on
+Windows) resume the task when it can continue. So 10,000 sleeping tasks, or hundreds of open
+connections, run on the few pool threads:
+
+```kotlin
+async fun handle(conn: TcpConnection): Int {
+    var n = 0
+    while (true) {
+        val line = conn.readLine() ?: break       // waits without holding a thread
+        conn.writeLine("echo: $line")!!
+        n += 1
+    }
+    return n
+}
+
+async fun server(l: TcpListener) {
+    while (true) { handle(l.accept()!!) }        // one task per connection
+}
+```
+
+The same calls in ordinary (non-async) code, and inside lambdas, block as usual.
 
 ### Flows
 
@@ -1169,29 +1272,29 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
 | 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
-| 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; List covariance and `out`/`in`; `Array<T, N>`; `@macro` code generators; task pool and `Flow`; `asm` operands; `Arena<T>` | **done** |
+| 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | VS Code extension (errors, hover, go to definition, outline, standard-library completion, snippets, run/build/test) | **started** |
 | | `nova new/fmt`, a package manager, a language server for other IDEs | planned |
 
 ### Known limits of the prototype
 
-- `async` tasks share a pool of worker threads (one per CPU); a thread waiting in `.await`
-  runs other tasks meanwhile, so 100,000 small tasks are fine. A task that sleeps or waits for
-  I/O still holds its thread while waiting (the pool adds threads so nothing deadlocks); an
-  event-driven I/O scheduler (epoll/kqueue/IOCP) is planned behind the same syntax.
-  `spawn { }` always starts a real thread.
+- `async` tasks share a pool of worker threads (one per CPU) and give their thread back while
+  they wait. Waiting inside a lambda, in `select`, in `Shared.lock()` or in file and HTTP calls
+  still holds the thread (the pool adds threads so nothing deadlocks). `spawn { }` always starts
+  a real thread.
 - Only top-level functions can be `async`, and they can't take `ref` parameters.
 - `select` works on channels only.
 
 - Overriding properties that hold objects return a copy.
 - Anonymous objects keep copies of the local values they use, and a lambda stored outside
   a method can't use `this` (copy the values it needs into local `val`s).
-- `out`/`in` conversions work for final classes and `List`; on interfaces and open classes the
-  rules are checked but values aren't converted. There are no associated types or const generic
-  parameters other than the size of `Array<T, N>`.
-- An `inner` class object holds a copy of the outer object, taken when it is created (objects
-  are values in Nova).
+- `out`/`in` adapters convert `T`, `T?`, `List<T>` and `ref T` in method signatures. A method
+  that uses T another way (in a lambda type, say) rules the conversion out, and Nova says why.
+  `in` on a final class isn't convertible (its data would have to be converted backwards).
+- Const generic parameters are `Int`s used as sizes and values. Arithmetic on them in types
+  (`Array<Int, N + 1>`) isn't supported, as in Rust.
+- An inner class of a generic class isn't supported yet.
 - A plain `return` inside a lambda works in `forEach`/`forEachIndexed` statements, where it
   leaves the enclosing function as in Kotlin. In other lambdas the last expression is the result;
   to leave early, write `return@name value`, where `name` is the function the lambda was passed

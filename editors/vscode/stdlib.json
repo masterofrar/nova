@@ -4232,10 +4232,6 @@
    "sig": "fun <T> flowOf(vararg items: T): Flow<T>"
   },
   {
-   "name": "delay",
-   "sig": "fun delay(ms: Int)"
-  },
-  {
    "name": "sequenceOf",
    "sig": "fun <T> sequenceOf(vararg items: T): Sequence<T>"
   },
@@ -4278,6 +4274,10 @@
   {
    "name": "fail",
    "sig": "fun fail(message: String): Nothing"
+  },
+  {
+   "name": "poolThreads",
+   "sig": "fun poolThreads(): Int"
   },
   {
    "name": "sql",

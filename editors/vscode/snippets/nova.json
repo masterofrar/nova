@@ -386,5 +386,40 @@
       "var ${1:nodes} = Arena<${2:Node}>()",
       "val ${3:id} = $1.add(${4:$2()})"
     ]
+  },
+  "Interface with associated type": {
+    "prefix": "itype",
+    "body": [
+      "interface ${1:Container} {",
+      "    type ${2:Item}",
+      "    fun ${3:get}(i: Int): $2",
+      "}"
+    ],
+    "description": "An interface with an associated type"
+  },
+  "Const generic function": {
+    "prefix": "constfun",
+    "body": [
+      "fun <const ${1:N}: Int> ${2:name}(a: ref Array<${3:Int}, $1>): ${4:Int} {",
+      "    $0",
+      "}"
+    ],
+    "description": "A function with a const generic parameter"
+  },
+  "Async TCP server": {
+    "prefix": "asyncserver",
+    "body": [
+      "async fun handle(conn: TcpConnection) {",
+      "    while (true) {",
+      "        val line = conn.readLine() ?: break",
+      "        conn.writeLine(line)!!",
+      "    }",
+      "}",
+      "",
+      "async fun serve(l: TcpListener) {",
+      "    while (true) { handle(l.accept()!!) }",
+      "}"
+    ],
+    "description": "Async TCP server: one task per connection, no thread held while waiting"
   }
 }
