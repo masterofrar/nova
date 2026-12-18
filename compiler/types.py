@@ -37,6 +37,24 @@ NOTHING = Prim("Nothing")
 NULL = Prim("Nothing?")   # type of the `null` literal
 ERROR = Prim("<error>")
 SBUILDER = Prim("StringBuilder")
+CONST_INT = Prim("const Int")    # the "bound" of a const type parameter: `<const N: Int>`
+
+
+class ConstVal(Ty):
+    """A number used as a type argument: the 3 in Matrix<3, 3>."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def key(self):
+        return ("constval", self.n)
+
+    def __str__(self):
+        return str(self.n)
+
+
+def is_const_tvar(t):
+    return isinstance(t, TVar) and t.bound is CONST_INT
 ANY = Prim("Any")
 PRIMS = {"Int": INT, "Float": FLOAT, "Bool": BOOL, "Boolean": BOOL, "Char": CHAR,
          "String": STRING, "Unit": UNIT, "Nothing": NOTHING, "Double": FLOAT, "Long": INT,

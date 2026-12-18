@@ -231,6 +231,8 @@ class Gen:
             return f"Result<{self.rty(t.ok)}, {self.rty(t.err)}>"
         if isinstance(t, TVar):
             return t.name
+        if isinstance(t, ConstVal):
+            return str(t.n)
         if isinstance(t, FnTy):
             ps = ", ".join(self.rty(p) for p in t.params)
             r = "" if t.ret in (UNIT, None, NOTHING, ERROR) else f" -> {self.rty(t.ret)}"
@@ -334,6 +336,12 @@ class Gen:
         self.emit()
 
     # ------------------------------------------------------------ classes
+    def gp_decl(self, tv):
+        """One generic parameter declaration: `T: Clone + ...` or `const N: usize`."""
+        if tv.bound is CONST_INT:
+            return f"const {tv.name}: usize"
+        return f"{tv.name}: {self.bound_of(tv)}"
+
     def bound_of(self, tv):
         """Rust bounds for a Nova type parameter."""
         extra = ""
@@ -357,7 +365,7 @@ class Gen:
         if not info.tparams:
             return ""
         if bounds:
-            return "<" + ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in info.tparams) + ">"
+            return "<" + ", ".join(self.gp_decl(tv) for tv in info.tparams) + ">"
         return "<" + ", ".join(tv.name for tv in info.tparams) + ">"
 
     def fields_in_order(self, info):
@@ -542,14 +550,17 @@ class Gen:
         if any(a[0] == "repr" for a in getattr(info.decl, "annotations", [])):
             self.emit("#[repr(C)]")
         self.emit(f"#[derive({derives})]")
-        self.emit(f"pub struct {name}{self.gparams(info, False)} {{")
+        sg = self.gparams(info, False)
+        if info.tparams and any(tv.bound is CONST_INT for tv in info.tparams) and not getattr(info, "view", False):
+            sg = "<" + ", ".join(f"const {tv.name}: usize" if tv.bound is CONST_INT else tv.name for tv in info.tparams) + ">"
+        self.emit(f"pub struct {name}{sg} {{")
         if info.base:
             self.emit(f"    pub __base: {self.rty_unboxed(info.base_ty)},")
         for f in self.fields_in_order(info):
             self.emit(f"    pub {rid(f.name)}: {self.view_ty(info, f.ty)},")
         if self.needs_phantom(info):
             # a type parameter no property mentions (e.g. `class Judge<in T>`): mark it used
-            self.emit(f"    pub __ph: ::std::marker::PhantomData<fn() -> ({''.join(tv.name + ', ' for tv in info.tparams)})>,")
+            self.emit(f"    pub __ph: ::std::marker::PhantomData<fn() -> ({''.join(tv.name + ', ' for tv in info.tparams if tv.bound is not CONST_INT)})>,")
         self.emit("}")
         # trait for open/abstract classes
         if info.polymorphic:
@@ -564,7 +575,7 @@ class Gen:
             if not info.polymorphic:
                 # overrides too: an inherent method avoids ambiguity when two interfaces share a name
                 own = [tv for tv in m.type_params if tv.name not in info.tvars]
-                gen = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in own) or None
+                gen = ", ".join(self.gp_decl(tv) for tv in own) or None
                 kw = "mut self" if m.is_consume else ("&mut self" if m.is_mut else "&self")
                 g, ps, r = self.method_sig(m, kw, generic=gen)
                 self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
@@ -593,7 +604,7 @@ class Gen:
                 if m.is_abstract:
                     continue
                 tp = f"this: &mut S" if m.is_mut else "this: &S"
-                gen = ", ".join([f"{tv.name}: {self.bound_of(tv)}" for tv in info.tparams] +
+                gen = ", ".join([self.gp_decl(tv) for tv in info.tparams] +
                                 [f"S: {self.trait_name(info)}{self.own_targs(info)} + ?Sized"])
                 g, ps, r = self.method_sig(m, None, this_param=tp, generic=gen)
                 self.emit(f"pub fn {name}__{m.name}{g}({ps}){r} {{")
@@ -767,7 +778,7 @@ class Gen:
                 slots.append((i, v))
             else:
                 src[tv.name] = dst[tv.name] = TVar(f"__P{i}")
-                gens.append(f"__P{i}: {self.bound_of(tv)}")
+                gens.append(f"const __P{i}: usize" if tv.bound is CONST_INT else f"__P{i}: {self.bound_of(tv)}")
         idx = {tv.name: i for i, tv in enumerate(info.tparams)}
         return var, src, dst, gens, slots, idx
 
@@ -812,7 +823,7 @@ class Gen:
         used = list(f.ty for f in self.fields_in_order(info))
         if info.base is not None:
             used.append(info.base_ty)
-        return any(not any(self.c.mentions(t, tv.name) for t in used) for tv in info.tparams)
+        return any(not any(self.c.mentions(t, tv.name) for t in used) for tv in info.tparams if tv.bound is not CONST_INT)
 
     def gen_variance_adapter(self, info):
         """`Source<Cat>` used as `Source<Animal>`: a wrapper that implements Source<Animal> by calling
@@ -1018,7 +1029,7 @@ class Gen:
         d = f.decl
         generic = None
         if f.type_params:
-            generic = ", ".join(f"{tv.name}: {self.bound_of(tv)}" for tv in f.type_params)
+            generic = ", ".join(self.gp_decl(tv) for tv in f.type_params)
         if f.receiver is not None:
             rt = strip_ref(f.receiver)
             this_p = f"this: &mut {self.rty(rt)}" if f.is_mut else f"this: &{self.rty(rt)}"
@@ -1762,6 +1773,8 @@ class Gen:
         k = getattr(e, "kind", None)
         if k == "delegated":
             return self.gen(e.call)
+        if k == "const_param":
+            return f"({e.name} as i64)"
         if k == "object_value":
             return self.obj_value(e.obj_info)
         if k == "var" and getattr(e.var, "fn_closure", None):

@@ -1,0 +1,3 @@
+// expect: can't be written as a list of values
+fun <const N: Int> f(): Array<Int, N> = [1, 2]
+fun main() {}

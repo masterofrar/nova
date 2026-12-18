@@ -1,0 +1,53 @@
+// Const generic parameters: <const N: Int>
+
+fun <const N: Int> sum(a: ref Array<Int, N>): Int {
+    var s = 0
+    for (x in a) { s += x }
+    return s
+}
+
+fun <const N: Int> size(a: ref Array<Float, N>): Int = N
+
+fun <const N: Int> squares(): Array<Int, N> = Array(N) { i -> i * i }
+
+class Matrix<const R: Int, const C: Int>(val cells: Array<Float, R>) {
+    fun rows(): Int = R
+    fun cols(): Int = C
+    fun describe(): String = "${R}x${C}"
+}
+
+const val SIZE = 3
+
+class Ring<T, const N: Int>(var items: Array<T, N>) {
+    fun capacity(): Int = N
+    fun at(i: Int): T = items[i % N].copy()
+}
+
+fun main() {
+    val a: Array<Int, 4> = [1, 2, 3, 4]
+    println(sum(ref a))
+    val b: Array<Int, 2> = [10, 20]
+    println(sum(ref b))
+    val f: Array<Float, 3> = [1.0, 2.0, 3.0]
+    println(size(ref f))
+    val sq = squares<5>()
+    println(sq)
+    val sq3: Array<Int, 3> = squares()
+    println(sq3)
+    val m = Matrix<2, SIZE>([1.0, 2.0])
+    println(m.describe())
+    println(m.rows() * m.cols())
+    val r = Ring(["a", "b", "c"])
+    println("${r.capacity()} ${r.at(4)}")
+    more()
+}
+
+fun <const R: Int, const C: Int> cells(m: ref Matrix<R, C>): Int = R * C
+
+fun more() {
+    val m = Matrix<4, 5>([1.0, 2.0, 3.0, 4.0])
+    println(cells(ref m))
+    var buf = Array(SIZE) { i -> i + 1 }
+    buf[0] = 7
+    println(sum(ref buf))
+}

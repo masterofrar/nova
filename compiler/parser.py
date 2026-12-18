@@ -389,11 +389,20 @@ class Parser:
                 if (t.kind == "IDENT" and t.value == "out") or t.is_kw("in"):
                     if self.peek(1).kind == "IDENT":
                         var = self.next().value      # `out T`: produced only; `in T`: consumed only
+                const_tok = None
+                if t.is_kw("const") or (t.kind == "IDENT" and t.value == "const" and self.peek(1).kind == "IDENT"):
+                    const_tok = self.next()           # `const N: Int`: a number known at compile time
                 name = self.expect_ident("a type parameter").value
                 if var:
                     self.last_variance[name] = var
                 bound = None
-                if self.accept_sym(":"):
+                if const_tok is not None:
+                    self.expect_sym(":")
+                    it = self.parse_type()
+                    if it.name != "Int":
+                        self.error("a const type parameter is an Int: <const N: Int>", const_tok)
+                    bound = A.TypeRef(const_tok.loc, "#const")
+                elif self.accept_sym(":"):
                     bound = self.parse_type()
                 params.append((name, bound))
                 if not self.accept_sym(","):
@@ -1134,6 +1143,8 @@ class Parser:
                     return j + 1 < len(self.toks) and self.toks[j + 1].is_sym("(")
             elif t.kind in ("IDENT",) or t.is_sym(",") or t.is_sym("?"):
                 pass
+            elif depth > 0 and t.kind == "INT":
+                pass                      # squares<5>(): a const type argument
             elif depth > 0 and t.is_sym(".") and j + 1 < len(self.toks) and self.toks[j + 1].kind == "IDENT" \
                     and self.toks[j + 1].value[:1].isupper():
                 pass                      # C.Item, Outer.Inner

@@ -1260,6 +1260,10 @@ class Checker:
             if tr.nullable:
                 t = nullable(t)
             return RefTy(t, tr.ref == "mut") if tr.ref and not isinstance(t, RefTy) else t
+        if tr.name == "#const":
+            return CONST_INT
+        if tr.name.startswith("#"):
+            return ConstVal(int(tr.name[1:]))
         if tr.name == "(fn)":
             t = FnTy([self.resolve_type(p, tvars) for p in tr.fn_params], self.resolve_type(tr.fn_ret, tvars))
         elif tr.name in tvars:
@@ -1276,14 +1280,18 @@ class Checker:
                 n = None
                 if sz.startswith("#"):
                     n = int(sz[1:])
+                elif sz in tvars and is_const_tvar(tvars[sz]):
+                    n = sz                    # Array<T, N> with a const type parameter N
                 elif isinstance(self.const_values.get(sz), int):
                     n = self.const_values[sz]
-                if n is None or n < 0:
+                if n is None or (isinstance(n, int) and n < 0):
                     self.err(f"the size of an Array must be a whole number or a `const val`, not {sz}", tr.loc)
                     n = 0
                 t = ArrayTy(elem, n)
             if tr.nullable:
                 t = nullable(t)
+            if tr.ref:
+                t = RefTy(t, tr.ref == "mut")
             return t
         elif tr.name == "Slice":
             if len(tr.args) != 1:
@@ -1368,6 +1376,13 @@ class Checker:
                 t = ClassTy(info, getattr(tr, "resolved_args", None) or [self.resolve_type(a, tvars) for a in tr.args])
                 smap = {tv.name: a for tv, a in zip(info.tparams, t.args)}
                 for tv, a in zip(info.tparams, t.args):
+                    if tv.bound is CONST_INT:
+                        if not (isinstance(a, ConstVal) or is_const_tvar(a) or a is ERROR):
+                            self.err(f"{tv.name} of '{info.name}' is a number (const), not a type: e.g. {info.name}<3>", tr.loc)
+                        continue
+                    if isinstance(a, ConstVal) or is_const_tvar(a):
+                        self.err(f"{tv.name} of '{info.name}' is a type, not a number", tr.loc)
+                        continue
                     if tv.bound is not None:
                         # checked after all members are declared (a class may get compareTo later)
                         if self.pending_bounds is not None:
@@ -1378,6 +1393,8 @@ class Checker:
             t = EnumTy(self.enums[tr.name])
         elif tr.name in self.unions:
             t = UnionTy(self.unions[tr.name])
+        elif isinstance(self.const_values.get(tr.name), int) and not tr.args:
+            t = ConstVal(self.const_values[tr.name])     # Matrix<SIZE, SIZE> with `const val SIZE = 3`
         else:
             self.err(f"unknown type '{tr.name}'", tr.loc)
             t = ERROR
@@ -1723,6 +1740,8 @@ class Checker:
         t = strip_ref(t)
         if bound is None or t is ERROR or bound is ERROR:
             return True
+        if bound is CONST_INT:
+            return isinstance(t, ConstVal) or is_const_tvar(t)
         if isinstance(t, TVar):
             b = t.bound
             if b is bound or b == bound:
@@ -3956,6 +3975,10 @@ class Checker:
         if e.name in self.funs:
             self.err(f"'{e.name}' is a function; call it with () or refer to it with ::{e.name}", e.loc)
             return ERROR
+        ctv = self.cur_tvars().get(e.name)
+        if ctv is not None and is_const_tvar(ctv):
+            e.kind = "const_param"         # `<const N: Int>`: N is also a value
+            return INT
         lo = getattr(self, "local_outer", None)
         if lo and e.name in lo[1]:
             self.err(f"local function '{lo[0]}' can't use '{e.name}' from the enclosing function; pass it as a parameter",
@@ -4028,11 +4051,31 @@ class Checker:
         if isinstance(et, NullableTy):
             et = et.inner
         if isinstance(et, ArrayTy):
+            scope_tv = self.cur_tvars()
+
+            def foreign(t):
+                return isinstance(t, TVar) and t.name not in scope_tv or \
+                    (isinstance(t, (ListTy, NullableTy)) and foreign(getattr(t, "elem", getattr(t, "inner", None))))
+            if foreign(et.elem) or (isinstance(et.n, str) and not is_const_tvar(scope_tv.get(et.n))):
+                # a callee's Array<T, N>: the values decide T and N
+                lt = self.x_ListLit(e, None, stmt)
+                if isinstance(lt, ListTy):
+                    e.elem_ty = lt.elem
+                    return ArrayTy(lt.elem, len(e.items))
+                return lt
             # val a: Array<Int, 3> = [1, 2, 3]
             for it in e.items:
                 self.check_expr(it, et.elem)
                 self.expect_assignable(it, et.elem)
-            if len(e.items) != et.n:
+            if isinstance(et.n, str):
+                if is_const_tvar(self.cur_tvars().get(et.n)):
+                    self.err(f"an Array<{et.elem}, {et.n}> can't be written as a list of values; "
+                             f"make it with Array({et.n}) {{ i -> ... }}", e.loc)
+                else:
+                    # a callee's Array<T, N>: this literal decides N
+                    e.elem_ty = et.elem
+                    return ArrayTy(et.elem, len(e.items))
+            elif len(e.items) != et.n:
                 self.err(f"an Array<{et.elem}, {et.n}> needs exactly {et.n} values, not {len(e.items)}", e.loc,
                          hint=f"or make it with Array({et.n}) {{ i -> ... }}")
             e.elem_ty = et.elem
@@ -5719,6 +5762,9 @@ class Checker:
         for ta, tv in zip(e.type_args, f.type_params):
             subst[tv.name] = self.rt(ta)
         self.check_args(e.args, f.params, e.loc, f"'{f.name}'", subst)
+        if expected is not None and any(tv.name not in subst for tv in f.type_params):
+            # squares(): Array<Int, N> where an Array<Int, 3> is expected
+            self.unify(self.fun_ret(f, e.loc), strip_ref(expected), subst)
         self.fill_assoc(f.decl, subst)
         e.resolved = self.resolve_args(e.args, f.params, subst)
         e.subst = subst
@@ -5748,6 +5794,12 @@ class Checker:
             return t
         if isinstance(t, TVar):
             return s.get(t.name, t)
+        if isinstance(t, ArrayTy):
+            n = t.n
+            if isinstance(n, str) and n in s:
+                v = s[n]
+                n = v.n if isinstance(v, ConstVal) else (v.name if isinstance(v, TVar) else n)
+            return ArrayTy(self.subst(t.elem, s), n)
         if isinstance(t, ListTy):
             return type(t)(self.subst(t.elem, s))
         if isinstance(t, MapTy):
@@ -5779,6 +5831,9 @@ class Checker:
             self.unify(pt.inner, strip_ref(at), s)
             return
         at = strip_ref(at)
+        if isinstance(pt, ArrayTy) and isinstance(at, ArrayTy) and isinstance(pt.n, str) and pt.n not in s:
+            # Array<Int, N> given an Array<Int, 4>: N = 4
+            s[pt.n] = ConstVal(at.n) if isinstance(at.n, int) else TVar(at.n, CONST_INT)
         if isinstance(pt, ListTy) and isinstance(at, ListTy):
             self.unify(pt.elem, at.elem, s)
         elif isinstance(pt, MapTy) and isinstance(at, MapTy):
@@ -5873,7 +5928,7 @@ class Checker:
                     self.expect_assignable(va.value, self.subst(p.ty.elem, subst))
                 continue
             pt = self.subst(p.ty, subst)
-            exp = pt if not self.has_tvar(pt) else (pt if isinstance(pt, FnTy) else None)
+            exp = pt if not self.has_tvar(pt) else (pt if isinstance(pt, (FnTy, ArrayTy)) else None)
             if isinstance(exp, FnTy) and self.has_tvar(exp):
                 exp = FnTy([self.subst(x, subst) for x in exp.params], None if self.has_tvar(exp.ret) else exp.ret)
             if isinstance(pt, RefTy):
@@ -6455,7 +6510,9 @@ class Checker:
                     n = sz.value
                 elif isinstance(sz, A.Name) and isinstance(self.const_values.get(sz.name), int):
                     n = self.const_values[sz.name]
-                if n is None or n < 0:
+                elif isinstance(sz, A.Name) and is_const_tvar(self.cur_tvars().get(sz.name)):
+                    n = sz.name               # Array(N) { ... } with a const type parameter
+                if n is None or (isinstance(n, int) and n < 0):
                     self.err("an Array's size must be a whole number or a `const val`; for a size known only "
                              "while running, use List(n) { ... }", sz.loc)
                     n = 0

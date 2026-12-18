@@ -1,0 +1,5 @@
+// expect: is a number (const), not a type
+class Matrix<const R: Int>(val x: Int)
+fun main() {
+    val m: Matrix<Int> = Matrix(1)
+}
