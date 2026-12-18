@@ -459,19 +459,109 @@ class Checker:
                     self.err(f"'{name}' is declared `in`, so it can't be the return type of '{m.name}'", m.decl.loc)
 
     def variance_ok(self, src, dst):
-        """src -> dst for the same generic class, using its `out`/`in` declarations."""
+        """src -> dst for the same generic class, using its `out`/`in` declarations.
+        Final classes convert their data (`out` only); interfaces and open classes are wrapped in an
+        adapter that converts what goes in and out of every method."""
         info = src.info
         var = getattr(info.decl, "variance", None) or {}
-        if not var or info.polymorphic or info.is_interface or len(src.args) != len(dst.args):
+        if not var or len(src.args) != len(dst.args):
             return False
+        poly = info.polymorphic or info.is_interface
         for tv, a, b in zip(info.tparams, src.args, dst.args):
             if a.key() == b.key():
                 continue
             v = var.get(tv.name)
             if v == "out" and self.assignable(a, b):
                 continue
-            return False                  # `in` conversions would need adapters: not supported
+            if v == "in" and poly and self.assignable(b, a):
+                continue
+            return False          # `in` on a final class: its data can't be converted backwards
+        if poly and self.adapt_problem(info):
+            self.variance_hint = self.adapt_problem(info)
+            return False
         return True
+
+    def adapter_traits(self, info):
+        """Every trait an adapter for `info` must implement: (class or interface, its type
+        parameters mapped to types over info's own type parameters)."""
+        out, seen = [], set()
+
+        def add(j, sub):
+            if j.name in seen:
+                return
+            seen.add(j.name)
+            out.append((j, sub))
+            supers = ([j.base_ty] if j.base is not None and j.base.polymorphic else []) + list(getattr(j, "iface_tys", []))
+            for st in supers:
+                st2 = self.subst(st, sub)
+                if isinstance(st2, ClassTy):
+                    add(st2.info, {tv.name: a for tv, a in zip(st2.info.tparams, st2.args)})
+        add(info, {tv.name: tv for tv in info.tparams})
+        return out
+
+    def adapter_methods(self, j):
+        if j.is_interface:
+            return list(j.methods.values())
+        return [m for m in j.methods.values() if not m.is_override and m.name != "toString"]
+
+    def adapt_problem(self, info):
+        """Why an adapter can't be made for this interface/open class (or None)."""
+        if hasattr(info, "_adapt_problem"):
+            return info._adapt_problem
+        var = getattr(info.decl, "variance", None) or {}
+        variant = {n: v for n, v in var.items() if v in ("in", "out")}
+
+        def ok(t, pos):
+            """pos: 'ret' (handed out) or 'param' (taken in)."""
+            if not any(self.mentions(t, n) for n in variant):
+                return True
+            if isinstance(t, TVar):
+                return (variant[t.name] == "out") == (pos == "ret")
+            if isinstance(t, NullableTy):
+                return ok(t.inner, pos)
+            if type(t) is ListTy:
+                return ok(t.elem, pos)
+            if isinstance(t, RefTy) and pos == "param" and not t.mut:
+                return ok(t.inner, pos)
+            return False
+
+        problem = None
+        for j, sub in self.adapter_traits(info):
+            if getattr(j, "view", False):
+                problem = f"{j.name} holds borrows"
+                break
+            for m in self.adapter_methods(j):
+                if m.type_params and any(tv.name not in j.tvars for tv in m.type_params):
+                    if any(self.mentions(self.subst(p.ty, sub), n) for p in m.params for n in variant):
+                        problem = f"generic method '{m.name}' uses a converted type parameter"
+                        break
+                for p in m.params:
+                    if not ok(self.subst(p.ty, sub), "param"):
+                        problem = f"'{m.name}' takes a {self.subst(p.ty, sub)}"
+                        break
+                if problem:
+                    break
+                ret = self.subst(self.fun_ret(m, None), sub)
+                if ret is not None and not ok(ret, "ret"):
+                    problem = f"'{m.name}' returns a {ret}"
+                    break
+            if problem:
+                break
+            if not j.is_interface:
+                for f in j.fields.values():
+                    if not f.stored or f.ty is None:
+                        continue
+                    if f.mutable and f.visibility != "private":
+                        problem = f"{j.name} has a public `var` property '{f.name}'"
+                        break
+                    ft = self.subst(f.ty, sub)
+                    if any(self.mentions(ft, n) for n, v in variant.items() if v == "in") or not ok(ft, "ret"):
+                        problem = f"{j.name}'s property '{f.name}' is a {ft}"
+                        break
+            if problem:
+                break
+        info._adapt_problem = problem
+        return problem
 
     # ---------------------------------------------------------------- classes that hold borrows
 
@@ -3027,7 +3117,8 @@ class Checker:
             if not src.info.is_subclass_of(dst.info):
                 return False
             if dst.info.tparams:
-                return [a.key() for a in self.view(src, dst.info).args] == [a.key() for a in dst.args]
+                v = self.view(src, dst.info)
+                return [a.key() for a in v.args] == [a.key() for a in dst.args] or self.variance_ok(v, dst)
             return True
         if isinstance(dst, UnionTy):
             if any(self.assignable(src, m) and not isinstance(src, NullableTy) for m in dst.info.members):
@@ -3051,10 +3142,15 @@ class Checker:
         return False
 
     def expect_assignable(self, e, dst):
+        self.variance_hint = None
         if not self.assignable(e.ty, dst):
             src = e.ty
             hint = None
-            if isinstance(src, RefTy) and not isinstance(dst, RefTy):
+            if self.variance_hint:
+                hint = (f"{strip_ref(dst)} can't stand in for {strip_ref(src)} here: {self.variance_hint} "
+                        f"(an `out`/`in` conversion converts only T, T?, List<T> and ref T in methods, "
+                        f"and needs `val` properties)")
+            elif isinstance(src, RefTy) and not isinstance(dst, RefTy):
                 hint = "this value is borrowed; make an owned copy with `.copy()`"
             elif src is INT and dst is FLOAT:
                 hint = "convert it with `.toFloat()`"

@@ -1,0 +1,117 @@
+// `out` / `in` conversions for interfaces and open classes: the value is wrapped in an adapter.
+open class Animal(val name: String) { open fun sound(): String = "..." }
+class Cat(name: String) : Animal(name) { override fun sound(): String = "meow" }
+
+interface Source<out T> {
+    mut fun next(): T
+    fun peekAll(): List<T>
+    fun maybe(): T?
+}
+
+interface Sink<in T> {
+    fun put(x: T)
+    fun putAll(xs: List<T>)
+}
+
+class CatSource : Source<Cat> {
+    var n = 0
+    override mut fun next(): Cat { n += 1; return Cat("cat$n") }
+    override fun peekAll(): List<Cat> = listOf(Cat("a"), Cat("b"))
+    override fun maybe(): Cat? = null
+}
+
+class Printer : Sink<Animal> {
+    override fun put(x: Animal) { println("put ${x.name} says ${x.sound()}") }
+    override fun putAll(xs: List<Animal>) { for (x in xs) put(x.copy()) }
+}
+
+fun drain(s: Source<Animal>) {
+    println(s.next().sound())
+    println(s.peekAll().size)
+    println(s.maybe() == null)
+}
+
+fun feed(s: Sink<Cat>) {
+    s.put(Cat("tom"))
+    s.putAll(listOf(Cat("x"), Cat("y")))
+}
+
+fun main() {
+    val cs: Source<Cat> = CatSource()
+    drain(cs.copy())
+    val src: Source<Animal> = cs
+    println(src.next().name)
+    println(src is CatSource)
+    val p: Sink<Animal> = Printer()
+    feed(p.copy())
+    val sinks: Sink<Cat> = p
+    sinks.put(Cat("z"))
+    more()
+    openClasses()
+    superInterfaces()
+}
+
+fun peek(s: ref Source<Animal>): String = s.maybe()?.name ?: "none"
+
+fun more() {
+    val cs = CatSource()
+    println(peek(ref cs))
+    val list: List<Source<Animal>> = listOf(CatSource(), CatSource())
+    println(list.size)
+}
+
+
+open class Holder<out T>(val item: T, val label: String) {
+    open fun get(): T = item.copy()
+    open fun describe(): String = "holder $label"
+    fun all(): List<T> = listOf(item.copy())
+}
+
+class LoudHolder(c: Cat) : Holder<Cat>(c, "loud") {
+    override fun describe(): String = "LOUD ${item.name}"
+}
+
+open class Judge<in T> {
+    open fun judge(x: T): String = "ok"
+}
+
+class CatJudge : Judge<Animal>() {
+    override fun judge(x: Animal): String = "${x.name}: ${x.sound()}"
+}
+
+fun show2(h: Holder<Animal>) {
+    println("${h.describe()} / ${h.get().sound()} / ${h.item.name} / ${h.label} / ${h.all().size}")
+}
+
+fun openClasses() {
+    show2(Holder(Cat("tom"), "plain"))
+    show2(LoudHolder(Cat("felix")))
+    val h: Holder<Animal> = LoudHolder(Cat("x"))
+    println(h is LoudHolder)
+    val j: Judge<Cat> = CatJudge()
+    println(j.judge(Cat("kit")))
+}
+
+
+interface Source2<out T> { fun get(): T }
+interface Named { fun title(): String }
+interface Stream<out T> : Source2<T>, Named { fun many(): List<T> }
+
+class Cats : Stream<Cat> {
+    override fun get(): Cat = Cat("g")
+    override fun title(): String = "cats"
+    override fun many(): List<Cat> = listOf(Cat("a"), Cat("b"))
+}
+
+fun use2(s: Stream<Animal>) {
+    println("${s.title()} ${s.get().name} ${s.many().size}")
+    val src: Source2<Animal> = s
+    println(src.get().name)
+}
+
+fun superInterfaces() {
+    use2(Cats())
+    val st: Stream<Cat> = Cats()
+    use2(st.copy())
+    println(st)
+}

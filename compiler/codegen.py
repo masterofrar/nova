@@ -489,6 +489,7 @@ class Gen:
             self.emit("}")
         self.emit(f"impl{self.gparams(info)} Clone for ::std::boxed::Box<dyn {tn}{ta}> {{ fn clone(&self) -> Self {{ self.__clone_{tn}() }} }}")
         self.gen_box_forwarding(info)
+        self.gen_variance_adapter(info)
         self.emit()
 
     def gen_class(self, info: ClassInfo):
@@ -546,6 +547,9 @@ class Gen:
             self.emit(f"    pub __base: {self.rty_unboxed(info.base_ty)},")
         for f in self.fields_in_order(info):
             self.emit(f"    pub {rid(f.name)}: {self.view_ty(info, f.ty)},")
+        if self.needs_phantom(info):
+            # a type parameter no property mentions (e.g. `class Judge<in T>`): mark it used
+            self.emit(f"    pub __ph: ::std::marker::PhantomData<fn() -> ({''.join(tv.name + ', ' for tv in info.tparams)})>,")
         self.emit("}")
         # trait for open/abstract classes
         if info.polymorphic:
@@ -611,6 +615,8 @@ class Gen:
         # interface impls
         for itf in info.all_interfaces():
             self.gen_iface_impl(info, itf)
+        if info.polymorphic:
+            self.gen_variance_adapter(info)
         self.emit()
 
     def gen_class_trait(self, info):
@@ -746,6 +752,163 @@ class Gen:
             body = f'"{getattr(info.decl, "short", name)}".to_string()'
         self.emit(f"impl{self.gparams(info)} Show for {name}{self.gparams(info, False)} {{ fn show(&self) -> String {{ {body} }} }}")
 
+    # ---- `out`/`in` conversions for interfaces and open classes: an adapter object
+
+    def adapter_plan(self, info):
+        var = getattr(info.decl, "variance", None) or {}
+        if not info.tparams or not any(v in ("in", "out") for v in var.values()) or self.c.adapt_problem(info):
+            return None
+        src, dst, gens, slots = {}, {}, [], []
+        for i, tv in enumerate(info.tparams):
+            v = var.get(tv.name)
+            if v in ("in", "out"):
+                src[tv.name], dst[tv.name] = TVar(f"__S{i}"), TVar(f"__D{i}")
+                gens += [f"__S{i}: {self.bound_of(tv)}", f"__D{i}: {self.bound_of(tv)}"]
+                slots.append((i, v))
+            else:
+                src[tv.name] = dst[tv.name] = TVar(f"__P{i}")
+                gens.append(f"__P{i}: {self.bound_of(tv)}")
+        idx = {tv.name: i for i, tv in enumerate(info.tparams)}
+        return var, src, dst, gens, slots, idx
+
+    def adapt_conv(self, code, t, fwd, plan, pre):
+        """Convert a value of type t (over the class's own type parameters) from the wrapped
+        object's types to the adapter's (fwd) or back."""
+        var, _src, _dst, _g, _s, idx = plan
+        if not any(self.c.mentions(t, n) for n, v in var.items() if v in ("in", "out")):
+            return code
+        if isinstance(t, TVar):
+            return f"({pre}__{'o' if fwd else 'i'}{idx[t.name]})({code})"
+        if isinstance(t, NullableTy):
+            return f"({code}).map(|__v| {self.adapt_conv('__v', t.inner, fwd, plan, pre)})"
+        if isinstance(t, ListTy):
+            return f"({code}).into_iter().map(|__v| {self.adapt_conv('__v', t.elem, fwd, plan, pre)}).collect::<Vec<_>>()"
+        if isinstance(t, RefTy):
+            return f"&{self.adapt_conv(f'(*{code}).clone()', t.inner, fwd, plan, pre)}"
+        raise AssertionError(f"adapter can't convert {t}")
+
+    def adapt_copy(self, j, src_expr, sub, plan):
+        """A copy of class j's data with its converted type arguments (`out` properties converted)."""
+        var = plan[0]
+        variant = [n for n, v in var.items() if v in ("in", "out")]
+        parts = []
+        if j.base is not None:
+            bt = self.c.subst(j.base_ty, sub)
+            if any(self.c.mentions(bt, n) for n in variant):
+                bsub = {tv.name: a for tv, a in zip(bt.info.tparams, bt.args)}
+                parts.append(f"__base: {self.adapt_copy(bt.info, f'{src_expr}.__base', bsub, plan)}")
+            else:
+                parts.append(f"__base: {src_expr}.__base.clone()")
+        for f in self.fields_in_order(j):
+            ft = self.c.subst(f.ty, sub)
+            parts.append(f"{rid(f.name)}: {self.adapt_conv(f'{src_expr}.{rid(f.name)}.clone()', ft, True, plan, '')}")
+        if self.needs_phantom(j):
+            parts.append("__ph: ::std::marker::PhantomData")
+        return f"{j.name} {{ {', '.join(parts)} }}"
+
+    def needs_phantom(self, info):
+        if not info.tparams or getattr(info, "view", False):
+            return False
+        used = list(f.ty for f in self.fields_in_order(info))
+        if info.base is not None:
+            used.append(info.base_ty)
+        return any(not any(self.c.mentions(t, tv.name) for t in used) for tv in info.tparams)
+
+    def gen_variance_adapter(self, info):
+        """`Source<Cat>` used as `Source<Animal>`: a wrapper that implements Source<Animal> by calling
+        the wrapped object and converting results (`out`) and arguments (`in`)."""
+        plan = self.adapter_plan(info)
+        if plan is None:
+            return
+        var, src, dst, gens, slots, idx = plan
+        an = f"{info.name}__Adapt"
+        g = "<" + ", ".join(gens) + ">"
+        names = "<" + ", ".join(x.split(":")[0] for x in gens) + ">"
+        tn = self.trait_name(info)
+        src_args = "<" + ", ".join(src[tv.name].name for tv in info.tparams) + ">"
+        dst_args = "<" + ", ".join(dst[tv.name].name for tv in info.tparams) + ">"
+        fns = []
+        for i, v in slots:
+            if v == "out":
+                fns.append((f"__o{i}", f"__S{i}", f"__D{i}"))
+            else:
+                fns.append((f"__i{i}", f"__D{i}", f"__S{i}"))
+        self.emit("#[derive(Clone)]")
+        self.emit(f"pub struct {an}{g} {{")
+        self.emit(f"    pub __inner: ::std::boxed::Box<dyn {tn}{src_args}>,")
+        for n, a, b in fns:
+            self.emit(f"    pub {n}: ::std::sync::Arc<dyn Fn({a}) -> {b} + Send + Sync>,")
+        if not info.is_interface:
+            self.emit(f"    pub __d: {info.name}{dst_args},")
+        self.emit("}")
+        self.emit(f"impl{g} {an}{names} {{")
+        ps = ", ".join(f"{n}: impl Fn({a}) -> {b} + Send + Sync + 'static" for n, a, b in fns)
+        self.emit(f"    pub fn __new(__inner: ::std::boxed::Box<dyn {tn}{src_args}>, {ps}) -> Self {{")
+        for n, a, b in fns:
+            self.emit(f"        let {n}: ::std::sync::Arc<dyn Fn({a}) -> {b} + Send + Sync> = ::std::sync::Arc::new({n});")
+        fields = ["__inner"] + [n for n, _a, _b in fns]
+        if not info.is_interface:
+            self.emit(f"        let __d = {self.adapt_copy(info, f'__inner.__{info.name}()', {tv.name: tv for tv in info.tparams}, plan)};")
+            fields.append("__d")
+        self.emit(f"        {an} {{ {', '.join(fields)} }}")
+        self.emit("    }")
+        self.emit("}")
+        dst_sub_of = lambda sub: {k: self.c.subst(v, dst) for k, v in sub.items()}
+        for j, sub in self.c.adapter_traits(info):
+            jt = ClassTy(j, [self.c.subst(sub[tv.name], dst) for tv in j.tparams])
+            jref = self.trait_ref(jt)
+            self.emit(f"impl{g} {jref} for {an}{names} {{")
+            cl = j.name if j.is_interface else j.name
+            self.emit(f"    fn __clone_{cl}(&self) -> ::std::boxed::Box<dyn {jref}> {{ ::std::boxed::Box::new(self.clone()) }}")
+            if not j.is_interface:
+                path, c = "self.__d", info
+                while c is not j:
+                    path += ".__base"
+                    c = c.base
+                data = self.rty_unboxed(jt)
+                self.emit(f"    fn __{j.name}(&self) -> &{data} {{ &{path} }}")
+                self.emit(f"    fn __{j.name}_mut(&mut self) -> &mut {data} {{ &mut {path} }}")
+            for m in self.c.adapter_methods(j):
+                gsig, ps2, r = self.method_sig(m, "&mut self" if m.is_mut else "&self", subst=dst_sub_of(sub), decl_only=True)
+                args = []
+                for p in m.params:
+                    pt = self.c.subst(p.ty, sub)
+                    args.append(self.adapt_conv(rid(p.name), pt, False, plan, "self."))
+                call = f"self.__inner.{rid(m.name)}({', '.join(args)})"
+                ret = self.c.subst(self.c.fun_ret(m, None), sub)
+                if ret not in (UNIT, None, ERROR):
+                    call = self.adapt_conv(call, ret, True, plan, "self.")
+                self.emit(f"    fn {rid(m.name)}{gsig}({ps2}){r} {{ {call} }}")
+            self.emit("}")
+        self.emit(f"impl{g} Show for {an}{names} {{ fn show(&self) -> String {{ self.__inner.show() }} }}")
+        self.emit(f"impl{g} NovaObj for {an}{names} {{")
+        self.emit("    fn __any(&self) -> &dyn std::any::Any { self.__inner.__any() }")
+        self.emit("    fn __any_mut(&mut self) -> &mut dyn std::any::Any { self.__inner.__any_mut() }")
+        for q in self.downcast_targets():
+            self.emit(f"    fn __as_{q.name}(&self) -> Option<&dyn {self.trait_name(q)}> {{ self.__inner.__as_{q.name}() }}")
+        self.emit("}")
+
+    def adapt_value(self, code, src, dst):
+        """Wrap a Box<dyn I<A>> as a Box<dyn I<B>> (I has `out`/`in` type parameters)."""
+        info = src.info
+        plan = self.adapter_plan(info)
+        var = plan[0]
+        targs = []
+        fns = []
+        for tv, a, b in zip(info.tparams, src.args, dst.args):
+            v = var.get(tv.name)
+            if v in ("in", "out"):
+                targs += [self.rty(a), self.rty(b)]
+                if v == "out":
+                    fns.append(f"|__e: {self.rty(a)}| -> {self.rty(b)} {{ {self.coerce('__e', a, b)} }}")
+                else:
+                    fns.append(f"|__e: {self.rty(b)}| -> {self.rty(a)} {{ {self.coerce('__e', b, a)} }}")
+            else:
+                targs.append(self.rty(a))
+        an = f"{info.name}__Adapt::<{', '.join(targs)}>"
+        return (f"(::std::boxed::Box::new({an}::__new({code}, {', '.join(fns)})) "
+                f"as ::std::boxed::Box<dyn {self.trait_ref(dst)}>)")
+
     def gen_upcast(self, info):
         """`class Box<out T>`: Box<Circle> -> Box<Shape> by converting the T-typed properties."""
         var = getattr(info.decl, "variance", None) or {}
@@ -769,6 +932,8 @@ class Gen:
                     code = f"{code}.into_iter().map(&__f{i}).collect()"
             inits.append(f"{rid(f.name)}: {code}")
         self.emit(f"    pub fn __upcast<{gens}>(self, {fns}) -> {info.name}<{targs}> {{")
+        if self.needs_phantom(info):
+            inits.append("__ph: ::std::marker::PhantomData")
         self.emit(f"        {info.name} {{ {', '.join(inits)} }}")
         self.emit("    }")
 
@@ -810,6 +975,8 @@ class Gen:
                 self.emit(f"        let mut {local}: {self.rty(f.ty)} = {code};")
                 self.ctx.ctor_fields[m.name] = local
                 inits.append(f"{rid(f.name)}: {local}")
+        if self.needs_phantom(info):
+            inits.append("__ph: ::std::marker::PhantomData")
         self.emit(f"        let mut __s = {name} {{ {', '.join(inits)} }};")
         has_init = any(isinstance(m, A.InitBlock) for m in d.members)
         if has_init:
@@ -1421,6 +1588,16 @@ class Gen:
                     and not isinstance(dst.inner, SliceTy) and src.inner.elem.key() != dst.inner.elem.key():
                 conv = self.coerce("__e.clone()", src.inner.elem, dst.inner.elem)
                 return f"&(({code}).iter().map(|__e| {conv}).collect::<Vec<_>>())"
+            si_, di_ = strip_ref(src), dst.inner
+            if not dst.mut and isinstance(si_, ClassTy) and isinstance(di_, ClassTy) and di_.info.polymorphic \
+                    and di_.info.tparams and (si_.info is di_.info or si_.info.is_subclass_of(di_.info)):
+                v = self.c.view(si_, di_.info) if si_.info is not di_.info else si_
+                if [a.key() for a in v.args] != [a.key() for a in di_.args]:
+                    # a converted copy, lent for the call (`out`/`in` adapter)
+                    own = f"({code}).clone()" if isinstance(src, RefTy) else code
+                    if isinstance(src, RefTy) and si_.info.polymorphic:
+                        own = f"({code}).__clone_{si_.info.name}()"
+                    return f"&*{self.coerce(own, si_, di_)}"
             return code
         if isinstance(dst, NullableTy):
             if src is NULL:
@@ -1433,6 +1610,13 @@ class Gen:
             return f"Some({self.coerce(code, src, dst.inner)})"
         if isinstance(dst, ClassTy) and isinstance(src, ClassTy):
             di, si = dst.info, src.info
+            if di is not si and di.polymorphic and di.tparams and si.is_subclass_of(di):
+                v = self.c.view(src, di)
+                if [a.key() for a in v.args] != [a.key() for a in dst.args]:
+                    return self.coerce(self.coerce(code, src, v), v, dst)
+            if di is si and di.polymorphic and [a.key() for a in src.args] != [a.key() for a in dst.args] \
+                    and self.adapter_plan(di) is not None:
+                return self.adapt_value(code, src, dst)
             if di is si:
                 if [a.key() for a in src.args] != [a.key() for a in dst.args] and getattr(di.decl, "variance", None):
                     fs = ", ".join(f"|__e| {self.coerce('__e', a, b)}"
@@ -2482,8 +2666,25 @@ class Gen:
                 out.append(self.arg_code(a, pt, dyn_fn))
         return ", ".join(out)
 
+    def needs_adapter(self, st, dt):
+        """Does lending st as dt need an `out`/`in` conversion?"""
+        st = strip_ref(st)
+        if not (isinstance(st, ClassTy) and isinstance(dt, ClassTy) and dt.info.polymorphic and dt.info.tparams):
+            return False
+        if st.info is not dt.info and not st.info.is_subclass_of(dt.info):
+            return False
+        v = self.c.view(st, dt.info) if st.info is not dt.info else st
+        return [a.key() for a in v.args] != [a.key() for a in dt.args]
+
     def arg_code(self, a: A.Arg, pt, dyn_fn=False):
         v = a.value
+        if isinstance(pt, RefTy) and not pt.mut and self.needs_adapter(v.ty, pt.inner):
+            st = strip_ref(v.ty)
+            if isinstance(v.ty, RefTy):
+                own = f"({self.gen(v)}).__clone_{st.info.name}()" if st.info.polymorphic else f"({self.gen(v)}).clone()"
+            else:
+                own = f"({self.place(v)}).clone()"
+            return f"&*{self.coerce(own, st, pt.inner)}"
         if getattr(a, "generic_ref", False) and isinstance(pt, RefTy) and self.is_obj(pt.inner) \
                 and isinstance(v, (A.Name, A.Member, A.This)) and not isinstance(v.ty, RefTy):
             return ("&mut " if pt.mut else "&") + (self.place_mut(v) if pt.mut else self.place(v))
