@@ -1,0 +1,89 @@
+// Associated types: interface Container { type Item }
+
+interface Container {
+    type Item
+    fun get(i: Int): Item
+    fun size(): Int
+}
+
+class IntBag(val items: List<Int>) : Container {
+    type Item = Int
+    override fun get(i: Int): Item = items[i]
+    override fun size(): Int = items.size
+}
+
+class Words : Container {
+    type Item = String
+    override fun get(i: Int): String = listOf("a", "bb", "ccc")[i]
+    override fun size(): Int = 3
+}
+
+fun <C : Container> first(c: ref C): C.Item = c.get(0)
+
+fun <C : Container> all(c: ref C): List<C.Item> {
+    val out = List<C.Item>()
+    for (i in 0 until c.size()) { out.add(c.get(i)) }
+    return out
+}
+
+fun total(c: ref Container<Item = Int>): Int {
+    var s = 0
+    for (i in 0 until c.size()) { s += c.get(i) }
+    return s
+}
+
+class Wrapper<C : Container>(val inner: C) {
+    fun head(): C.Item = inner.get(0)
+}
+
+interface Keyed {
+    type Key : Comparable
+    fun key(): Key
+}
+
+class Person(val name: String) : Keyed {
+    type Key = String
+    override fun key(): String = name
+}
+
+fun <K : Keyed> maxKey(a: ref K, b: ref K): K.Key = if (a.key() > b.key()) a.key() else b.key()
+
+fun main() {
+    val b = IntBag(listOf(3, 4, 5))
+    println(first(ref b))
+    println(all(ref Words()))
+    println(total(ref b))
+    val w = Wrapper(Words())
+    println(w.head())
+    val w2: Wrapper<IntBag> = Wrapper(IntBag(listOf(9)))
+    println(w2.head() + 1)
+    println(maxKey(ref Person("ann"), ref Person("bob")))
+    val x: IntBag.Item = 42
+    println(x)
+    growable()
+}
+
+interface Growable : Container {
+    mut fun push(x: Item)
+}
+
+class Stack<T> : Growable {
+    type Item = T
+    var items = List<T>()
+    override fun get(i: Int): T = items[i].copy()
+    override fun size(): Int = items.size
+    override mut fun push(x: T) { items.add(x) }
+}
+
+fun <G : Growable> fill(g: mut ref G, x: G.Item, n: Int) {
+    for (i in 0 until n) { g.push(x.copy()) }
+}
+
+fun growable() {
+    var s = Stack<String>()
+    fill(mut ref s, "hi", 3)
+    println(s.size())
+    println(s.get(2))
+    val boxes: List<Container<Item = String>> = listOf(s.copy())
+    println(boxes[0].get(0))
+}

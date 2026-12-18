@@ -112,6 +112,7 @@ class Checker:
         self.prog.decls = self.select_platform(self.prog.decls, top=True)
         self.run_macros()
         self.desugar_delegation(self.prog.decls)
+        self.desugar_assoc(self.prog.decls)
         decls = self.prog.decls
         # pass 1: names
         for d in decls:
@@ -219,8 +220,8 @@ class Checker:
                     self.add_overload(self.funs, self.overloads, f, d, "function")
         self.link_overloads()
         self.mark_recursive()
-        for a, tv, info, loc in self.pending_bounds:
-            if not self.satisfies(a, tv.bound):
+        for a, tv, info, loc, smap in self.pending_bounds:
+            if not self.satisfies(a, self.subst(tv.bound, smap)):
                 self.err(f"{a} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", loc)
         self.pending_bounds = None
         for info in self.classes.values():
@@ -878,6 +879,176 @@ class Checker:
         e.call = call
         return strip_ref(self.check_expr(call))
 
+    # ---------------------------------------------------------------- associated types
+
+    @staticmethod
+    def ast_nodes(root):
+        """Every AST node under root (including TypeRefs inside type-parameter lists)."""
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (list, tuple)):
+                stack.extend(n)
+                continue
+            if not hasattr(n, "__dataclass_fields__"):
+                continue
+            yield n
+            for k in n.__dataclass_fields__:
+                if k in ("loc",):
+                    continue
+                v = getattr(n, k, None)
+                if isinstance(v, (list, tuple)) or hasattr(v, "__dataclass_fields__"):
+                    stack.append(v)
+
+    def desugar_assoc(self, decls):
+        """Associated types become type parameters:
+            interface Container { type Item }      ->  interface Container<Item>
+            class Bag : Container { type Item = Int }  ->  class Bag : Container<Int>
+            fun <C : Container> f(c: C): C.Item      ->  fun <C : Container<C__Item>, C__Item> f(c: C): C__Item
+        and the hidden C__Item is worked out from C wherever C is known."""
+        nodes = list(self.ast_nodes(decls))
+        classes = [n for n in nodes if isinstance(n, A.ClassDecl)]
+        if not any(isinstance(m, A.AssocType) for c in classes for m in c.members):
+            return
+        assoc, base_n = {}, {}            # interface -> [assoc names]; interface -> count of its own params
+        for d in classes:
+            if d.kind == "interface":
+                names = [m for m in d.members if isinstance(m, A.AssocType) and m.target is None]
+                base_n[d.name] = len(d.type_params)
+                if names:
+                    assoc[d.name] = [m.name for m in names]
+                    d.assoc_names = assoc[d.name]
+                    d.type_params = list(d.type_params) + [(m.name, m.bound) for m in names]
+                    d.members = [m for m in d.members if m not in names]
+
+        def bindings(d):
+            return {m.name: m.target for m in d.members if isinstance(m, A.AssocType) and m.target is not None}
+
+        def fill_super(d, tr, declare):
+            """Complete `Container` in d's supertypes: by d's `type Item = X`, or (interfaces) pass it on."""
+            names = assoc[tr.name]
+            if any(getattr(a, "assoc_name", None) for a in tr.args) or len(tr.args) != base_n.get(tr.name, 0):
+                return False
+            b = bindings(d)
+            for n in names:
+                if n in b:
+                    tr.args.append(b[n])
+                elif declare:
+                    if d.name not in assoc:
+                        assoc[d.name] = []
+                    if n not in assoc[d.name]:
+                        assoc[d.name].append(n)
+                        d.assoc_names = assoc[d.name]
+                        d.type_params = list(d.type_params) + [(n, None)]
+                    tr.args.append(A.TypeRef(tr.loc, n))
+                else:
+                    self.err(f"'{d.name}' implements {tr.name}, so it must say which type its {n} is: "
+                             f"`type {n} = ...`", d.loc)
+                    tr.args.append(A.TypeRef(tr.loc, "Int"))
+            return True
+
+        assoc_bound = {}
+        for d in classes:
+            if d.kind == "interface" and d.name in assoc:
+                for n, b in d.type_params:
+                    if n in assoc[d.name] and b is not None:
+                        assoc_bound[(d.name, n)] = b
+        # interfaces that extend one with associated types (to a fixpoint)
+        changed = True
+        while changed:
+            changed = False
+            for d in classes:
+                if d.kind == "interface":
+                    for tr in d.interfaces:
+                        if tr.name in assoc and fill_super(d, tr, declare=True):
+                            changed = True
+        # named type arguments anywhere:  Container<Item = Int>
+        for n in nodes:
+            if isinstance(n, A.TypeRef) and any(getattr(a, "assoc_name", None) for a in n.args):
+                names = assoc.get(n.name)
+                pos = [a for a in n.args if not getattr(a, "assoc_name", None)]
+                named = {a.assoc_name: a for a in n.args if getattr(a, "assoc_name", None)}
+                if names is None:
+                    self.err(f"'{n.name}' has no associated types", n.loc)
+                    n.args = pos
+                    continue
+                for k in named:
+                    if k not in names:
+                        self.err(f"'{n.name}' has no associated type '{k}'", n.loc)
+                missing = [k for k in names if k not in named]
+                if missing:
+                    self.err(f"say which type {n.name}'s {missing[0]} is: {n.name}<{missing[0]} = ...>", n.loc)
+                n.args = pos + [named.get(k, A.TypeRef(n.loc, "Int")) for k in names]
+        # classes implementing them
+        class_bind = {}
+        for d in classes:
+            if d.kind != "interface":
+                for tr in list(d.interfaces) + ([d.base] if d.base is not None else []):
+                    if tr is not None and tr.name in assoc:
+                        fill_super(d, tr, declare=False)
+                b = bindings(d)
+                if b:
+                    class_bind[d.name] = b
+                    owned = set(n for tr in d.interfaces if tr.name in assoc for n in assoc[tr.name])
+                    for k in b:
+                        if k not in owned:
+                            self.err(f"'type {k} = ...' only goes in a class implementing an interface with `type {k}`", d.loc)
+                    # `Item` inside the class means its binding
+                    for n in self.ast_nodes(d.members):
+                        if isinstance(n, A.TypeRef) and n.name in b and not n.args:
+                            tgt = b[n.name]
+                            n.name, n.args = tgt.name, list(tgt.args)
+                            n.fn_params, n.fn_ret = tgt.fn_params, tgt.fn_ret
+                            n.nullable = n.nullable or tgt.nullable
+                d.members = [m for m in d.members if not isinstance(m, A.AssocType)]
+            else:
+                stray = [m for m in d.members if isinstance(m, A.AssocType)]
+                if stray:
+                    d.members = [m for m in d.members if not isinstance(m, A.AssocType)]
+        # type parameters bounded by such an interface get hidden companions:  C -> C__Item
+        holders = [n for n in nodes if isinstance(n, (A.FunDecl, A.ClassDecl)) and getattr(n, "type_params", None)]
+        for h in holders:
+            hidden = {}
+            extra = []
+            for (name, bound) in list(h.type_params):
+                if bound is None or bound.name not in assoc or len(bound.args) != base_n.get(bound.name, 0):
+                    continue
+                for k, an in enumerate(assoc[bound.name]):
+                    hn = f"{name}__{an}"
+                    extra.append((hn, assoc_bound.get((bound.name, an))))
+                    bound.args.append(A.TypeRef(bound.loc, hn))
+                    hidden[hn] = (name, bound.name, base_n.get(bound.name, 0) + k)
+            if hidden:
+                h.type_params = list(h.type_params) + extra
+                h.assoc_hidden = hidden
+                tps = {v[0] for v in hidden.values()}
+                for n in self.ast_nodes(h):
+                    if isinstance(n, A.TypeRef) and "." in n.name:
+                        owner, _, an = n.name.partition(".")
+                        if owner in tps and f"{owner}__{an}" in hidden:
+                            n.name = f"{owner}__{an}"
+        # Bag.Item for a concrete class
+        for n in nodes:
+            if isinstance(n, A.TypeRef) and "." in n.name:
+                owner, _, an = n.name.partition(".")
+                if owner in class_bind and an in class_bind[owner]:
+                    tgt = class_bind[owner][an]
+                    n.name, n.args = tgt.name, list(tgt.args)
+
+    def fill_assoc(self, decl, subst):
+        """Work out hidden associated-type parameters (C__Item) from what C is."""
+        for h, (owner, iname, k) in (getattr(decl, "assoc_hidden", None) or {}).items():
+            if h in subst or owner not in subst:
+                continue
+            t = strip_ref(subst[owner])
+            if isinstance(t, TVar) and isinstance(t.bound, ClassTy):
+                t = t.bound
+            iface = self.classes.get(iname)
+            if isinstance(t, ClassTy) and iface is not None and (t.info is iface or t.info.is_subclass_of(iface)):
+                v = self.view(t, iface)
+                if k < len(v.args):
+                    subst[h] = v.args[k]
+
     def desugar_delegation(self, decls):
         """`val x by D` -> a hidden field holding D and a getter/setter calling D.getValue()/setValue();
         `class C : I by impl` -> forwarding methods for I's members that C doesn't declare."""
@@ -1174,21 +1345,34 @@ class Checker:
                 t = ConcTy(tr.name, self.resolve_type(tr.args[0], tvars))
         elif tr.name in self.classes:
             info = self.classes[tr.name]
+            hidden = getattr(info.decl, "assoc_hidden", None) or {}
+            if hidden and len(tr.args) == len(info.tparams) - len(hidden):
+                # Wrapper<Bag>: its hidden associated-type parameters come from Bag
+                given = {tv.name: self.resolve_type(a, tvars) for tv, a in zip(info.tparams, tr.args)}
+                self.fill_assoc(info.decl, given)
+                tr = A.TypeRef(tr.loc, tr.name, [A.TypeRef(tr.loc, "Int") for _tv in info.tparams], tr.nullable, tr.ref)
+                tr.resolved_args = [given.get(tv.name, ERROR) for tv in info.tparams]
             if len(tr.args) != len(info.tparams):
                 if info.tparams:
-                    self.err(f"'{tr.name}' needs {len(info.tparams)} type argument(s), e.g. "
-                             f"{tr.name}<{', '.join('Int' for _ in info.tparams)}>", tr.loc)
+                    an = list(getattr(info.decl, "assoc_names", None) or [])
+                    if an and len(tr.args) < len(info.tparams):
+                        self.err(f"'{tr.name}' needs its type {an[0]} spelled out here, e.g. "
+                                 f"{tr.name}<{', '.join(f'{n} = Int' for n in an)}>", tr.loc)
+                    else:
+                        self.err(f"'{tr.name}' needs {len(info.tparams)} type argument(s), e.g. "
+                                 f"{tr.name}<{', '.join('Int' for _ in info.tparams)}>", tr.loc)
                 else:
                     self.err(f"'{tr.name}' is not generic", tr.loc)
                 t = ClassTy(info, [ERROR] * len(info.tparams))
             else:
-                t = ClassTy(info, [self.resolve_type(a, tvars) for a in tr.args])
+                t = ClassTy(info, getattr(tr, "resolved_args", None) or [self.resolve_type(a, tvars) for a in tr.args])
+                smap = {tv.name: a for tv, a in zip(info.tparams, t.args)}
                 for tv, a in zip(info.tparams, t.args):
                     if tv.bound is not None:
                         # checked after all members are declared (a class may get compareTo later)
                         if self.pending_bounds is not None:
-                            self.pending_bounds.append((a, tv, info, tr.loc))
-                        elif not self.satisfies(a, tv.bound):
+                            self.pending_bounds.append((a, tv, info, tr.loc, smap))
+                        elif not self.satisfies(a, self.subst(tv.bound, smap)):
                             self.err(f"{a} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", tr.loc)
         elif tr.name in self.enums:
             t = EnumTy(self.enums[tr.name])
@@ -5156,6 +5340,7 @@ class Checker:
                     elif isinstance(et, ClassTy) and et.info is info:
                         subst.update(et.subst_map())
                 self.check_args(e.args, info.ctor_params, e.loc, f"constructor of {info.name}", subst)
+                self.fill_assoc(info.decl, subst)
                 e.resolved = self.resolve_args(e.args, info.ctor_params, subst)
                 args = []
                 for tv in info.tparams:
@@ -5165,7 +5350,7 @@ class Checker:
                         args.append(ERROR)
                     else:
                         args.append(subst[tv.name])
-                        if tv.bound is not None and not self.satisfies(subst[tv.name], tv.bound):
+                        if tv.bound is not None and not self.satisfies(subst[tv.name], self.subst(tv.bound, subst)):
                             self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{info.name}' requires of {tv.name}", e.loc)
                 return ClassTy(info, args)
             if c.name in ("List", "Map") and e.type_args:
@@ -5534,6 +5719,7 @@ class Checker:
         for ta, tv in zip(e.type_args, f.type_params):
             subst[tv.name] = self.rt(ta)
         self.check_args(e.args, f.params, e.loc, f"'{f.name}'", subst)
+        self.fill_assoc(f.decl, subst)
         e.resolved = self.resolve_args(e.args, f.params, subst)
         e.subst = subst
         for tv in f.type_params:
@@ -5541,7 +5727,7 @@ class Checker:
                 self.err(f"can't infer type parameter {tv.name} of '{f.name}'; pass it: {f.name}<Int>(...)", e.loc)
                 subst[tv.name] = ERROR
             elif tv.bound is not None:
-                if not self.satisfies(subst[tv.name], tv.bound):
+                if not self.satisfies(subst[tv.name], self.subst(tv.bound, subst)):
                     if tv.bound is JSONABLE:
                         self.err(f"{subst[tv.name]} can't be written as JSON", e.loc,
                                  hint=f"add @derive(Json) to its class; numbers, strings, lists, maps, sets, enums and Json already work")
@@ -5549,7 +5735,7 @@ class Checker:
                         self.err(f"{subst[tv.name]} isn't marked @Reflect", e.loc,
                                  hint="add @Reflect (or @derive(Json)) to its declaration")
                     else:
-                        self.err(f"{subst[tv.name]} isn't {tv.bound}, which '{f.name}' requires of {tv.name}", e.loc)
+                        self.err(f"{subst[tv.name]} isn't {self.subst(tv.bound, subst)}, which '{f.name}' requires of {tv.name}", e.loc)
         if getattr(f, "ctx_params", None):
             e.ctx_args = [self.find_context(cp, f, e.loc) for cp in f.ctx_params]
         r = self.subst(self.fun_ret(f, e.loc), subst)

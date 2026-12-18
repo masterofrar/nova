@@ -414,6 +414,14 @@ class TypeAlias(Node):
 
 
 @dataclass(eq=False)
+class AssocType(Node):
+    """`type Item` in an interface, `type Item = Int` in a class implementing it."""
+    name: str
+    bound: Optional["TypeRef"] = None
+    target: Optional["TypeRef"] = None
+
+
+@dataclass(eq=False)
 class ObjectExpr(Expr):
     decl: "ClassDecl"
 

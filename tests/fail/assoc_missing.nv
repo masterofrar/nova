@@ -1,0 +1,9 @@
+// expect: must say which type its Item is
+interface Container {
+    type Item
+    fun get(i: Int): Item
+}
+class Bag : Container {
+    override fun get(i: Int): Int = i
+}
+fun main() {}

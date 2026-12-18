@@ -254,6 +254,16 @@ class Parser:
             f = self.parse_fun(mods)
             f.annotations = anns
             return f
+        if in_class and t.kind == "IDENT" and t.value == "type" and self.peek(1).kind == "IDENT":
+            # associated type:  `type Item` / `type Key : Comparable` (interface), `type Item = Int` (class)
+            self.next()
+            name_tok = self.expect_ident("a type name")
+            bound = target = None
+            if self.accept_sym(":"):
+                bound = self.parse_type(allow_ref=False)
+            if self.accept_sym("="):
+                target = self.parse_type(allow_ref=False)
+            return A.AssocType(t.loc, name_tok.value, bound, target)
         if t.is_kw("class") or t.is_kw("interface"):
             c = self.parse_class(mods)
             c.annotations = anns
@@ -659,7 +669,15 @@ class Parser:
             self.next()
             self.push_nl(True)
             while True:
-                args.append(self.parse_type())
+                if self.peek().kind == "IDENT" and self.peek(1).is_sym("="):
+                    # Container<Item = Int>: an associated type by name
+                    an = self.next().value
+                    self.next()
+                    at = self.parse_type()
+                    at.assoc_name = an
+                    args.append(at)
+                else:
+                    args.append(self.parse_type())
                 if not self.accept_sym(","):
                     break
             self.expect_sym(">")
@@ -1116,6 +1134,9 @@ class Parser:
                     return j + 1 < len(self.toks) and self.toks[j + 1].is_sym("(")
             elif t.kind in ("IDENT",) or t.is_sym(",") or t.is_sym("?"):
                 pass
+            elif depth > 0 and t.is_sym(".") and j + 1 < len(self.toks) and self.toks[j + 1].kind == "IDENT" \
+                    and self.toks[j + 1].value[:1].isupper():
+                pass                      # C.Item, Outer.Inner
             elif depth > 0 and (t.is_sym("(") or t.is_sym(")") or t.is_sym("->")):
                 pass
             else:
