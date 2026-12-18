@@ -1,0 +1,12 @@
+// expect: 'acc' can't be changed while 'v' still borrows from it
+class Account(var balance: Int) {
+    inner class Viewer {
+        fun show(): String = "$balance"
+    }
+}
+fun main() {
+    var acc = Account(1)
+    val v = acc.Viewer()
+    acc.balance = 5
+    println(v.show())
+}

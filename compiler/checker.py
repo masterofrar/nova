@@ -833,6 +833,37 @@ class Checker:
             base.modifiers = set(base.modifiers) - {"abstract"}
         d.case_bodies = {}
 
+    def inner_changes_outer(self, d, od):
+        """Does inner class d assign to the outer class's properties or call its `mut fun`s?"""
+        outer_fields = {p.name for p in od.params if p.prop} | \
+            {m.name for m in od.members if isinstance(m, A.PropDecl)}
+        outer_mut = {m.name for m in od.members if isinstance(m, A.FunDecl) and "mut" in m.modifiers}
+        own = {p.name for p in d.params} | {m.name for m in d.members if isinstance(m, (A.PropDecl, A.FunDecl))}
+
+        def root(t):
+            while isinstance(t, (A.Member, A.Index)):
+                if isinstance(t, A.Member) and isinstance(t.obj, A.This):
+                    return None
+                t = t.obj
+            return t.name if isinstance(t, A.Name) else None
+        for n in self.ast_nodes(d.members):
+            if isinstance(n, A.Assign):
+                r = root(n.target)
+                if r in outer_fields and r not in own:
+                    return True
+            elif isinstance(n, A.Unary) and n.op in ("++", "--", "post++", "post--"):
+                r = root(n.operand)
+                if r in outer_fields and r not in own:
+                    return True
+            elif isinstance(n, A.Call) and isinstance(n.callee, A.Name) and n.callee.name in outer_mut \
+                    and n.callee.name not in own:
+                return True
+            elif isinstance(n, A.Call) and isinstance(n.callee, A.Member) and n.callee.name in \
+                    ("add", "remove", "clear", "put", "set", "addAll", "removeAt", "insert", "sort", "removeLast") \
+                    and root(n.callee.obj) in outer_fields and root(n.callee.obj) not in own:
+                return True
+        return False
+
     def inner_outer_member(self, name, loc, field):
         """Inside an inner class: `name` that belongs to the outer object -> `this.__outer.name`."""
         cls = self.ctx.cls if self.ctx is not None else None
@@ -1079,7 +1110,11 @@ class Checker:
                     self.err("an inner class of a generic class isn't supported yet", d.loc)
                 elif not getattr(d, "inner_done", False):
                     d.inner_done = True
-                    p0 = A.Param("__outer", A.TypeRef(d.loc, od.name), None, d.loc, prop="val", visibility="private")
+                    # the inner object borrows its outer object (it sees it live, and can't outlive it);
+                    # an inner class that changes the outer object borrows it with `mut ref`
+                    d.inner_mut = self.inner_changes_outer(d, od)
+                    p0 = A.Param("__outer", A.TypeRef(d.loc, od.name, [], False, "mut" if d.inner_mut else "ref"),
+                                 None, d.loc, prop="val", visibility="private")
                     d.params.insert(0, p0)
                     d.inner_of = od.name
             new = []
@@ -2668,6 +2703,11 @@ class Checker:
 
     def check_assign(self, s: A.Assign):
         tgt = s.target
+        if isinstance(tgt, A.Name) and self.ctx is not None and self.ctx.cls is not None \
+                and self.ctx.cls.find_field(tgt.name) is None:
+            om = self.inner_outer_member(tgt.name, tgt.loc, field=True)
+            if om is not None:
+                s.target = tgt = om       # inside an inner class: a property of the outer object
         if isinstance(tgt, A.Name):
             dv = self.scope.lookup(tgt.name)
             if dv is not None and getattr(dv, "delegate_var", None):
@@ -5351,7 +5391,9 @@ class Checker:
                         self.err(f"create an inner {info.decl.short if hasattr(info.decl, 'short') else c.name} "
                                  f"from an object of the outer class: outer.{getattr(info.decl, 'short', c.name)}(...)", e.loc)
                     else:
-                        e.args.insert(0, A.Arg(A.Call(c.loc, A.Member(c.loc, A.This(c.loc), "copy"), [])))
+                        oa = A.Arg(A.This(c.loc))
+                        oa.ref = "mut" if getattr(info.decl, "inner_mut", False) else "ref"
+                        e.args.insert(0, oa)
                     e.outer_added = True
                 if info.is_interface:
                     self.err(f"'{c.name}' is an interface and can't be created", e.loc)
@@ -5471,8 +5513,10 @@ class Checker:
                     iname = f"{k.name}__{c.name}"
                     ii = self.classes.get(iname)
                     if ii is not None and getattr(ii.decl, "inner_of", None) == k.name:
-                        # outer.Inner(args): the inner object gets a copy of outer
-                        e.args.insert(0, A.Arg(A.Call(c.loc, A.Member(c.loc, c.obj, "copy"), [])))
+                        # outer.Inner(args): the inner object borrows outer
+                        oa = A.Arg(c.obj)
+                        oa.ref = "mut" if getattr(ii.decl, "inner_mut", False) else "ref"
+                        e.args.insert(0, oa)
                         e.outer_added = True
                         e.callee = A.Name(c.loc, iname)
                         return self.x_Call(e, expected, False)
@@ -6740,6 +6784,9 @@ class Checker:
         if name == "asSequence" and n == 0 and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
             return self.seq_ty(bt.elem if isinstance(bt, ListTy) else (INT if bt is RANGE else CHAR))
         if name == "copy" and n == 0 and bt is not ERROR:
+            if isinstance(bt, ClassTy) and getattr(bt.info, "view_mut", False):
+                self.err(f"a {bt} holds a `mut ref` to another object, so it can't be copied", e.loc,
+                         hint="only one object at a time may change what it borrows")
             return bt
         if bt is SBUILDER:
             if name in ("append", "appendLine"):

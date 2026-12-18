@@ -1,0 +1,37 @@
+// Inner classes borrow their outer object: they see it live, and a 'mut' one can change it.
+
+class Account(var balance: Int, val owner: String) {
+    val history = List<String>()
+
+    inner class Teller(val name: String) {
+        mut fun deposit(n: Int) {
+            balance += n
+            history.add("$name +$n")
+        }
+        fun report(): String = "$owner has $balance after ${history.size} ops"
+    }
+
+    inner class Viewer {
+        fun show(): String = "$owner: $balance"
+    }
+
+    mut fun serve(): String {
+        var t = Teller("bob")
+        t.deposit(10)
+        t.deposit(5)
+        return t.report()
+    }
+}
+
+fun main() {
+    var acc = Account(100, "ann")
+    var t = acc.Teller("amy")
+    t.deposit(50)
+    t.deposit(25)
+    println(t.report())
+    println(acc.balance)
+    println(acc.serve())
+    println(acc.history)
+    val v = acc.Viewer()
+    println(v.show())
+}

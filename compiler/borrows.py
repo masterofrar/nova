@@ -154,9 +154,10 @@ class Borrows:
             if k == "var":
                 h = self.by_var.get(e.var)
                 vt = strip_ref(getattr(e.var, "ty", None))
-                if h is not None and isinstance(vt, ClassTy) and getattr(vt.info, "view", False) \
-                        and not getattr(vt.info, "view_mut", False):
-                    return [(e.var, ())]   # changing a Cursor(ref text) changes the cursor, not the text
+                if h is not None and isinstance(vt, ClassTy) and getattr(vt.info, "view", False):
+                    # changing a Cursor(ref text) changes the cursor, not the text; one holding a
+                    # `mut ref` changes what it borrows, which is its own right while it holds the borrow
+                    return [(e.var, ())]
                 if h is not None and h.kind != "closure":
                     return list(h.roots)
                 return [(e.var, ())]

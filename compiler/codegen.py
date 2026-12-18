@@ -549,7 +549,11 @@ class Gen:
         # struct
         if any(a[0] == "repr" for a in getattr(info.decl, "annotations", [])):
             self.emit("#[repr(C)]")
-        self.emit(f"#[derive({derives})]")
+        if getattr(info, "view_mut", False):
+            # holds a `mut ref`: one holder at a time, so it can't be copied
+            derives = ", ".join(d for d in derives.split(", ") if d not in ("Clone", "Copy")) or None
+        if derives:
+            self.emit(f"#[derive({derives})]")
         sg = self.gparams(info, False)
         if info.tparams and any(tv.bound is CONST_INT for tv in info.tparams) and not getattr(info, "view", False):
             sg = "<" + ", ".join(f"const {tv.name}: usize" if tv.bound is CONST_INT else tv.name for tv in info.tparams) + ">"

@@ -1,0 +1,12 @@
+// expect: holds a `mut ref` to another object, so it can't be copied
+class Account(var balance: Int) {
+    inner class Teller {
+        mut fun deposit(n: Int) { balance += n }
+    }
+}
+fun main() {
+    var acc = Account(1)
+    var t = acc.Teller()
+    val t2 = t.copy()
+    t.deposit(1)
+}
