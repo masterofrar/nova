@@ -212,10 +212,12 @@ pub mod openssl {
             #[allow(non_snake_case)]
             pub struct Api { $(pub $name: unsafe extern "C" fn($($a),*) -> $r,)* }
             impl Api {
-                unsafe fn load(h: P) -> Result<Api, String> {
+                /// Look each name up in exactly these libraries (never the whole process: macOS also
+                /// has Apple's private BoringSSL loaded, with the same function names).
+                unsafe fn load(hs: &[P]) -> Result<Api, String> {
                     Ok(Api { $($name: {
                         let n = CString::new(stringify!($name)).unwrap();
-                        let f = unsafe { dlsym(h, n.as_ptr()) };
+                        let f = hs.iter().map(|h| unsafe { dlsym(*h, n.as_ptr()) }).find(|f| !f.is_null()).unwrap_or(std::ptr::null_mut());
                         if f.is_null() { return Err(format!("the OpenSSL library has no {}", stringify!($name))); }
                         unsafe { std::mem::transmute::<P, unsafe extern "C" fn($($a),*) -> $r>(f) }
                     },)* })
@@ -276,9 +278,9 @@ pub mod openssl {
 
     const RTLD_NOW: c_int = 2;
     #[cfg(target_os = "linux")]
-    const RTLD_GLOBAL: c_int = 0x100;
+    const RTLD_LOCAL: c_int = 0;
     #[cfg(not(target_os = "linux"))]
-    const RTLD_GLOBAL: c_int = 0x8;
+    const RTLD_LOCAL: c_int = 0x4;
 
     pub fn api() -> Result<&'static Api, String> {
         static A: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
@@ -292,12 +294,11 @@ pub mod openssl {
             ];
             for (ssl, crypto) in names {
                 let c = CString::new(*crypto).unwrap();
-                let hc = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                let hc = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
                 let n = CString::new(*ssl).unwrap();
-                let h = unsafe { dlopen(n.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                let h = unsafe { dlopen(n.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
                 if h.is_null() || hc.is_null() { continue; }
-                // both libraries were opened RTLD_GLOBAL, so RTLD_DEFAULT finds names in either
-                return unsafe { Api::load(RTLD_DEFAULT) };
+                return unsafe { Api::load(&[h, hc]) };
             }
             Err(if cfg!(target_os = "linux") {
                 "TLS needs OpenSSL, which isn't installed (Debian/Ubuntu: sudo apt install libssl3; Fedora: sudo dnf install openssl-libs)".into()
@@ -307,10 +308,6 @@ pub mod openssl {
         }).as_ref().map_err(|e| e.clone())
     }
 
-    #[cfg(target_os = "linux")]
-    const RTLD_DEFAULT: P = std::ptr::null_mut();
-    #[cfg(not(target_os = "linux"))]
-    const RTLD_DEFAULT: P = -2isize as P;
 
     pub fn errors(a: &Api) -> String {
         let mut msgs = Vec::new();
