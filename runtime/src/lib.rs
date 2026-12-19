@@ -21,6 +21,8 @@ pub use stdhash::*;
 pub mod stdcrypto;
 pub use stdcrypto::*;
 pub mod stdcurve;
+pub mod stdcompress;
+pub use stdcompress::*;
 pub mod stdsys;
 pub use stdsys::*;
 pub mod stdnet;

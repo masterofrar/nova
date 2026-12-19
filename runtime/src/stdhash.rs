@@ -175,14 +175,7 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
     for &b in data { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
     h
 }
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFFFFFFu32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0xEDB88320 } else { c >> 1 }; }
-    }
-    !c
-}
+pub fn crc32(data: &[u8]) -> u32 { crate::stdcompress::crc32(data) }
 
 pub struct NHash;
 impl NHash {

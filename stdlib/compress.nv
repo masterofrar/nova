@@ -1,0 +1,43 @@
+// std.compress: gzip, zlib and raw DEFLATE, and zip archives. Levels go from 0 (store) to 9 (smallest).
+// Decompression stops at maxSize bytes (1 GB unless you say otherwise), so a tiny "zip bomb" can't fill memory.
+
+@native("NGzip")
+object Gzip {
+    fun compress(bytes: ref List<UInt8>, level: Int = 6): List<UInt8>
+    fun compressText(text: String, level: Int = 6): List<UInt8>
+    fun decompress(bytes: ref List<UInt8>, maxSize: Int? = null): Result<List<UInt8>, String>
+    fun decompressText(bytes: ref List<UInt8>, maxSize: Int? = null): Result<String, String>
+}
+
+@native("NZlib")
+object Zlib {
+    fun compress(bytes: ref List<UInt8>, level: Int = 6): List<UInt8>
+    fun decompress(bytes: ref List<UInt8>, maxSize: Int? = null): Result<List<UInt8>, String>
+}
+
+@native("NDeflate")
+object Deflate {
+    fun compress(bytes: ref List<UInt8>, level: Int = 6): List<UInt8>
+    fun decompress(bytes: ref List<UInt8>, maxSize: Int? = null): Result<List<UInt8>, String>
+}
+
+@native("NZipWriter")
+class ZipWriter {
+    mut fun add(name: String, bytes: ref List<UInt8>)
+    mut fun addText(name: String, text: String)
+    fun finish(): List<UInt8>
+    companion {
+        fun create(level: Int = 6): ZipWriter
+    }
+}
+
+@native("NZipArchive")
+class ZipArchive {
+    fun names(): List<String>
+    fun size(name: String): Int?
+    fun read(name: String): Result<List<UInt8>, String>
+    fun readText(name: String): Result<String, String>
+    companion {
+        fun open(bytes: ref List<UInt8>): Result<ZipArchive, String>
+    }
+}

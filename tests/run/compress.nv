@@ -1,0 +1,35 @@
+// std.compress: gzip, zlib, deflate and zip archives
+
+fun main() {
+    val text = "Nova compresses text. ".repeat(500)
+    val gz = Gzip.compressText(text)
+    println("${text.length} -> ${gz.size}")
+    println(Gzip.decompressText(ref gz)!! == text)
+    val raw = text.toBytes()
+    for (level in listOf(0, 1, 6, 9)) {
+        val z = Zlib.compress(ref raw, level)
+        val d = Deflate.compress(ref raw, level)
+        println("level $level: ${Zlib.decompress(ref z)!! == raw} ${Deflate.decompress(ref d)!! == raw}")
+    }
+    // "hello\n" made by gzip -n
+    val fromGzip: List<UInt8> = Hex.decode("1f8b0800000000000003cb48cdc9c9e702002030 3a3606000000".replace(" ", ""))!!
+    println(Gzip.decompressText(ref fromGzip)!!.trim())
+
+    var zip = ZipWriter.create()
+    zip.addText("hello.txt", "hello from nova")
+    zip.addText("docs/long.txt", text)
+    zip.add("data.bin", ref Hex.decode("00ff10")!!)
+    val archive = ZipArchive.open(ref zip.finish())!!
+    println(archive.names())
+    println(archive.readText("hello.txt")!!)
+    println(archive.size("docs/long.txt"))
+    println(archive.read("data.bin")!!)
+    println(archive.read("missing.txt"))
+
+    val zeros = "\u0000".repeat(1000000).toBytes()
+    val bomb = Gzip.compress(ref zeros)
+    println(Gzip.decompress(ref bomb, 1000))
+    val damaged = gz.toMutableList()
+    damaged[30] = 7.toUInt8()
+    println(Gzip.decompress(ref damaged).isErr())
+}

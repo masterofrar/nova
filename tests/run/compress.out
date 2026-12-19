@@ -1,0 +1,14 @@
+11000 -> 87
+true
+level 0: true true
+level 1: true true
+level 6: true true
+level 9: true true
+hello
+[hello.txt, docs/long.txt, data.bin]
+hello from nova
+11000
+[0, 255, 16]
+Err('missing.txt' isn't in the zip archive)
+Err(the data is bigger than the 1000 byte limit)
+true
