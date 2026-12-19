@@ -2,7 +2,7 @@
 @repr(C)
 class Point(var x: Int32, var y: Int32)
 
-extern "C" fun strlen(s: CStr): UInt64
+extern "C" fun strlen(s: CStr): Size          // size_t: 32 bits on 32-bit CPUs
 extern "C" fun abs(n: Int32): Int32
 extern "C" fun atoi(s: CStr): Int32
 extern "C" fun getenv(name: CStr): CStr
