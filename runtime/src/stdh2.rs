@@ -1,0 +1,432 @@
+//! HTTP/2 (RFC 9113) for the HTTP client, with HPACK header compression (RFC 7541).
+//! Used when a server agrees to "h2" during the TLS handshake.
+use std::io::{Read, Write};
+
+const STATIC: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
+/// Huffman code lengths for symbols 0..=256 (RFC 7541 appendix B); the code is canonical.
+const HUFF_LEN: [u8; 257] = [13,23,28,28,28,28,28,28,28,24,30,28,28,30,28,28,28,28,28,28,28,28,30,28,28,28,28,28,28,28,28,28,6,10,10,12,13,6,8,11,10,10,8,11,8,6,6,6,5,5,5,6,6,6,6,6,6,6,7,8,15,6,12,10,13,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,8,13,19,13,14,6,15,5,6,5,6,5,6,6,6,5,7,7,6,6,6,5,6,7,6,5,5,6,7,7,7,7,7,15,11,14,13,28,20,22,20,20,22,22,22,23,22,23,23,23,23,23,24,23,24,24,22,23,24,23,23,23,23,21,22,23,22,23,23,24,22,21,20,22,22,23,23,21,23,22,22,24,21,22,23,23,21,21,22,21,23,22,23,23,20,22,22,22,23,22,22,23,26,26,20,19,22,23,22,25,26,26,26,27,27,26,24,25,19,21,26,27,27,26,27,24,21,21,26,26,28,27,27,27,20,24,20,21,22,21,21,23,22,22,25,25,24,24,26,23,26,27,26,26,27,27,27,27,27,28,27,27,27,27,27,26,30];
+
+fn huff_codes() -> &'static [(u32, u8); 257] {
+    static T: std::sync::OnceLock<[(u32, u8); 257]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut order: Vec<usize> = (0..257).collect();
+        order.sort_by_key(|&i| (HUFF_LEN[i], i));
+        let mut t = [(0u32, 0u8); 257];
+        let mut code = 0u32;
+        let mut prev = HUFF_LEN[order[0]];
+        for (k, &i) in order.iter().enumerate() {
+            if k > 0 { code = (code + 1) << (HUFF_LEN[i] - prev); prev = HUFF_LEN[i]; }
+            t[i] = (code, HUFF_LEN[i]);
+        }
+        t
+    })
+}
+
+/// Decoding tree: node -> (child for 0, child for 1); leaves hold symbol + 1000.
+fn huff_tree() -> &'static Vec<[i32; 2]> {
+    static T: std::sync::OnceLock<Vec<[i32; 2]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut nodes: Vec<[i32; 2]> = vec![[-1, -1]];
+        for (sym, &(code, len)) in huff_codes().iter().enumerate() {
+            let mut n = 0usize;
+            for b in (0..len).rev() {
+                let bit = ((code >> b) & 1) as usize;
+                if b == 0 { nodes[n][bit] = 1000 + sym as i32; break; }
+                if nodes[n][bit] < 0 { nodes.push([-1, -1]); let k = nodes.len() as i32 - 1; nodes[n][bit] = k; }
+                n = nodes[n][bit] as usize;
+            }
+        }
+        nodes
+    })
+}
+
+pub fn huff_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    let t = huff_tree();
+    let mut out = Vec::new();
+    let mut n = 0usize;
+    let mut depth = 0;
+    let mut all_ones = true;
+    for &byte in data {
+        for b in (0..8).rev() {
+            let bit = ((byte >> b) & 1) as usize;
+            all_ones &= bit == 1;
+            depth += 1;
+            let next = t[n][bit];
+            if next < 0 { return Err("bad Huffman data in HTTP/2 headers".into()); }
+            if next >= 1000 {
+                if next == 1256 { return Err("Huffman data contains EOS".into()); }
+                out.push((next - 1000) as u8);
+                n = 0;
+                depth = 0;
+                all_ones = true;
+            } else {
+                n = next as usize;
+            }
+        }
+    }
+    if depth > 7 || !all_ones { return Err("bad Huffman padding in HTTP/2 headers".into()); }
+    Ok(out)
+}
+
+pub fn huff_encode(data: &[u8]) -> Vec<u8> {
+    let codes = huff_codes();
+    let (mut acc, mut bits) = (0u64, 0u32);
+    let mut out = Vec::new();
+    for &b in data {
+        let (c, l) = codes[b as usize];
+        acc = (acc << l) | c as u64;
+        bits += l as u32;
+        while bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
+    }
+    if bits > 0 { out.push(((acc << (8 - bits)) | ((1 << (8 - bits)) - 1)) as u8); }
+    out
+}
+
+// ---------------------------------------------------------------- HPACK
+
+fn enc_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
+    let max = (1usize << prefix) - 1;
+    if v < max { out.push(first | v as u8); return; }
+    out.push(first | max as u8);
+    v -= max;
+    while v >= 128 { out.push((v % 128 + 128) as u8); v /= 128; }
+    out.push(v as u8);
+}
+
+fn dec_int(d: &[u8], p: &mut usize, prefix: u8) -> Result<usize, String> {
+    let max = (1usize << prefix) - 1;
+    let b = *d.get(*p).ok_or("truncated HTTP/2 headers")?;
+    *p += 1;
+    let mut v = (b as usize) & max;
+    if v < max { return Ok(v); }
+    let mut m = 0;
+    loop {
+        let b = *d.get(*p).ok_or("truncated HTTP/2 headers")?;
+        *p += 1;
+        v += ((b & 127) as usize) << m;
+        m += 7;
+        if m > 28 { return Err("HTTP/2 header integer too big".into()); }
+        if b & 128 == 0 { return Ok(v); }
+    }
+}
+
+fn enc_str(out: &mut Vec<u8>, s: &[u8]) {
+    let h = huff_encode(s);
+    if h.len() < s.len() { enc_int(out, 0x80, 7, h.len()); out.extend_from_slice(&h); }
+    else { enc_int(out, 0, 7, s.len()); out.extend_from_slice(s); }
+}
+
+fn dec_str(d: &[u8], p: &mut usize) -> Result<Vec<u8>, String> {
+    let huff = d.get(*p).ok_or("truncated HTTP/2 headers")? & 0x80 != 0;
+    let n = dec_int(d, p, 7)?;
+    let raw = d.get(*p..*p + n).ok_or("truncated HTTP/2 headers")?;
+    *p += n;
+    if huff { huff_decode(raw) } else { Ok(raw.to_vec()) }
+}
+
+/// Header block for a request: names from the static table where possible, values literal.
+pub fn encode_headers(headers: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (n, v) in headers {
+        if let Some(i) = STATIC.iter().position(|(sn, sv)| *sn == n.as_str() && *sv == v.as_str()) {
+            enc_int(&mut out, 0x80, 7, i + 1);
+            continue;
+        }
+        match STATIC.iter().position(|(sn, _)| *sn == n.as_str()) {
+            Some(i) => enc_int(&mut out, 0x00, 4, i + 1),     // literal without indexing, indexed name
+            None => { out.push(0x00); enc_str(&mut out, n.as_bytes()); }
+        }
+        enc_str(&mut out, v.as_bytes());
+    }
+    out
+}
+
+pub struct Decoder { table: std::collections::VecDeque<(String, String)>, size: usize, max: usize }
+
+impl Default for Decoder { fn default() -> Self { Decoder { table: Default::default(), size: 0, max: 4096 } } }
+
+impl Decoder {
+    fn get(&self, i: usize) -> Result<(String, String), String> {
+        if i == 0 { return Err("HTTP/2 header index 0".into()); }
+        if i <= 61 { let (n, v) = STATIC[i - 1]; return Ok((n.into(), v.into())); }
+        self.table.get(i - 62).cloned().ok_or_else(|| "HTTP/2 header index out of range".to_string())
+    }
+    fn evict(&mut self) {
+        while self.size > self.max { if let Some((n, v)) = self.table.pop_back() { self.size -= n.len() + v.len() + 32; } else { break; } }
+    }
+    fn add(&mut self, n: String, v: String) {
+        self.size += n.len() + v.len() + 32;
+        self.table.push_front((n, v));
+        self.evict();
+    }
+    pub fn decode(&mut self, d: &[u8]) -> Result<Vec<(String, String)>, String> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        let txt = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        while p < d.len() {
+            let b = d[p];
+            if b & 0x80 != 0 {
+                let i = dec_int(d, &mut p, 7)?;
+                out.push(self.get(i)?);
+            } else if b & 0xc0 == 0x40 {
+                let i = dec_int(d, &mut p, 6)?;
+                let n = if i == 0 { txt(dec_str(d, &mut p)?) } else { self.get(i)?.0 };
+                let v = txt(dec_str(d, &mut p)?);
+                self.add(n.clone(), v.clone());
+                out.push((n, v));
+            } else if b & 0xe0 == 0x20 {
+                let m = dec_int(d, &mut p, 5)?;
+                if m > 65536 { return Err("HTTP/2 header table too big".into()); }
+                self.max = m;
+                self.evict();
+            } else {
+                let i = dec_int(d, &mut p, 4)?;              // literal without indexing / never indexed
+                let n = if i == 0 { txt(dec_str(d, &mut p)?) } else { self.get(i)?.0 };
+                let v = txt(dec_str(d, &mut p)?);
+                out.push((n, v));
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- one request over a connection
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(9 + payload.len());
+    f.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    f.push(kind);
+    f.push(flags);
+    f.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+fn read_frame<R: Read>(r: &mut R, max: usize) -> Result<(u8, u8, u32, Vec<u8>), String> {
+    let mut h = [0u8; 9];
+    r.read_exact(&mut h).map_err(|e| format!("HTTP/2 connection ended: {}", e))?;
+    let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
+    if len > max { return Err("HTTP/2 frame too big".into()); }
+    let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+    let mut p = vec![0u8; len];
+    r.read_exact(&mut p).map_err(|e| format!("HTTP/2 connection ended: {}", e))?;
+    Ok((h[3], h[4], stream, p))
+}
+
+const WINDOW: u32 = 1 << 24;
+
+/// Send one request on a fresh HTTP/2 connection and read the whole response.
+pub fn request<S: Read + Write>(st: &mut S, method: &str, authority: &str, path: &str, headers: &[(String, String)],
+                                body: Option<&[u8]>) -> Result<(i64, Vec<(String, String)>, Vec<u8>), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    let mut settings = Vec::new();
+    for (id, v) in [(2u16, 0u32), (4, WINDOW)] { settings.extend_from_slice(&id.to_be_bytes()); settings.extend_from_slice(&v.to_be_bytes()); }
+    out.extend(frame(4, 0, 0, &settings));
+    out.extend(frame(8, 0, 0, &(WINDOW - 65535).to_be_bytes()));       // connection window up to WINDOW
+    let mut hs = vec![(":method".to_string(), method.to_string()), (":scheme".into(), "https".into()),
+                      (":authority".into(), authority.to_string()), (":path".into(), path.to_string())];
+    for (k, v) in headers {
+        let k = k.to_ascii_lowercase();
+        if ["host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(&k.as_str()) { continue; }
+        hs.push((k, v.clone()));
+    }
+    let block = encode_headers(&hs);
+    let has_body = body.is_some_and(|b| !b.is_empty());
+    let mut max_frame = 16384usize;
+    // header block in HEADERS + CONTINUATION frames
+    let chunks: Vec<&[u8]> = block.chunks(max_frame).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        let last = i + 1 == chunks.len();
+        let flags = (if last { 0x4 } else { 0 }) | (if i == 0 && !has_body { 0x1 } else { 0 });
+        out.extend(frame(if i == 0 { 1 } else { 9 }, flags, 1, c));
+    }
+    st.write_all(&out).map_err(io)?;
+    st.flush().map_err(io)?;
+
+    let mut send_window: i64 = 65535;
+    let mut stream_window: i64 = 65535;
+    let mut to_send: &[u8] = body.unwrap_or(&[]);
+    let mut dec = Decoder::default();
+    let (mut status, mut resp_headers, mut resp_body) = (0i64, Vec::new(), Vec::new());
+    let mut header_buf: Vec<u8> = Vec::new();
+    let mut in_headers = false;
+    let mut got_headers = false;
+    loop {
+        // send body as far as the windows allow
+        while !to_send.is_empty() && send_window > 0 && stream_window > 0 {
+            let n = to_send.len().min(max_frame).min(send_window as usize).min(stream_window as usize);
+            let last = n == to_send.len();
+            st.write_all(&frame(0, if last { 1 } else { 0 }, 1, &to_send[..n])).map_err(io)?;
+            send_window -= n as i64;
+            stream_window -= n as i64;
+            to_send = &to_send[n..];
+            st.flush().map_err(io)?;
+        }
+        let (kind, flags, sid, p) = read_frame(st, 1 << 24)?;
+        match kind {
+            4 => {
+                if flags & 1 == 0 {
+                    for c in p.chunks(6) {
+                        if c.len() < 6 { break; }
+                        let id = u16::from_be_bytes([c[0], c[1]]);
+                        let v = u32::from_be_bytes([c[2], c[3], c[4], c[5]]);
+                        if id == 5 { max_frame = (v as usize).clamp(16384, 1 << 24); }
+                        if id == 4 { stream_window += v as i64 - 65535; }
+                    }
+                    st.write_all(&frame(4, 1, 0, &[])).map_err(io)?;
+                    st.flush().map_err(io)?;
+                }
+            }
+            6 => if flags & 1 == 0 { st.write_all(&frame(6, 1, 0, &p)).map_err(io)?; st.flush().map_err(io)?; },
+            8 => {
+                let inc = u32::from_be_bytes(p.get(..4).ok_or("bad WINDOW_UPDATE")?.try_into().unwrap()) & 0x7fff_ffff;
+                if sid == 0 { send_window += inc as i64; } else if sid == 1 { stream_window += inc as i64; }
+            }
+            7 => {
+                let code = p.get(4..8).map(|c| u32::from_be_bytes(c.try_into().unwrap())).unwrap_or(0);
+                if !(got_headers && code == 0) { return Err(format!("the server closed the HTTP/2 connection (error {})", code)); }
+            }
+            3 if sid == 1 => {
+                let code = p.get(..4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).unwrap_or(0);
+                return Err(format!("the server reset the HTTP/2 request (error {})", code));
+            }
+            1 | 9 if sid == 1 => {
+                let mut data = &p[..];
+                if kind == 1 {
+                    if flags & 0x8 != 0 { let pad = *data.first().ok_or("bad HEADERS")? as usize; data = data.get(1..data.len().saturating_sub(pad)).ok_or("bad HEADERS padding")?; }
+                    if flags & 0x20 != 0 { data = data.get(5..).ok_or("bad HEADERS priority")?; }
+                    in_headers = true;
+                    header_buf.clear();
+                }
+                if !in_headers { return Err("unexpected CONTINUATION frame".into()); }
+                header_buf.extend_from_slice(data);
+                if kind == 1 && flags & 1 != 0 { resp_body.truncate(resp_body.len()); }
+                let end_stream = kind == 1 && flags & 1 != 0;
+                if flags & 0x4 != 0 {
+                    in_headers = false;
+                    let hs = dec.decode(&header_buf)?;
+                    if !got_headers {
+                        for (n, v) in hs {
+                            if n == ":status" { status = v.parse().unwrap_or(0); } else if !n.starts_with(':') { resp_headers.push((n, v)); }
+                        }
+                        if (100..200).contains(&status) { status = 0; resp_headers.clear(); } else { got_headers = true; }
+                    } else {
+                        resp_headers.extend(hs.into_iter().filter(|(n, _)| !n.starts_with(':')));   // trailers
+                    }
+                }
+                if end_stream { break; }
+            }
+            0 if sid == 1 => {
+                let mut data = &p[..];
+                if flags & 0x8 != 0 { let pad = *data.first().ok_or("bad DATA")? as usize; data = data.get(1..data.len().saturating_sub(pad)).ok_or("bad DATA padding")?; }
+                resp_body.extend_from_slice(data);
+                if resp_body.len() > 256 << 20 { return Err("the response is bigger than 256 MB".into()); }
+                if !p.is_empty() {
+                    let inc = (p.len() as u32).to_be_bytes();
+                    let mut w = frame(8, 0, 0, &inc);
+                    if flags & 1 == 0 { w.extend(frame(8, 0, 1, &inc)); }
+                    st.write_all(&w).map_err(io)?;
+                    st.flush().map_err(io)?;
+                }
+                if flags & 1 != 0 { break; }
+            }
+            _ => {}            // PRIORITY, other streams, unknown frames
+        }
+    }
+    let _ = st.write_all(&frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]));       // GOAWAY: last stream 1, no error
+    let _ = st.flush();
+    Ok((status, resp_headers, resp_body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hpack_rfc_examples() {
+        // RFC 7541 C.4.1: "www.example.com" Huffman-coded
+        let h = huff_encode(b"www.example.com");
+        assert_eq!(h, vec![0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]);
+        assert_eq!(huff_decode(&h).unwrap(), b"www.example.com");
+        // C.4.1 request: :method GET, :scheme http, :path /, :authority www.example.com
+        let block = [0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff];
+        let mut d = Decoder::default();
+        let hs = d.decode(&block).unwrap();
+        assert_eq!(hs[3], (":authority".to_string(), "www.example.com".to_string()));
+        assert_eq!(d.size, 57);
+        // C.4.2: the next request reuses the dynamic table entry (index 62)
+        let block2 = [0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf];
+        let hs2 = d.decode(&block2).unwrap();
+        assert_eq!(hs2[3].1, "www.example.com");
+        assert_eq!(hs2[4], ("cache-control".to_string(), "no-cache".to_string()));
+        for s in ["", "a", "custom-key", "Mozilla/5.0 (X11) éé", "\u{0}\u{7f}"] {
+            assert_eq!(huff_decode(&huff_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
+        let mut d = Decoder::default();
+        let enc = encode_headers(&[(":method".into(), "GET".into()), ("x-thing".into(), "v".repeat(300))]);
+        assert_eq!(d.decode(&enc).unwrap()[1].1.len(), 300);
+    }
+}

@@ -703,6 +703,7 @@ fn parse_url(u: &str) -> Result<Url, Str> {
     Ok(Url { host, port, target, tls })
 }
 
+static HTTP2: AtomicBool = AtomicBool::new(true);
 static CLIENT_TLS: Mutex<ClientOptions> = Mutex::new(ClientOptions { roots_pem: Vec::new(), only_these_roots: false, insecure: false, alpn: Vec::new(), server_name: None });
 
 type Exchanged = (i64, Vec<(String, String)>, Vec<u8>);
@@ -730,6 +731,8 @@ impl NHttp {
     pub fn setTimeout(d: NDuration) { TIMEOUT_MS.store(d.millis().max(1), Ordering::Relaxed) }
     /// Also trust these certificates (PEM) for https:// requests.
     pub fn trust(pem: Str) { CLIENT_TLS.lock().unwrap().roots_pem.push(pem.as_str().into()) }
+    /// Use HTTP/2 for https:// when the server offers it (on by default).
+    pub fn setHttp2(on: bool) { HTTP2.store(on, Ordering::Relaxed) }
     /// Skip certificate checks for https:// requests. For local testing only.
     pub fn acceptInvalidCertificates(on: bool) { CLIENT_TLS.lock().unwrap().insecure = on }
     pub fn urlEncode(t: Str) -> Str { s(url_encode(t.as_str())) }
@@ -760,10 +763,37 @@ impl NHttp {
             }
             req += "\r\n";
             let (status, hdrs, rbody) = if u.tls {
-                let opts = CLIENT_TLS.lock().unwrap().clone();
+                let mut opts = CLIENT_TLS.lock().unwrap().clone();
+                if HTTP2.load(Ordering::Relaxed) { opts.alpn = vec!["h2".into(), "http/1.1".into()]; }
                 let t = TlsStream::connect(sock, &u.host, &opts, timeout).map_err(|e| s(format!("{}: {}", u.host, e)))?;
                 t.set_timeout(Some(timeout));
-                let r = exchange(&t, &t, &req, body.as_deref(), &method, &u.host);
+                let r = if t.alpn().as_deref() == Some("h2") {
+                    // HTTP/2: same request, framed and with compressed headers
+                    let mut hs: Vec<(String, String)> = vec![("user-agent".into(), "nova".into()), ("accept".into(), "*/*".into()), ("accept-encoding".into(), "gzip".into())];
+                    let mut has_type = false;
+                    for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
+                        if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
+                        hs.retain(|(n, _)| !n.eq_ignore_ascii_case(k.as_str()));
+                        hs.push((k.as_str().to_string(), v.as_str().replace(['\r', '\n'], " ")));
+                    }
+                    if let Some(b) = &body {
+                        if !has_type { hs.push(("content-type".into(), "text/plain; charset=utf-8".into())); }
+                        hs.push(("content-length".into(), b.len().to_string()));
+                    }
+                    let mut st: &TlsStream = &t;
+                    crate::stdh2::request(&mut st, &method, &host_hdr, &u.target, &hs, body.as_deref())
+                        .map_err(|e| s(format!("{}: {}", u.host, e)))
+                        .and_then(|(status, mut hdrs, mut rbody)| {
+                            if find(&hdrs, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip")) && !rbody.is_empty() {
+                                rbody = crate::stdcompress::gzip_decompress(&rbody, 1 << 30).map_err(|e| s(format!("{}: {}", u.host, e)))?;
+                                hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
+                            }
+                            hdrs.push(("x-nova-http-version".into(), "2".into()));
+                            Ok((status, hdrs, rbody))
+                        })
+                } else {
+                    exchange(&t, &t, &req, body.as_deref(), &method, &u.host)
+                };
                 t.close();
                 r?
             } else {

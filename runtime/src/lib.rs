@@ -23,6 +23,7 @@ pub use stdcrypto::*;
 pub mod stdcurve;
 pub mod stdcompress;
 pub mod stdtls;
+pub mod stdh2;
 pub use stdcompress::*;
 pub mod stdsys;
 pub use stdsys::*;

@@ -168,6 +168,7 @@ object Http {
     fun setTimeout(timeout: Duration)
     fun trust(pem: String)
     fun acceptInvalidCertificates(on: Bool)
+    fun setHttp2(on: Bool)
     fun urlEncode(text: String): String
     fun urlDecode(text: String): String
 }

@@ -5,3 +5,4 @@ self-signed.badssl.com refused: true
 untrusted-root.badssl.com refused: true
 sha256.badssl.com ok: true
 google alpn: h2
+HTTP/2 200 true
