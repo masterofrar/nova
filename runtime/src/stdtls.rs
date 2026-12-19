@@ -959,7 +959,8 @@ pub mod schannel {
                     } else if st == SEC_E_OK || st == SEC_I_RENEGOTIATE || st == SEC_I_CONTEXT_EXPIRED {
                         let mut extra: Option<Vec<u8>> = None;
                         for x in b.iter() {
-                            if x.kind == B_DATA && x.cb > 0 {
+                            // a close_notify alert (SEC_I_CONTEXT_EXPIRED) carries no application data
+                            if x.kind == B_DATA && x.cb > 0 && st != SEC_I_CONTEXT_EXPIRED {
                                 self.plain.extend_from_slice(unsafe { std::slice::from_raw_parts(x.pv as *const u8, x.cb as usize) });
                             } else if x.kind == B_EXTRA && x.cb > 0 {
                                 extra = Some(unsafe { std::slice::from_raw_parts(x.pv as *const u8, x.cb as usize) }.to_vec());

@@ -2,7 +2,7 @@ true
 client: alpn=echo/1
 echo: hello over TLS
 echo: second line
-server: alpn=echo/1
+server: alpn=echo/1 lines=2
 true
 true
 true

@@ -59,12 +59,14 @@ fun main() {
     val port = listener.localPort
     val server = spawn {
         val c = listener.accept()!!
+        var lines = 0
         while (true) {
             val line = c.readLine() ?: break
+            lines += 1
             c.writeLine("echo: $line")!!
         }
         c.close()
-        "server: alpn=${c.alpnProtocol}"
+        "server: alpn=${c.alpnProtocol} lines=$lines"
     }
     val opts = TlsOptions.create().trust(CERT).alpn(listOf("echo/1"))
     val client = TlsConnection.connect("localhost", port, opts)!!
