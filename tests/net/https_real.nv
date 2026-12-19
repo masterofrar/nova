@@ -1,0 +1,17 @@
+// Real HTTPS against public sites, using this OS's own certificate store. Runs only when
+// NOVA_NET_TESTS=1 (CI sets it); machines without internet skip it.
+
+fun main() {
+    val r = Http.get("https://example.com/")!!
+    println("${r.status} ${r.body.contains("Example Domain")}")
+    // certificates that must be refused
+    for (host in listOf("expired.badssl.com", "wrong.host.badssl.com", "self-signed.badssl.com", "untrusted-root.badssl.com")) {
+        val bad = Http.get("https://$host/")
+        println("$host refused: ${bad.isErr()}")
+    }
+    val ok = Http.get("https://sha256.badssl.com/")
+    println("sha256.badssl.com ok: ${ok.isOk()}")
+    val c = TlsConnection.connect("www.google.com", 443, TlsOptions.create().alpn(listOf("h2", "http/1.1")))!!
+    println("google alpn: ${c.alpnProtocol}")
+    c.close()
+}

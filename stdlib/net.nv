@@ -1,4 +1,4 @@
-// std.net and std.http: TCP, UDP, DNS, and an HTTP/1.1 client and server (plain HTTP; TLS comes later).
+// std.net and std.http: TCP, UDP, DNS, TLS, and an HTTP/1.1 client and server (http and https).
 
 @native("NDns")
 object Dns {
@@ -27,6 +27,53 @@ class TcpListener {
     fun accept(): Result<TcpConnection, String>
     companion {
         fun bind(host: String, port: Int): Result<TcpListener, String>
+    }
+}
+
+@native("NTlsOptions")
+class TlsOptions {
+    fun trust(pem: String): TlsOptions
+    fun trustOnly(pem: String): TlsOptions
+    fun acceptInvalidCertificates(): TlsOptions
+    fun serverName(name: String): TlsOptions
+    fun alpn(protocols: List<String>): TlsOptions
+    companion {
+        fun create(): TlsOptions
+    }
+}
+
+@native("NTlsCertificate")
+class TlsCertificate {
+    companion {
+        fun fromPem(certificateChain: String, privateKey: String): Result<TlsCertificate, String>
+        fun fromFiles(certificateFile: String, keyFile: String): Result<TlsCertificate, String>
+        fun fromPkcs12(bytes: ref List<UInt8>, password: String): Result<TlsCertificate, String>
+    }
+}
+
+@native("NTlsConnection")
+class TlsConnection {
+    val peerAddress: String
+    val alpnProtocol: String?
+    fun setTimeout(timeout: Duration?)
+    fun readLine(): String?
+    fun read(maxBytes: Int = 65536): List<UInt8>
+    fun readAll(): String
+    fun write(text: String): Result<Unit, String>
+    fun writeLine(text: String): Result<Unit, String>
+    fun writeBytes(bytes: ref List<UInt8>): Result<Unit, String>
+    fun close()
+    companion {
+        fun connect(host: String, port: Int = 443, options: TlsOptions? = null, timeout: Duration? = null): Result<TlsConnection, String>
+    }
+}
+
+@native("NTlsListener")
+class TlsListener {
+    val localPort: Int
+    fun accept(): Result<TlsConnection, String>
+    companion {
+        fun bind(host: String, port: Int, certificate: TlsCertificate, alpn: List<String> = listOf()): Result<TlsListener, String>
     }
 }
 
@@ -98,9 +145,12 @@ class HttpServer() {
     fun delete(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
     fun setMaxBodySize(bytes: Int)
     fun setLogging(on: Bool)
+    fun setCompression(on: Bool)
     fun isRunning(): Bool
     fun start(port: Int = 0, host: String = "127.0.0.1"): Result<Int, String>
     fun listen(port: Int = 8080, host: String = "0.0.0.0"): Result<Unit, String>
+    fun startTls(port: Int, certificate: TlsCertificate, host: String = "127.0.0.1"): Result<Int, String>
+    fun listenTls(port: Int, certificate: TlsCertificate, host: String = "0.0.0.0"): Result<Unit, String>
     fun stop()
 }
 
@@ -115,6 +165,8 @@ object Http {
     fun putJson(url: String, value: Json): Result<HttpResponse, String>
     fun send(method: String, url: String, body: String?, headers: ref Map<String, String>): Result<HttpResponse, String>
     fun setTimeout(timeout: Duration)
+    fun trust(pem: String)
+    fun acceptInvalidCertificates(on: Bool)
     fun urlEncode(text: String): String
     fun urlDecode(text: String): String
 }

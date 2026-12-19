@@ -50,6 +50,9 @@ def main():
     examples = os.path.join(os.path.dirname(HERE), "examples")
     run_files = [os.path.join(HERE, "run", n) for n in sorted(os.listdir(os.path.join(HERE, "run")))]
     run_files += [os.path.join(examples, n) for n in sorted(os.listdir(examples))]
+    if os.environ.get("NOVA_NET_TESTS") == "1":      # tests that need the internet (CI sets this)
+        net = os.path.join(HERE, "net")
+        run_files += [os.path.join(net, n) for n in sorted(os.listdir(net))]
     for path in run_files:
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):

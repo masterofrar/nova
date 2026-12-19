@@ -1,0 +1,10 @@
+client: alpn=echo/1
+echo: hello over TLS
+echo: second line
+server: alpn=echo/1
+true
+true
+true
+200 hello nova
+5000 null
+404

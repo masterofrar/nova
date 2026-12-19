@@ -346,6 +346,26 @@ pub mod reactor {
     }
     pub use sys::Raw;
 
+    /// Block this thread until the socket is ready (READ or WRITE) or the timeout passes.
+    /// Returns false on timeout.
+    pub fn wait_ready(fd: Raw, ev: i16, timeout: Option<std::time::Duration>) -> bool {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        loop {
+            let ms = match deadline {
+                None => 1000,
+                Some(d) => {
+                    let left = d.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() { return false; }
+                    left.as_millis().min(1000).max(1) as i32
+                }
+            };
+            let mut fds = [sys::new(fd, ev)];
+            super::blocking(|| sys::wait(&mut fds, ms));
+            if sys::fired(&fds[0]) { return true; }
+            super::check_cancelled();
+        }
+    }
+
     struct Reactor { regs: Mutex<Vec<(Raw, i16, Waker, Arc<AtomicBool>)>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }
 
     fn reactor() -> &'static Reactor {

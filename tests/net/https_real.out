@@ -1,0 +1,7 @@
+200 true
+expired.badssl.com refused: true
+wrong.host.badssl.com refused: true
+self-signed.badssl.com refused: true
+untrusted-root.badssl.com refused: true
+sha256.badssl.com ok: true
+google alpn: h2

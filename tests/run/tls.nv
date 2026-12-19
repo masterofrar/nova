@@ -1,0 +1,80 @@
+// TLS: a server and a client on this machine, with a self-signed test certificate.
+
+val CERT = """
+-----BEGIN CERTIFICATE-----
+MIIBujCCAWCgAwIBAgIUD04rYl0A7pcReDOLpVNekeyBEmEwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxOTE0MzU0OFoXDTQ2MTIxNDE0
+MzU0OFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAE6R5gnyma4JixzZ5VKxOiXrYbp/Lxl8iLsFiZrH0kcXnpxy+PSXANzGDb
+hUtE+mCDJXfZExH+nTfyAhpU1ZFSdaOBjzCBjDAdBgNVHQ4EFgQU8DHc+RGUiZWU
+uXwqX15+wZFAUrwwHwYDVR0jBBgwFoAU8DHc+RGUiZWUuXwqX15+wZFAUrwwGgYD
+VR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwCwYDVR0PBAQD
+AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0gAMEUCIFv3QyUR
+U7XMrl2AoRyEVdUproahAwdCmKX9MaSMhlAgAiEA6HFDGlfFbDFnoY1ucZtDhNJn
+IPtY6wXNvSam+6So/xM=
+-----END CERTIFICATE-----
+"""
+
+val KEY = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgdPOORYJAXcIZwQlu
+Jw0LAlEA7J8tmidt5tK6BS8hS6uhRANCAATpHmCfKZrgmLHNnlUrE6Jethun8vGX
+yIuwWJmsfSRxeenHL49JcA3MYNuFS0T6YIMld9kTEf6dN/ICGlTVkVJ1
+-----END PRIVATE KEY-----
+"""
+
+val P12 = "MIIETAIBAzCCBAIGCSqGSIb3DQEHAaCCA/MEggPvMIID6zCCAqIGCSqGSIb3DQEHBqCCApMwggKPAgEAMIICiAYJKoZIhvcNAQcBMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhglKDp4XVtnAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEHYtJVpHvb3jiTtaqOynNZSAggIgis45aNcVzhppK4FkYkCkVrJMMc7stgrGqZbF4mISTSeR5t+/rlIZ+st+lacg17zIJ5VYSkGA+Co9pSDtCpjVwVpsrMzsEICEAeqZWkfchskv8/elL3iLacDLhDIIBQ2B5rOUVPdYN3fA51kyTzTUr5ZnSVEny2JenR5xymatE/XxD/y+kdfzcVLC5d/0funcV/zVCjbh+1/JvpkU9uXlmWp1Z+wI/L5jccm/qlbfFwUXWN4vDgM4DN2HHzJSLqTDi8dmmGTojCAef7vKr4tf9RpUH92eHwhz5ebjJT/9XmqW1+6KuWFjPAiMc4qSwE4ioLkIq1WH4feoHv93o1BoayKVhnMRgh0RC+0yKr8iNW0kIJG9esuN7gFX4FJka/YOq2+JFAUXWdcuLdG/O2Ut4fAS4ZYzPzV6uYy9CGa0wsreT79kTNDGGmKkzv+/WPUcTCTa7x1ZOLyV1YKai9yqy15POjjWM9Ca6UhsvN25Ro6dih7Bjiltxr7GrxIQFuP8i1I2bD8D6YJMm1mdHRMM6kDG+2Mgw8V5Aedq8jh7YG4uiz2OJlQM1/230cmS5keeWlRtsqkErTi7920gQKCxpoDQlDNRjULq5umVa+2vVP3HV08G4gMFErNcMwYG+UiTXkJ9RuunHDNhkW4XExN/S2NTWK2wxkZbNShC++qWXNmBnKQ5CZXr13CrgMJJmaT89YnzOboprmFl35Hz75NLCzCCAUEGCSqGSIb3DQEHAaCCATIEggEuMIIBKjCCASYGCyqGSIb3DQEMCgECoIHvMIHsMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAgeLSoyC0TKpwICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEJd2W/EIftDQRY4vPCql5SUEgZDZt0VOMo+XBQGNLDC/sqwjB+TTZep9rC3Jwyl5/mDvcR7HxAMwtsBuQU5W5JLq28hDeg6RVmk1a07E1I51HewBAMYhFTVQbQPIBIBtITFyiSoWbY+qTM2PNuuRNsUe1TkCtqmxwifJDt2gKAJrgdHtQoLWpPaUkfNnvuDwyozirOY2oimJ/HDGcU9eaiOoSX4xJTAjBgkqhkiG9w0BCRUxFgQUwIUug3hC5+vlOMbLzuMVLOIlWyUwQTAxMA0GCWCGSAFlAwQCAQUABCDa4L2z1SaNUhp/xGc8mW9FtJXtgtunD+2yHnyMpLU7BAQI1zZ8Fg/8BKkCAggA"
+
+fun main() {
+    val cert = TlsCertificate.fromPem(CERT, KEY)!!
+    val listener = TlsListener.bind("127.0.0.1", 0, cert, listOf("echo/1"))!!
+    val port = listener.localPort
+    val server = spawn {
+        val c = listener.accept()!!
+        while (true) {
+            val line = c.readLine() ?: break
+            c.writeLine("echo: $line")!!
+        }
+        c.close()
+        "server: alpn=${c.alpnProtocol}"
+    }
+    val opts = TlsOptions.create().trust(CERT).alpn(listOf("echo/1"))
+    val client = TlsConnection.connect("localhost", port, opts)!!
+    println("client: alpn=${client.alpnProtocol}")
+    client.writeLine("hello over TLS")!!
+    println(client.readLine())
+    client.writeLine("second line")!!
+    println(client.readLine())
+    client.close()
+    println(server.join())
+
+    // a client that doesn't trust the certificate is refused
+    val l2 = TlsListener.bind("127.0.0.1", 0, cert)!!
+    val s2 = spawn { l2.accept() }
+    val refused = TlsConnection.connect("localhost", l2.localPort)
+    println(refused.isErr())
+    println(refused.errorOrNull()!!.contains("certificate"))
+    val _ = s2.join()
+
+    // the wrong name is refused too, even when the certificate itself is trusted
+    val l3 = TlsListener.bind("127.0.0.1", 0, cert)!!
+    val s3 = spawn { l3.accept() }
+    val wrongName = TlsConnection.connect("127.0.0.1", l3.localPort, TlsOptions.create().trust(CERT).serverName("example.com"))
+    println(wrongName.isErr())
+    val _ = s3.join()
+
+    // HTTPS: a server with the PKCS#12 form of the same certificate
+    val pfx = TlsCertificate.fromPkcs12(ref Base64.decodeBytes(P12)!!, "nova")!!
+    val web = HttpServer()
+    web.get("/hello/:name") { req -> HttpResponse.text("hello ${req.param("name")}") }
+    web.get("/big") { req -> HttpResponse.text("x".repeat(5000)) }
+    web.setCompression(true)
+    val wport = web.startTls(0, pfx)!!
+    Http.trust(CERT)
+    val r = Http.get("https://localhost:$wport/hello/nova")!!
+    println("${r.status} ${r.body}")
+    val big = Http.get("https://localhost:$wport/big")!!
+    println("${big.body.length} ${big.header("Content-Encoding")}")
+    println(Http.get("https://localhost:$wport/missing")!!.status)
+    web.stop()
+}

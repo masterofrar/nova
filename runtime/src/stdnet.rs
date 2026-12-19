@@ -412,6 +412,7 @@ struct Server {
     active: AtomicUsize,
     max_body: AtomicUsize,
     log: AtomicBool,
+    gzip: AtomicBool,
 }
 
 /// An HTTP/1.1 server with routing (`/users/:id`, `/files/*rest`), keep-alive and JSON helpers.
@@ -439,6 +440,7 @@ impl NHttpServer {
         NHttpServer(Arc::new(Server {
             routes: Mutex::new(vec![]), running: AtomicBool::new(false), port: AtomicI64::new(0),
             accept: Mutex::new(None), active: AtomicUsize::new(0), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
+            gzip: AtomicBool::new(false),
         }))
     }
     pub fn route(&self, method: Str, path: Str, handler: Handler) -> NHttpServer {
@@ -457,6 +459,8 @@ impl NHttpServer {
     pub fn delete(&self, p: Str, h: Handler) -> NHttpServer { self.route(s("DELETE"), p, h) }
     pub fn setMaxBodySize(&self, bytes: i64) { self.0.max_body.store(bytes.max(0) as usize, Ordering::Relaxed) }
     pub fn setLogging(&self, on: bool) { self.0.log.store(on, Ordering::Relaxed) }
+    /// gzip text responses over 1 KB for clients that accept it.
+    pub fn setCompression(&self, on: bool) { self.0.gzip.store(on, Ordering::Relaxed) }
     pub fn port(&self) -> i64 { self.0.port.load(Ordering::Relaxed) }
     pub fn isRunning(&self) -> bool { self.0.running.load(Ordering::Relaxed) }
 
@@ -496,18 +500,31 @@ impl NHttpServer {
         }
     }
 
-    fn serve_conn(&self, st: TcpStream) {
+    fn serve_conn(&self, st: TcpStream, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) {
         let remote = st.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-        let _ = st.set_read_timeout(Some(std::time::Duration::from_secs(15)));
         let _ = st.set_nodelay(true);
-        let Ok(mut w) = st.try_clone() else { return };
-        let mut r = BufReader::new(st);
+        match tls {
+            None => {
+                let _ = st.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                let Ok(w) = st.try_clone() else { return };
+                self.serve_stream(BufReader::new(st), w, remote);
+            }
+            Some(ctx) => {
+                let Ok(t) = TlsStream::accept(st, &ctx, std::time::Duration::from_secs(15)) else { return };
+                t.set_timeout(Some(std::time::Duration::from_secs(15)));
+                self.serve_stream(BufReader::new(&t), &t, remote);
+                t.close();
+            }
+        }
+    }
+
+    fn serve_stream<R: Read, W: Write>(&self, mut r: BufReader<R>, mut w: W, remote: String) {
         loop {
             let mut line = String::new();
             match r.read_line(&mut line) { Ok(0) | Err(_) => return, Ok(_) => {} }
             let line = line.trim_end_matches(['\r', '\n']).to_string();
             if line.is_empty() { continue; }
-            let fail = |w: &mut TcpStream, code: i64, msg: &str| {
+            let fail = |w: &mut W, code: i64, msg: &str| {
                 let _ = NHttpResponse::text(s(format!("{}: {}", reason(code), msg)), code).write_to(w, false, false);
             };
             let mut it = line.split_whitespace();
@@ -520,19 +537,44 @@ impl NHttpServer {
             let keep = if version == "HTTP/1.0" { conn.contains("keep-alive") } else { !conn.contains("close") };
             let (path, query) = match target.split_once('?') { Some((p, q)) => (p, parse_query(q)), None => (target, vec![]) };
             let started = std::time::Instant::now();
+            let gzip_ok = self.0.gzip.load(Ordering::Relaxed)
+                && find(&headers, "accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
             let req = Req { method: method.to_ascii_uppercase(), path: path.to_string(), query, headers, body, params: vec![], remote: remote.clone() };
             let head = req.method == "HEAD";
             let (m, p) = (req.method.clone(), req.path.clone());
-            let resp = self.dispatch(req);
+            let mut resp = self.dispatch(req);
+            if gzip_ok && resp.0.body.len() > 1024 && find(&resp.0.headers, "content-encoding").is_none()
+                && find(&resp.0.headers, "content-type").is_some_and(|t| ["text/", "json", "javascript", "xml", "svg"].iter().any(|k| t.contains(k))) {
+                let mut r2 = (*resp.0).clone();
+                r2.body = crate::stdcompress::gzip_compress(&r2.body, 6);
+                r2.headers.push(("Content-Encoding".into(), "gzip".into()));
+                r2.headers.push(("Vary".into(), "Accept-Encoding".into()));
+                resp = NHttpResponse(Arc::new(r2));
+            }
             if self.0.log.load(Ordering::Relaxed) {
                 crate::NLogger::new(s("http")).info(s(format!("{} {} -> {} ({} µs)", m, p, resp.0.status, started.elapsed().as_micros())));
             }
-            if resp.write_to(&mut w, head, keep && self.isRunning()).is_err() || !keep { let _ = w.shutdown(Shutdown::Both); return; }
+            if resp.write_to(&mut w, head, keep && self.isRunning()).is_err() || !keep { return; }
         }
     }
 
     /// Start serving in the background. Port 0 picks a free port; the chosen port is returned.
-    pub fn start(&self, port: i64, host: Str) -> Result<i64, Str> {
+    pub fn start(&self, port: i64, host: Str) -> Result<i64, Str> { self.start_with(port, host, None) }
+
+    /// Serve HTTPS with this certificate.
+    pub fn startTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<i64, Str> {
+        let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &["http/1.1".to_string()]).map_err(s)?;
+        self.start_with(port, host, Some(Arc::new(ctx)))
+    }
+    pub fn listenTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<(), Str> {
+        let p = self.startTls(port, certificate, host.clone())?;
+        crate::NLogger::new(s("http")).info(s(format!("listening on https://{}:{}", host.as_str(), p)));
+        let h = self.0.accept.lock().unwrap().take();
+        if let Some(h) = h { let _ = h.join(); }
+        Ok(())
+    }
+
+    fn start_with(&self, port: i64, host: Str, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) -> Result<i64, Str> {
         if self.isRunning() { return Err(s("the server is already running")); }
         let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, e)))?;
         let p = l.local_addr().map(|a| a.port() as i64).map_err(e2s)?;
@@ -550,8 +592,9 @@ impl NHttpServer {
                 }
                 me.0.active.fetch_add(1, Ordering::Relaxed);
                 let me2 = me.clone();
+                let tls2 = tls.clone();
                 let _ = std::thread::Builder::new().name("nova-http-conn".into()).spawn(move || {
-                    me2.serve_conn(st);
+                    me2.serve_conn(st, tls2);
                     me2.0.active.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -581,25 +624,52 @@ impl NHttpServer {
 static TIMEOUT_MS: AtomicI64 = AtomicI64::new(30_000);
 
 pub struct NHttp;
-struct Url { host: String, port: u16, target: String }
+struct Url { host: String, port: u16, target: String, tls: bool }
 fn parse_url(u: &str) -> Result<Url, Str> {
-    let rest = if let Some(r) = u.strip_prefix("http://") { r }
-        else if u.starts_with("https://") { return Err(s("https:// needs TLS, which the standard library doesn't include yet; use http://")) }
-        else { return Err(s(format!("'{}' is not an http:// URL", u))) };
+    let (rest, tls) = if let Some(r) = u.strip_prefix("http://") { (r, false) }
+        else if let Some(r) = u.strip_prefix("https://") { (r, true) }
+        else { return Err(s(format!("'{}' is not an http:// or https:// URL", u))) };
     let (authority, target) = match rest.find(['/', '?']) { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
     let target = if target.starts_with('?') { format!("/{}", target) } else { target.to_string() };
     let target = target.split('#').next().unwrap_or("/").to_string();
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) if !h.ends_with(']') || p.chars().all(|c| c.is_ascii_digit()) =>
             (h.trim_matches(['[', ']']).to_string(), p.parse().map_err(|_| s(format!("bad port in '{}'", u)))?),
-        _ => (authority.trim_matches(['[', ']']).to_string(), 80),
+        _ => (authority.trim_matches(['[', ']']).to_string(), if tls { 443 } else { 80 }),
     };
     if host.is_empty() { return Err(s(format!("no host in '{}'", u))); }
-    Ok(Url { host, port, target })
+    Ok(Url { host, port, target, tls })
+}
+
+static CLIENT_TLS: Mutex<ClientOptions> = Mutex::new(ClientOptions { roots_pem: Vec::new(), only_these_roots: false, insecure: false, alpn: Vec::new(), server_name: None });
+
+type Exchanged = (i64, Vec<(String, String)>, Vec<u8>);
+
+fn exchange<R: Read, W: Write>(r: R, mut w: W, req: &str, body: Option<&[u8]>, method: &str, host: &str) -> Result<Exchanged, Str> {
+    w.write_all(req.as_bytes()).map_err(e2s)?;
+    if let Some(b) = body { w.write_all(b).map_err(e2s)?; }
+    w.flush().map_err(e2s)?;
+    let mut r = BufReader::new(r);
+    let mut status_line = String::new();
+    r.read_line(&mut status_line).map_err(|e| s(format!("no response from {}: {}", host, e)))?;
+    let status: i64 = status_line.split_whitespace().nth(1).and_then(|c| c.parse().ok())
+        .ok_or_else(|| s(format!("bad response from {}: '{}'", host, status_line.trim())))?;
+    let mut hdrs = read_headers(&mut r).map_err(|(_, m)| s(m))?;
+    let mut rbody = if method == "HEAD" || status == 204 || status == 304 { vec![] }
+        else { read_body(&mut r, &hdrs, 256 << 20, true).map_err(|(_, m)| s(m))? };
+    if find(&hdrs, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip")) && !rbody.is_empty() {
+        rbody = crate::stdcompress::gzip_decompress(&rbody, 1 << 30).map_err(|e| s(format!("{}: {}", host, e)))?;
+        hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
+    }
+    Ok((status, hdrs, rbody))
 }
 
 impl NHttp {
     pub fn setTimeout(d: NDuration) { TIMEOUT_MS.store(d.millis().max(1), Ordering::Relaxed) }
+    /// Also trust these certificates (PEM) for https:// requests.
+    pub fn trust(pem: Str) { CLIENT_TLS.lock().unwrap().roots_pem.push(pem.as_str().into()) }
+    /// Skip certificate checks for https:// requests. For local testing only.
+    pub fn acceptInvalidCertificates(on: bool) { CLIENT_TLS.lock().unwrap().insecure = on }
     pub fn urlEncode(t: Str) -> Str { s(url_encode(t.as_str())) }
     pub fn urlDecode(t: Str) -> Str { s(url_decode(t.as_str(), true)) }
 
@@ -611,11 +681,12 @@ impl NHttp {
             let u = parse_url(&url)?;
             let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
             let addr = resolve(&u.host, u.port as i64)?;
-            let mut st = TcpStream::connect_timeout(&addr, timeout).map_err(|e| s(format!("can't connect to {}:{}: {}", u.host, u.port, e)))?;
-            let _ = st.set_read_timeout(Some(timeout));
-            let _ = st.set_write_timeout(Some(timeout));
-            let host_hdr = if u.port == 80 { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
-            let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nova\r\nAccept: */*\r\nConnection: close\r\n", method, u.target, host_hdr);
+            let sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| s(format!("can't connect to {}:{}: {}", u.host, u.port, e)))?;
+            let _ = sock.set_nodelay(true);
+            let default_port = if u.tls { 443 } else { 80 };
+            let host_hdr = if u.port == default_port { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
+            let scheme = if u.tls { "https" } else { "http" };
+            let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nova\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n", method, u.target, host_hdr);
             let mut has_type = false;
             for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
                 if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
@@ -627,21 +698,24 @@ impl NHttp {
                 req += &format!("Content-Length: {}\r\n", b.len());
             }
             req += "\r\n";
-            st.write_all(req.as_bytes()).map_err(e2s)?;
-            if let Some(b) = &body { st.write_all(b).map_err(e2s)?; }
-            let mut r = BufReader::new(st);
-            let mut status_line = String::new();
-            r.read_line(&mut status_line).map_err(|e| s(format!("no response from {}: {}", u.host, e)))?;
-            let status: i64 = status_line.split_whitespace().nth(1).and_then(|c| c.parse().ok())
-                .ok_or_else(|| s(format!("bad response from {}: '{}'", u.host, status_line.trim())))?;
-            let hdrs = read_headers(&mut r).map_err(|(_, m)| s(m))?;
-            let rbody = if method == "HEAD" || status == 204 || status == 304 { vec![] }
-                else { read_body(&mut r, &hdrs, 256 << 20, true).map_err(|(_, m)| s(m))? };
+            let (status, hdrs, rbody) = if u.tls {
+                let opts = CLIENT_TLS.lock().unwrap().clone();
+                let t = TlsStream::connect(sock, &u.host, &opts, timeout).map_err(|e| s(format!("{}: {}", u.host, e)))?;
+                t.set_timeout(Some(timeout));
+                let r = exchange(&t, &t, &req, body.as_deref(), &method, &u.host);
+                t.close();
+                r?
+            } else {
+                let _ = sock.set_read_timeout(Some(timeout));
+                let _ = sock.set_write_timeout(Some(timeout));
+                let w = sock.try_clone().map_err(e2s)?;
+                exchange(sock, w, &req, body.as_deref(), &method, &u.host)?
+            };
             if [301, 302, 303, 307, 308].contains(&status) {
                 if let Some(loc) = find(&hdrs, "location") {
                     url = if loc.starts_with("http") { loc.to_string() }
-                          else if loc.starts_with('/') { format!("http://{}{}", host_hdr, loc) }
-                          else { format!("http://{}/{}", host_hdr, loc) };
+                          else if loc.starts_with('/') { format!("{}://{}{}", scheme, host_hdr, loc) }
+                          else { format!("{}://{}/{}", scheme, host_hdr, loc) };
                     if status == 303 || ((status == 301 || status == 302) && method == "POST") { method = "GET".into(); body = None; }
                     continue;
                 }
@@ -663,4 +737,173 @@ impl NHttp {
     }
     pub fn postJson(url: Str, v: NJson) -> Result<NHttpResponse, Str> { Self::post(url, s(v.show()), s("application/json")) }
     pub fn putJson(url: Str, v: NJson) -> Result<NHttpResponse, Str> { Self::put(url, s(v.show()), s("application/json")) }
+}
+
+// ---------------------------------------------------------------- TLS
+
+use crate::stdtls::{ClientOptions, ServerCert, TlsStream};
+
+/// Options for TLS clients: extra trusted certificates, ALPN protocols.
+#[derive(Clone, Default)]
+pub struct NTlsOptions(ClientOptions);
+impl Show for NTlsOptions {
+    fn show(&self) -> String { format!("TlsOptions(extraRoots={}, verify={})", self.0.roots_pem.len(), !self.0.insecure) }
+}
+impl NTlsOptions {
+    pub fn create() -> NTlsOptions { NTlsOptions::default() }
+    /// Also trust these certificates (PEM): your own CA, or a self-signed server certificate.
+    pub fn trust(&self, pem: Str) -> NTlsOptions { let mut o = self.clone(); o.0.roots_pem.push(pem.as_str().into()); o }
+    /// Trust only these certificates, not the system's.
+    pub fn trustOnly(&self, pem: Str) -> NTlsOptions { let mut o = self.trust(pem); o.0.only_these_roots = true; o }
+    /// Don't check the server's certificate at all. For local testing only: anyone can intercept.
+    pub fn acceptInvalidCertificates(&self) -> NTlsOptions { let mut o = self.clone(); o.0.insecure = true; o }
+    /// Check the server's certificate against this name (and send it as SNI) instead of the host.
+    pub fn serverName(&self, name: Str) -> NTlsOptions { let mut o = self.clone(); o.0.server_name = Some(name.as_str().into()); o }
+    pub fn alpn(&self, protocols: Vec<Str>) -> NTlsOptions {
+        let mut o = self.clone();
+        o.0.alpn = protocols.iter().map(|p| p.as_str().to_string()).collect();
+        o
+    }
+}
+
+/// A server certificate with its private key.
+#[derive(Clone)]
+pub struct NTlsCertificate(ServerCert);
+impl Show for NTlsCertificate { fn show(&self) -> String { "TlsCertificate(…)".into() } }
+impl NTlsCertificate {
+    pub fn fromPem(certificateChain: Str, privateKey: Str) -> Result<NTlsCertificate, Str> {
+        if crate::stdtls::pem_blocks(certificateChain.as_str(), "CERTIFICATE").is_empty() { return Err(s("the certificate text has no PEM certificate in it")); }
+        if crate::stdtls::pem_blocks(privateKey.as_str(), "PRIVATE KEY").is_empty() { return Err(s("the key text has no PEM private key in it")); }
+        Ok(NTlsCertificate(ServerCert::Pem { chain: certificateChain.as_str().into(), key: privateKey.as_str().into() }))
+    }
+    pub fn fromFiles(certificateFile: Str, keyFile: Str) -> Result<NTlsCertificate, Str> {
+        let c = std::fs::read_to_string(certificateFile.as_str()).map_err(|e| s(format!("can't read {}: {}", certificateFile.as_str(), e)))?;
+        let k = std::fs::read_to_string(keyFile.as_str()).map_err(|e| s(format!("can't read {}: {}", keyFile.as_str(), e)))?;
+        Self::fromPem(s(c), s(k))
+    }
+    pub fn fromPkcs12(bytes: &Vec<u8>, password: Str) -> Result<NTlsCertificate, Str> {
+        Ok(NTlsCertificate(ServerCert::Pkcs12 { data: bytes.clone(), password: password.as_str().into() }))
+    }
+}
+
+struct TlsConn { st: TlsStream, pending: Mutex<Vec<u8>> }
+
+/// A TLS connection (client or server side).
+#[derive(Clone)]
+pub struct NTlsConnection(Arc<TlsConn>);
+impl PartialEq for NTlsConnection { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+impl Show for NTlsConnection { fn show(&self) -> String { format!("TlsConnection({})", self.0.st.peer) } }
+
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl NTlsConnection {
+    fn wrap(st: TlsStream) -> NTlsConnection { NTlsConnection(Arc::new(TlsConn { st, pending: Mutex::new(Vec::new()) })) }
+
+    pub fn connect(host: Str, port: i64, options: Option<NTlsOptions>, timeout: Option<NDuration>) -> Result<NTlsConnection, Str> {
+        let addr = resolve(host.as_str(), port)?;
+        let t = timeout.map(|t| t.std()).unwrap_or(HANDSHAKE_TIMEOUT);
+        let sock = TcpStream::connect_timeout(&addr, t).map_err(|e| s(format!("can't connect to {}:{}: {}", host.as_str(), port, e)))?;
+        let _ = sock.set_nodelay(true);
+        let opts = options.map(|o| o.0).unwrap_or_default();
+        let st = TlsStream::connect(sock, host.as_str(), &opts, t).map_err(|e| s(format!("{}:{}: {}", host.as_str(), port, e)))?;
+        Ok(Self::wrap(st))
+    }
+    pub async fn connect_async(host: Str, port: i64, options: Option<NTlsOptions>, timeout: Option<NDuration>) -> Result<NTlsConnection, Str> {
+        crate::conc::Task::spawn_thread(move || NTlsConnection::connect(host, port, options, timeout)).wait().await
+    }
+    pub fn peerAddress(&self) -> Str { s(self.0.st.peer.as_str()) }
+    pub fn alpnProtocol(&self) -> Option<Str> { self.0.st.alpn().map(s) }
+    pub fn setTimeout(&self, t: Option<NDuration>) { self.0.st.set_timeout(t.map(|t| t.std())) }
+
+    fn fill(&self) -> bool {
+        let mut buf = vec![0u8; 16384];
+        match self.0.st.read_some(&mut buf) {
+            Ok(0) | Err(_) => false,
+            Ok(n) => { self.0.pending.lock().unwrap().extend_from_slice(&buf[..n]); true }
+        }
+    }
+    pub fn readLine(&self) -> Option<Str> {
+        loop {
+            if let Some(l) = take_line(&mut self.0.pending.lock().unwrap()) { return Some(l); }
+            if !self.fill() {
+                let rest = std::mem::take(&mut *self.0.pending.lock().unwrap());
+                if rest.is_empty() { return None; }
+                return Some(s(String::from_utf8_lossy(&rest).trim_end_matches(['\n', '\r']).to_string()));
+            }
+        }
+    }
+    pub fn read(&self, max: i64) -> Vec<u8> {
+        let max = max.clamp(1, 1 << 24) as usize;
+        {
+            let mut p = self.0.pending.lock().unwrap();
+            if !p.is_empty() { let n = max.min(p.len()); return p.drain(..n).collect(); }
+        }
+        let mut buf = vec![0u8; max];
+        match self.0.st.read_some(&mut buf) { Ok(n) => { buf.truncate(n); buf } Err(_) => vec![] }
+    }
+    pub fn readAll(&self) -> Str {
+        while self.fill() {}
+        let all = std::mem::take(&mut *self.0.pending.lock().unwrap());
+        s(String::from_utf8_lossy(&all))
+    }
+    pub fn write(&self, text: Str) -> Result<(), Str> { self.writeBytes(&text.as_str().as_bytes().to_vec()) }
+    pub fn writeLine(&self, text: Str) -> Result<(), Str> { self.write(s(format!("{}\n", text.as_str()))) }
+    pub fn writeBytes(&self, b: &Vec<u8>) -> Result<(), Str> { self.0.st.write_all_bytes(b).map_err(e2s) }
+    pub fn close(&self) { self.0.st.close() }
+
+    // async versions: waiting on the socket gives the thread back
+    async fn fill_async(&self) -> bool {
+        let mut buf = vec![0u8; 16384];
+        match self.0.st.read_async(&mut buf).await {
+            Ok(0) | Err(_) => false,
+            Ok(n) => { self.0.pending.lock().unwrap().extend_from_slice(&buf[..n]); true }
+        }
+    }
+    pub async fn readLine_async(&self) -> Option<Str> {
+        loop {
+            if let Some(l) = take_line(&mut self.0.pending.lock().unwrap()) { return Some(l); }
+            if !self.fill_async().await {
+                let rest = std::mem::take(&mut *self.0.pending.lock().unwrap());
+                if rest.is_empty() { return None; }
+                return Some(s(String::from_utf8_lossy(&rest).trim_end_matches(['\n', '\r']).to_string()));
+            }
+        }
+    }
+    pub async fn read_async(&self, max: i64) -> Vec<u8> {
+        let max = max.clamp(1, 1 << 24) as usize;
+        {
+            let mut p = self.0.pending.lock().unwrap();
+            if !p.is_empty() { let n = max.min(p.len()); return p.drain(..n).collect(); }
+        }
+        let mut buf = vec![0u8; max];
+        match self.0.st.read_async(&mut buf).await { Ok(n) => { buf.truncate(n); buf } Err(_) => vec![] }
+    }
+    pub async fn writeBytes_async(&self, b: &Vec<u8>) -> Result<(), Str> { self.0.st.write_async(b).await.map_err(e2s) }
+    pub async fn write_async(&self, text: Str) -> Result<(), Str> { self.writeBytes_async(&text.as_str().as_bytes().to_vec()).await }
+    pub async fn writeLine_async(&self, text: Str) -> Result<(), Str> { self.write_async(s(format!("{}\n", text.as_str()))).await }
+}
+
+/// Accepts TLS connections.
+#[derive(Clone)]
+pub struct NTlsListener(Arc<(TcpListener, Arc<crate::stdtls::backend::ServerCtx>)>, i64);
+impl PartialEq for NTlsListener { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+impl Show for NTlsListener { fn show(&self) -> String { format!("TlsListener(port={})", self.1) } }
+impl NTlsListener {
+    pub fn bind(host: Str, port: i64, certificate: NTlsCertificate, alpn: Vec<Str>) -> Result<NTlsListener, Str> {
+        let alpn: Vec<String> = alpn.iter().map(|p| p.as_str().to_string()).collect();
+        let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
+        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, e)))?;
+        let p = l.local_addr().map(|a| a.port() as i64).unwrap_or(port);
+        Ok(NTlsListener(Arc::new((l, Arc::new(ctx))), p))
+    }
+    pub fn localPort(&self) -> i64 { self.1 }
+    pub fn accept(&self) -> Result<NTlsConnection, Str> {
+        let (sock, _) = (self.0).0.accept().map_err(e2s)?;
+        let _ = sock.set_nodelay(true);
+        TlsStream::accept(sock, &(self.0).1, HANDSHAKE_TIMEOUT).map(NTlsConnection::wrap).map_err(s)
+    }
+    pub async fn accept_async(&self) -> Result<NTlsConnection, Str> {
+        let me = self.clone();
+        crate::conc::Task::spawn_thread(move || me.accept()).wait().await
+    }
 }
