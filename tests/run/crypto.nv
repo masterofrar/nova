@@ -1,0 +1,40 @@
+// std.crypto: hashing, encryption, key agreement, signatures, passwords
+
+fun hex(b: ref List<UInt8>): String = Hex.encode(ref b)
+
+fun main() {
+    println(Hash.sha512("abc").substring(0, 16))
+    println(Hash.sha1("abc"))
+    val key = Crypto.newKey()
+    val secret = Crypto.encryptText(ref key, "meet at noon")!!
+    println(Crypto.decryptText(ref key, secret)!!)
+    println(Crypto.decryptText(ref Crypto.newKey(), secret).isErr())
+
+    val stored = Password.hash("correct horse")
+    println(stored.startsWith("\$pbkdf2-sha256\$600000\$"))
+    println(Password.verify("correct horse", stored))
+    println(Password.verify("wrong", stored))
+
+    val alice = X25519.generate()
+    val bob = X25519.generate()
+    val s1 = X25519.sharedSecret(ref alice.secretKey, ref bob.publicKey)!!
+    val s2 = X25519.sharedSecret(ref bob.secretKey, ref alice.publicKey)!!
+    println(Crypto.constantTimeEquals(ref s1, ref s2))
+
+    val signer = Ed25519.generate()
+    val msg = "pay 10 to bob".toBytes()
+    val sig = Ed25519.sign(ref signer.secretKey, ref msg)
+    println("${sig.size} ${Ed25519.verify(ref signer.publicKey, ref msg, ref sig)}")
+    val forged = "pay 99 to bob".toBytes()
+    println(Ed25519.verify(ref signer.publicKey, ref forged, ref sig))
+
+    val aes = AesGcm.create(ref Crypto.newKey())!!
+    val nonce = SecureRandom.bytes(12)
+    val box = aes.seal(ref nonce, ref "hi".toBytes(), ref List<UInt8>())
+    println(Utf8.decode(ref aes.open(ref nonce, ref box, ref List<UInt8>())!!)!!)
+    println(SecureRandom.uuid().length)
+    val d = SecureRandom.nextInt(1, 7)
+    println(d >= 1 && d <= 6)
+    val okm = Crypto.hkdf(ref s1, ref List<UInt8>(), "session", 16)
+    println(okm.size)
+}

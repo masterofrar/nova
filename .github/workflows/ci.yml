@@ -46,6 +46,9 @@ jobs:
         run: python nova targets
       - name: Test suite
         run: python tests/run_tests.py
+      - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
+        working-directory: runtime
+        run: cargo test --release --lib
       - name: Release build is native code for ${{ matrix.arch }}
         shell: bash
         run: |

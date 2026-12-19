@@ -196,6 +196,13 @@ impl NHash {
     pub fn fnv1aBytes(b: &Vec<u8>) -> i64 { fnv1a64(b) as i64 }
     pub fn crc32(text: Str) -> i64 { crc32(text.as_str().as_bytes()) as i64 }
     pub fn crc32Bytes(b: &Vec<u8>) -> i64 { crc32(b) as i64 }
+    pub fn sha1(text: Str) -> Str { use crate::stdcrypto::Digest; s(hex(&crate::stdcrypto::Sha1::hash(text.as_str().as_bytes()))) }
+    pub fn sha384(text: Str) -> Str { use crate::stdcrypto::Digest; s(hex(&crate::stdcrypto::Sha384::hash(text.as_str().as_bytes()))) }
+    pub fn sha512(text: Str) -> Str { use crate::stdcrypto::Digest; s(hex(&crate::stdcrypto::Sha512::hash(text.as_str().as_bytes()))) }
+    pub fn sha512Bytes(b: &Vec<u8>) -> Str { use crate::stdcrypto::Digest; s(hex(&crate::stdcrypto::Sha512::hash(b))) }
+    pub fn hmacSha512(key: Str, message: Str) -> Str {
+        s(hex(&crate::stdcrypto::Hmac::<crate::stdcrypto::Sha512>::mac(key.as_str().as_bytes(), message.as_str().as_bytes())))
+    }
     /// Compare two strings in time that doesn't depend on where they differ (for secrets and tokens).
     pub fn constantTimeEquals(a: Str, b: Str) -> bool {
         let (a, b) = (a.as_str().as_bytes(), b.as_str().as_bytes());

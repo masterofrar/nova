@@ -1,0 +1,84 @@
+// std.crypto: secure random numbers, hashes, keys, encryption, signatures and password hashing.
+// Everything runs in constant time with respect to secrets; AES uses the CPU's AES instructions.
+
+@native("NUtf8")
+object Utf8 {
+    fun encode(text: String): List<UInt8>
+    fun decode(bytes: ref List<UInt8>): Result<String, String>
+    fun decodeLossy(bytes: ref List<UInt8>): String
+}
+
+fun String.toBytes(): List<UInt8> = Utf8.encode(this)
+
+@native("NSecureRandom")
+object SecureRandom {
+    fun bytes(count: Int): List<UInt8>
+    fun nextInt(from: Int, until: Int): Int
+    fun nextFloat(): Float
+    fun token(byteCount: Int = 32): String
+    fun uuid(): String
+}
+
+@native("NCrypto")
+object Crypto {
+    fun sha1(bytes: ref List<UInt8>): List<UInt8>
+    fun sha256(bytes: ref List<UInt8>): List<UInt8>
+    fun sha384(bytes: ref List<UInt8>): List<UInt8>
+    fun sha512(bytes: ref List<UInt8>): List<UInt8>
+    fun hmacSha256(key: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>
+    fun hmacSha512(key: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>
+    fun hkdf(secret: ref List<UInt8>, salt: ref List<UInt8>, info: String, length: Int): List<UInt8>
+    fun pbkdf2(password: String, salt: ref List<UInt8>, iterations: Int, length: Int): List<UInt8>
+    fun constantTimeEquals(a: ref List<UInt8>, b: ref List<UInt8>): Bool
+    fun newKey(): List<UInt8>
+    fun encrypt(key: ref List<UInt8>, plaintext: ref List<UInt8>): Result<List<UInt8>, String>
+    fun decrypt(key: ref List<UInt8>, encrypted: ref List<UInt8>): Result<List<UInt8>, String>
+    fun encryptText(key: ref List<UInt8>, text: String): Result<String, String>
+    fun decryptText(key: ref List<UInt8>, encrypted: String): Result<String, String>
+}
+
+@native("NPassword")
+object Password {
+    fun hash(password: String): String
+    fun verify(password: String, hash: String): Bool
+    fun needsRehash(hash: String): Bool
+}
+
+@native("NChaCha20Poly1305")
+class ChaCha20Poly1305 {
+    fun seal(nonce: ref List<UInt8>, plaintext: ref List<UInt8>, aad: ref List<UInt8>): List<UInt8>
+    fun open(nonce: ref List<UInt8>, encrypted: ref List<UInt8>, aad: ref List<UInt8>): Result<List<UInt8>, String>
+    companion {
+        fun create(key: ref List<UInt8>): Result<ChaCha20Poly1305, String>
+    }
+}
+
+@native("NAesGcm")
+class AesGcm {
+    fun seal(nonce: ref List<UInt8>, plaintext: ref List<UInt8>, aad: ref List<UInt8>): List<UInt8>
+    fun open(nonce: ref List<UInt8>, encrypted: ref List<UInt8>, aad: ref List<UInt8>): Result<List<UInt8>, String>
+    companion {
+        fun create(key: ref List<UInt8>): Result<AesGcm, String>
+    }
+}
+
+@native("NKeyPair")
+class KeyPair {
+    val publicKey: List<UInt8>
+    val secretKey: List<UInt8>
+}
+
+@native("NX25519")
+object X25519 {
+    fun generate(): KeyPair
+    fun publicKey(secretKey: ref List<UInt8>): Result<List<UInt8>, String>
+    fun sharedSecret(secretKey: ref List<UInt8>, peerPublicKey: ref List<UInt8>): Result<List<UInt8>, String>
+}
+
+@native("NEd25519")
+object Ed25519 {
+    fun generate(): KeyPair
+    fun fromSeed(seed: ref List<UInt8>): Result<KeyPair, String>
+    fun sign(secretKey: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>
+    fun verify(publicKey: ref List<UInt8>, message: ref List<UInt8>, signature: ref List<UInt8>): Bool
+}

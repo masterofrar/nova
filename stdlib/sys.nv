@@ -13,6 +13,11 @@ object Hash {
     fun crc32(text: String): Int
     @native("crc32Bytes") fun crc32(bytes: ref List<UInt8>): Int
     fun constantTimeEquals(a: String, b: String): Bool
+    fun sha1(text: String): String
+    fun sha384(text: String): String
+    fun sha512(text: String): String
+    @native("sha512Bytes") fun sha512(bytes: ref List<UInt8>): String
+    fun hmacSha512(key: String, message: String): String
 }
 
 @native("NBase64")
