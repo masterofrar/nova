@@ -1,0 +1,35 @@
+// Time zones from the OS database: offsets, daylight saving, gaps and overlaps, formatting
+
+fun main() {
+    val baghdad = TimeZone.of("Asia/Baghdad")!!
+    val ny = TimeZone.of("America/New_York")!!
+    val paris = TimeZone.of("Europe/Paris")!!
+    val sydney = TimeZone.of("Australia/Sydney")!!
+    val instant = DateTime.parse("2026-07-01T12:00:00Z")!!
+    for (z in listOf(baghdad, ny, paris, sydney, TimeZone.utc(), TimeZone.fixed(330))) {
+        val t = instant.inZone(z)
+        println("${z.id}: ${t.toIso()} ${t.isDaylightTime()}")
+    }
+    // the same instant in winter
+    val winter = DateTime.parse("2026-01-15T12:00:00Z")!!
+    println(winter.inZone(ny).format("yyyy-MM-dd HH:mm zzz XXX"))
+    println(winter.inZone(sydney).format("EEE d MMM yyyy, h:mm a (XXX, VV)"))
+
+    // New York springs forward on 2026-03-08: 02:30 doesn't exist, so it becomes 03:30 EDT
+    val gap = ZonedDateTime.of(2026, 3, 8, 2, 30, zone = ny)
+    println("gap: ${gap.toIso()}")
+    // and falls back on 2026-11-01: 01:30 happens twice; the earlier one is chosen
+    val overlap = ZonedDateTime.of(2026, 11, 1, 1, 30, zone = ny)
+    println("overlap: ${overlap.toIso()} then ${(overlap + 1.hours).toIso()}")
+    // a calendar day across the change is 23 hours
+    val before = ZonedDateTime.of(2026, 3, 7, 12, 0, zone = ny)
+    val after = before.plusDays(1)
+    println("${after.toIso()} ${after.toUtc().durationSince(before.toUtc()).inSeconds() / 3600.0}")
+
+    val meeting = ZonedDateTime.parse("2026-12-20T09:00", paris)!!
+    println("Paris 09:00 = Baghdad ${meeting.withZone(baghdad).time()}")
+    println(ZonedDateTime.parse("2026-12-20T09:00+05:00", paris)!!.toIso())
+    println(TimeZone.of("Mars/Olympus_Mons").isErr())
+    println(TimeZone.available().contains("Asia/Tokyo"))
+    println(TimeZone.of("+03:00")!!.offsetSeconds(instant))
+}

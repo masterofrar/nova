@@ -24,6 +24,8 @@ pub mod stdcurve;
 pub mod stdcompress;
 pub mod stdtls;
 pub mod stdh2;
+pub mod stdtz;
+pub use stdtz::*;
 pub use stdcompress::*;
 pub mod stdsys;
 pub use stdsys::*;

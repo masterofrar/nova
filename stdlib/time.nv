@@ -77,11 +77,68 @@ class DateTime {
     fun time(): String
     fun toIso(): String
     fun format(pattern: String): String
+    fun inZone(zone: TimeZone): ZonedDateTime
+    fun toLocal(): ZonedDateTime
     companion {
         fun now(): DateTime
         fun of(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0, millis: Int = 0): DateTime
         fun parse(text: String): Result<DateTime, String>
         fun fromEpochMillis(ms: Int): DateTime
         fun fromEpochSeconds(s: Int): DateTime
+    }
+}
+
+@native("NTimeZone")
+class TimeZone {
+    val id: String
+    fun offsetSeconds(at: DateTime): Int
+    fun abbreviation(at: DateTime): String
+    fun isDaylightTime(at: DateTime): Bool
+    companion {
+        fun of(id: String): Result<TimeZone, String>
+        fun utc(): TimeZone
+        fun local(): TimeZone
+        fun fixed(offsetMinutes: Int): TimeZone
+        fun available(): List<String>
+    }
+}
+
+/// A date and time in a time zone. Fields are the wall-clock time there.
+@native("NZonedDateTime")
+class ZonedDateTime {
+    val year: Int
+    val month: Int
+    val day: Int
+    val hour: Int
+    val minute: Int
+    val second: Int
+    val millis: Int
+    val dayOfWeek: Int
+    val dayOfYear: Int
+    val offsetSeconds: Int
+    val abbreviation: String
+    val zone: TimeZone
+    val epochMillis: Int
+    fun isDaylightTime(): Bool
+    fun toUtc(): DateTime
+    fun withZone(zone: TimeZone): ZonedDateTime
+    operator fun plus(d: Duration): ZonedDateTime
+    operator fun minus(d: Duration): ZonedDateTime
+    operator fun compareTo(other: ZonedDateTime): Int
+    fun plusDays(n: Int): ZonedDateTime
+    fun plusMonths(n: Int): ZonedDateTime
+    fun plusYears(n: Int): ZonedDateTime
+    fun startOfDay(): ZonedDateTime
+    fun isBefore(other: ZonedDateTime): Bool
+    fun isAfter(other: ZonedDateTime): Bool
+    fun date(): String
+    fun time(): String
+    fun toIso(): String
+    fun format(pattern: String): String
+    companion {
+        fun now(zone: TimeZone): ZonedDateTime
+        fun of(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0, millis: Int = 0, zone: TimeZone): ZonedDateTime
+        fun at(instant: DateTime, zone: TimeZone): ZonedDateTime
+        fun parse(text: String, zone: TimeZone): Result<ZonedDateTime, String>
     }
 }
