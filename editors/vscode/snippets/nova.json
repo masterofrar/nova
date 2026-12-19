@@ -421,5 +421,45 @@
       "}"
     ],
     "description": "Async TCP server: one task per connection, no thread held while waiting"
+  },
+  "HTTPS server": {
+    "prefix": "httpsserver",
+    "body": [
+      "val cert = TlsCertificate.fromFiles(\"${1:cert.pem}\", \"${2:key.pem}\")!!",
+      "val server = HttpServer()",
+      "server.get(\"/\") { req -> HttpResponse.text(\"${3:hello}\") }",
+      "server.listenTls(${4:8443}, cert)!!"
+    ],
+    "description": "An HTTPS server"
+  },
+  "WebSocket route": {
+    "prefix": "wsroute",
+    "body": [
+      "server.websocket(\"${1:/ws}\") { req, ws ->",
+      "    while (true) {",
+      "        val msg = ws.receiveText() ?: break",
+      "        ws.send(${2:msg})!!",
+      "    }",
+      "}"
+    ],
+    "description": "A WebSocket endpoint on an HttpServer"
+  },
+  "Encrypt text": {
+    "prefix": "encrypt",
+    "body": [
+      "val key = Crypto.newKey()",
+      "val secret = Crypto.encryptText(ref key, ${1:\"text\"})!!",
+      "val plain = Crypto.decryptText(ref key, secret)!!"
+    ],
+    "description": "Encrypt and decrypt with a random key"
+  },
+  "Zoned time": {
+    "prefix": "zoned",
+    "body": [
+      "val zone = TimeZone.of(\"${1:Asia/Baghdad}\")!!",
+      "val now = ZonedDateTime.now(zone)",
+      "println(now.format(\"${2:yyyy-MM-dd HH:mm zzz}\"))"
+    ],
+    "description": "The time in a time zone"
   }
 }

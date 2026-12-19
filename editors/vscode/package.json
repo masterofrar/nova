@@ -2,7 +2,7 @@
   "name": "nova-lang",
   "displayName": "Nova Language",
   "description": "Nova language support: syntax highlighting, errors as you type, hover types, go to definition, outline, snippets, and Run/Build commands.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "nova",
   "license": "MIT",
   "engines": {

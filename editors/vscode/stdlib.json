@@ -81,6 +81,407 @@
    ],
    "statics": []
   },
+  "Gzip": {
+   "kind": "object",
+   "module": "compress",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "compress",
+     "kind": "method",
+     "sig": "fun compress(bytes: ref List<UInt8>, level: Int = …): List<UInt8>"
+    },
+    {
+     "name": "compressText",
+     "kind": "method",
+     "sig": "fun compressText(text: String, level: Int = …): List<UInt8>"
+    },
+    {
+     "name": "decompress",
+     "kind": "method",
+     "sig": "fun decompress(bytes: ref List<UInt8>, maxSize: Int? = …): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "decompressText",
+     "kind": "method",
+     "sig": "fun decompressText(bytes: ref List<UInt8>, maxSize: Int? = …): Result<String, String>"
+    }
+   ]
+  },
+  "Zlib": {
+   "kind": "object",
+   "module": "compress",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "compress",
+     "kind": "method",
+     "sig": "fun compress(bytes: ref List<UInt8>, level: Int = …): List<UInt8>"
+    },
+    {
+     "name": "decompress",
+     "kind": "method",
+     "sig": "fun decompress(bytes: ref List<UInt8>, maxSize: Int? = …): Result<List<UInt8>, String>"
+    }
+   ]
+  },
+  "Deflate": {
+   "kind": "object",
+   "module": "compress",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "compress",
+     "kind": "method",
+     "sig": "fun compress(bytes: ref List<UInt8>, level: Int = …): List<UInt8>"
+    },
+    {
+     "name": "decompress",
+     "kind": "method",
+     "sig": "fun decompress(bytes: ref List<UInt8>, maxSize: Int? = …): Result<List<UInt8>, String>"
+    }
+   ]
+  },
+  "ZipWriter": {
+   "kind": "class",
+   "module": "compress",
+   "ctor": null,
+   "members": [
+    {
+     "name": "add",
+     "kind": "method",
+     "sig": "fun add(name: String, bytes: ref List<UInt8>)"
+    },
+    {
+     "name": "addText",
+     "kind": "method",
+     "sig": "fun addText(name: String, text: String)"
+    },
+    {
+     "name": "finish",
+     "kind": "method",
+     "sig": "fun finish(): List<UInt8>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "create",
+     "kind": "method",
+     "sig": "fun create(level: Int = …): ZipWriter"
+    }
+   ]
+  },
+  "ZipArchive": {
+   "kind": "class",
+   "module": "compress",
+   "ctor": null,
+   "members": [
+    {
+     "name": "names",
+     "kind": "method",
+     "sig": "fun names(): List<String>"
+    },
+    {
+     "name": "size",
+     "kind": "method",
+     "sig": "fun size(name: String): Int?"
+    },
+    {
+     "name": "read",
+     "kind": "method",
+     "sig": "fun read(name: String): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "readText",
+     "kind": "method",
+     "sig": "fun readText(name: String): Result<String, String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "open",
+     "kind": "method",
+     "sig": "fun open(bytes: ref List<UInt8>): Result<ZipArchive, String>"
+    }
+   ]
+  },
+  "Utf8": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "encode",
+     "kind": "method",
+     "sig": "fun encode(text: String): List<UInt8>"
+    },
+    {
+     "name": "decode",
+     "kind": "method",
+     "sig": "fun decode(bytes: ref List<UInt8>): Result<String, String>"
+    },
+    {
+     "name": "decodeLossy",
+     "kind": "method",
+     "sig": "fun decodeLossy(bytes: ref List<UInt8>): String"
+    }
+   ]
+  },
+  "SecureRandom": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "bytes",
+     "kind": "method",
+     "sig": "fun bytes(count: Int): List<UInt8>"
+    },
+    {
+     "name": "nextInt",
+     "kind": "method",
+     "sig": "fun nextInt(from: Int, until: Int): Int"
+    },
+    {
+     "name": "nextFloat",
+     "kind": "method",
+     "sig": "fun nextFloat(): Float"
+    },
+    {
+     "name": "token",
+     "kind": "method",
+     "sig": "fun token(byteCount: Int = …): String"
+    },
+    {
+     "name": "uuid",
+     "kind": "method",
+     "sig": "fun uuid(): String"
+    }
+   ]
+  },
+  "Crypto": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "sha1",
+     "kind": "method",
+     "sig": "fun sha1(bytes: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "sha256",
+     "kind": "method",
+     "sig": "fun sha256(bytes: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "sha384",
+     "kind": "method",
+     "sig": "fun sha384(bytes: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "sha512",
+     "kind": "method",
+     "sig": "fun sha512(bytes: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "hmacSha256",
+     "kind": "method",
+     "sig": "fun hmacSha256(key: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "hmacSha512",
+     "kind": "method",
+     "sig": "fun hmacSha512(key: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "hkdf",
+     "kind": "method",
+     "sig": "fun hkdf(secret: ref List<UInt8>, salt: ref List<UInt8>, info: String, length: Int): List<UInt8>"
+    },
+    {
+     "name": "pbkdf2",
+     "kind": "method",
+     "sig": "fun pbkdf2(password: String, salt: ref List<UInt8>, iterations: Int, length: Int): List<UInt8>"
+    },
+    {
+     "name": "constantTimeEquals",
+     "kind": "method",
+     "sig": "fun constantTimeEquals(a: ref List<UInt8>, b: ref List<UInt8>): Bool"
+    },
+    {
+     "name": "newKey",
+     "kind": "method",
+     "sig": "fun newKey(): List<UInt8>"
+    },
+    {
+     "name": "encrypt",
+     "kind": "method",
+     "sig": "fun encrypt(key: ref List<UInt8>, plaintext: ref List<UInt8>): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "decrypt",
+     "kind": "method",
+     "sig": "fun decrypt(key: ref List<UInt8>, encrypted: ref List<UInt8>): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "encryptText",
+     "kind": "method",
+     "sig": "fun encryptText(key: ref List<UInt8>, text: String): Result<String, String>"
+    },
+    {
+     "name": "decryptText",
+     "kind": "method",
+     "sig": "fun decryptText(key: ref List<UInt8>, encrypted: String): Result<String, String>"
+    }
+   ]
+  },
+  "Password": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "hash",
+     "kind": "method",
+     "sig": "fun hash(password: String): String"
+    },
+    {
+     "name": "verify",
+     "kind": "method",
+     "sig": "fun verify(password: String, hash: String): Bool"
+    },
+    {
+     "name": "needsRehash",
+     "kind": "method",
+     "sig": "fun needsRehash(hash: String): Bool"
+    }
+   ]
+  },
+  "ChaCha20Poly1305": {
+   "kind": "class",
+   "module": "crypto",
+   "ctor": null,
+   "members": [
+    {
+     "name": "seal",
+     "kind": "method",
+     "sig": "fun seal(nonce: ref List<UInt8>, plaintext: ref List<UInt8>, aad: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "open",
+     "kind": "method",
+     "sig": "fun open(nonce: ref List<UInt8>, encrypted: ref List<UInt8>, aad: ref List<UInt8>): Result<List<UInt8>, String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "create",
+     "kind": "method",
+     "sig": "fun create(key: ref List<UInt8>): Result<ChaCha20Poly1305, String>"
+    }
+   ]
+  },
+  "AesGcm": {
+   "kind": "class",
+   "module": "crypto",
+   "ctor": null,
+   "members": [
+    {
+     "name": "seal",
+     "kind": "method",
+     "sig": "fun seal(nonce: ref List<UInt8>, plaintext: ref List<UInt8>, aad: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "open",
+     "kind": "method",
+     "sig": "fun open(nonce: ref List<UInt8>, encrypted: ref List<UInt8>, aad: ref List<UInt8>): Result<List<UInt8>, String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "create",
+     "kind": "method",
+     "sig": "fun create(key: ref List<UInt8>): Result<AesGcm, String>"
+    }
+   ]
+  },
+  "KeyPair": {
+   "kind": "class",
+   "module": "crypto",
+   "ctor": null,
+   "members": [
+    {
+     "name": "publicKey",
+     "kind": "property",
+     "sig": "val publicKey: List<UInt8>"
+    },
+    {
+     "name": "secretKey",
+     "kind": "property",
+     "sig": "val secretKey: List<UInt8>"
+    }
+   ],
+   "statics": []
+  },
+  "X25519": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "generate",
+     "kind": "method",
+     "sig": "fun generate(): KeyPair"
+    },
+    {
+     "name": "publicKey",
+     "kind": "method",
+     "sig": "fun publicKey(secretKey: ref List<UInt8>): Result<List<UInt8>, String>"
+    },
+    {
+     "name": "sharedSecret",
+     "kind": "method",
+     "sig": "fun sharedSecret(secretKey: ref List<UInt8>, peerPublicKey: ref List<UInt8>): Result<List<UInt8>, String>"
+    }
+   ]
+  },
+  "Ed25519": {
+   "kind": "object",
+   "module": "crypto",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "generate",
+     "kind": "method",
+     "sig": "fun generate(): KeyPair"
+    },
+    {
+     "name": "fromSeed",
+     "kind": "method",
+     "sig": "fun fromSeed(seed: ref List<UInt8>): Result<KeyPair, String>"
+    },
+    {
+     "name": "sign",
+     "kind": "method",
+     "sig": "fun sign(secretKey: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>"
+    },
+    {
+     "name": "verify",
+     "kind": "method",
+     "sig": "fun verify(publicKey: ref List<UInt8>, message: ref List<UInt8>, signature: ref List<UInt8>): Bool"
+    }
+   ]
+  },
   "Json": {
    "kind": "class",
    "module": "data",
@@ -1386,6 +1787,156 @@
     }
    ]
   },
+  "TlsOptions": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "trust",
+     "kind": "method",
+     "sig": "fun trust(pem: String): TlsOptions"
+    },
+    {
+     "name": "trustOnly",
+     "kind": "method",
+     "sig": "fun trustOnly(pem: String): TlsOptions"
+    },
+    {
+     "name": "acceptInvalidCertificates",
+     "kind": "method",
+     "sig": "fun acceptInvalidCertificates(): TlsOptions"
+    },
+    {
+     "name": "serverName",
+     "kind": "method",
+     "sig": "fun serverName(name: String): TlsOptions"
+    },
+    {
+     "name": "alpn",
+     "kind": "method",
+     "sig": "fun alpn(protocols: List<String>): TlsOptions"
+    }
+   ],
+   "statics": [
+    {
+     "name": "create",
+     "kind": "method",
+     "sig": "fun create(): TlsOptions"
+    }
+   ]
+  },
+  "TlsCertificate": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [],
+   "statics": [
+    {
+     "name": "fromPem",
+     "kind": "method",
+     "sig": "fun fromPem(certificateChain: String, privateKey: String): Result<TlsCertificate, String>"
+    },
+    {
+     "name": "fromFiles",
+     "kind": "method",
+     "sig": "fun fromFiles(certificateFile: String, keyFile: String): Result<TlsCertificate, String>"
+    },
+    {
+     "name": "fromPkcs12",
+     "kind": "method",
+     "sig": "fun fromPkcs12(bytes: ref List<UInt8>, password: String): Result<TlsCertificate, String>"
+    }
+   ]
+  },
+  "TlsConnection": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "peerAddress",
+     "kind": "property",
+     "sig": "val peerAddress: String"
+    },
+    {
+     "name": "alpnProtocol",
+     "kind": "property",
+     "sig": "val alpnProtocol: String?"
+    },
+    {
+     "name": "setTimeout",
+     "kind": "method",
+     "sig": "fun setTimeout(timeout: Duration?)"
+    },
+    {
+     "name": "readLine",
+     "kind": "method",
+     "sig": "fun readLine(): String?"
+    },
+    {
+     "name": "read",
+     "kind": "method",
+     "sig": "fun read(maxBytes: Int = …): List<UInt8>"
+    },
+    {
+     "name": "readAll",
+     "kind": "method",
+     "sig": "fun readAll(): String"
+    },
+    {
+     "name": "write",
+     "kind": "method",
+     "sig": "fun write(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "writeLine",
+     "kind": "method",
+     "sig": "fun writeLine(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "writeBytes",
+     "kind": "method",
+     "sig": "fun writeBytes(bytes: ref List<UInt8>): Result<Unit, String>"
+    },
+    {
+     "name": "close",
+     "kind": "method",
+     "sig": "fun close()"
+    }
+   ],
+   "statics": [
+    {
+     "name": "connect",
+     "kind": "method",
+     "sig": "fun connect(host: String, port: Int = …, options: TlsOptions? = …, timeout: Duration? = …): Result<TlsConnection, String>"
+    }
+   ]
+  },
+  "TlsListener": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "localPort",
+     "kind": "property",
+     "sig": "val localPort: Int"
+    },
+    {
+     "name": "accept",
+     "kind": "method",
+     "sig": "fun accept(): Result<TlsConnection, String>"
+    }
+   ],
+   "statics": [
+    {
+     "name": "bind",
+     "kind": "method",
+     "sig": "fun bind(host: String, port: Int, certificate: TlsCertificate, alpn: List<String> = …): Result<TlsListener, String>"
+    }
+   ]
+  },
   "UdpPacket": {
    "kind": "class",
    "module": "net",
@@ -1646,6 +2197,11 @@
      "sig": "fun delete(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer"
     },
     {
+     "name": "websocket",
+     "kind": "method",
+     "sig": "fun websocket(path: String, handler: (HttpRequest, WebSocket) -> Unit): HttpServer"
+    },
+    {
      "name": "setMaxBodySize",
      "kind": "method",
      "sig": "fun setMaxBodySize(bytes: Int)"
@@ -1654,6 +2210,11 @@
      "name": "setLogging",
      "kind": "method",
      "sig": "fun setLogging(on: Bool)"
+    },
+    {
+     "name": "setCompression",
+     "kind": "method",
+     "sig": "fun setCompression(on: Bool)"
     },
     {
      "name": "isRunning",
@@ -1669,6 +2230,16 @@
      "name": "listen",
      "kind": "method",
      "sig": "fun listen(port: Int = …, host: String = …): Result<Unit, String>"
+    },
+    {
+     "name": "startTls",
+     "kind": "method",
+     "sig": "fun startTls(port: Int, certificate: TlsCertificate, host: String = …): Result<Int, String>"
+    },
+    {
+     "name": "listenTls",
+     "kind": "method",
+     "sig": "fun listenTls(port: Int, certificate: TlsCertificate, host: String = …): Result<Unit, String>"
     },
     {
      "name": "stop",
@@ -1730,6 +2301,21 @@
      "sig": "fun setTimeout(timeout: Duration)"
     },
     {
+     "name": "trust",
+     "kind": "method",
+     "sig": "fun trust(pem: String)"
+    },
+    {
+     "name": "acceptInvalidCertificates",
+     "kind": "method",
+     "sig": "fun acceptInvalidCertificates(on: Bool)"
+    },
+    {
+     "name": "setHttp2",
+     "kind": "method",
+     "sig": "fun setHttp2(on: Bool)"
+    },
+    {
      "name": "urlEncode",
      "kind": "method",
      "sig": "fun urlEncode(text: String): String"
@@ -1738,6 +2324,83 @@
      "name": "urlDecode",
      "kind": "method",
      "sig": "fun urlDecode(text: String): String"
+    }
+   ]
+  },
+  "WebSocketMessage": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "isText",
+     "kind": "method",
+     "sig": "fun isText(): Bool"
+    },
+    {
+     "name": "text",
+     "kind": "property",
+     "sig": "val text: String"
+    },
+    {
+     "name": "bytes",
+     "kind": "property",
+     "sig": "val bytes: List<UInt8>"
+    }
+   ],
+   "statics": []
+  },
+  "WebSocket": {
+   "kind": "class",
+   "module": "net",
+   "ctor": null,
+   "members": [
+    {
+     "name": "isOpen",
+     "kind": "method",
+     "sig": "fun isOpen(): Bool"
+    },
+    {
+     "name": "receive",
+     "kind": "method",
+     "sig": "fun receive(): WebSocketMessage?"
+    },
+    {
+     "name": "receiveText",
+     "kind": "method",
+     "sig": "fun receiveText(): String?"
+    },
+    {
+     "name": "send",
+     "kind": "method",
+     "sig": "fun send(text: String): Result<Unit, String>"
+    },
+    {
+     "name": "sendBytes",
+     "kind": "method",
+     "sig": "fun sendBytes(bytes: ref List<UInt8>): Result<Unit, String>"
+    },
+    {
+     "name": "ping",
+     "kind": "method",
+     "sig": "fun ping(): Result<Unit, String>"
+    },
+    {
+     "name": "close",
+     "kind": "method",
+     "sig": "fun close(code: Int = …, reason: String = …)"
+    },
+    {
+     "name": "setMaxMessageSize",
+     "kind": "method",
+     "sig": "fun setMaxMessageSize(bytes: Int)"
+    }
+   ],
+   "statics": [
+    {
+     "name": "connect",
+     "kind": "method",
+     "sig": "fun connect(url: String, options: TlsOptions? = …, headers: Map<String, String>? = …): Result<WebSocket, String>"
     }
    ]
   },
@@ -3607,6 +4270,31 @@
      "name": "constantTimeEquals",
      "kind": "method",
      "sig": "fun constantTimeEquals(a: String, b: String): Bool"
+    },
+    {
+     "name": "sha1",
+     "kind": "method",
+     "sig": "fun sha1(text: String): String"
+    },
+    {
+     "name": "sha384",
+     "kind": "method",
+     "sig": "fun sha384(text: String): String"
+    },
+    {
+     "name": "sha512",
+     "kind": "method",
+     "sig": "fun sha512(text: String): String"
+    },
+    {
+     "name": "sha512",
+     "kind": "method",
+     "sig": "fun sha512(bytes: ref List<UInt8>): String"
+    },
+    {
+     "name": "hmacSha512",
+     "kind": "method",
+     "sig": "fun hmacSha512(key: String, message: String): String"
     }
    ]
   },
@@ -4191,6 +4879,16 @@
      "name": "format",
      "kind": "method",
      "sig": "fun format(pattern: String): String"
+    },
+    {
+     "name": "inZone",
+     "kind": "method",
+     "sig": "fun inZone(zone: TimeZone): ZonedDateTime"
+    },
+    {
+     "name": "toLocal",
+     "kind": "method",
+     "sig": "fun toLocal(): ZonedDateTime"
     }
    ],
    "statics": [
@@ -4218,6 +4916,234 @@
      "name": "fromEpochSeconds",
      "kind": "method",
      "sig": "fun fromEpochSeconds(s: Int): DateTime"
+    }
+   ]
+  },
+  "TimeZone": {
+   "kind": "class",
+   "module": "time",
+   "ctor": null,
+   "members": [
+    {
+     "name": "id",
+     "kind": "property",
+     "sig": "val id: String"
+    },
+    {
+     "name": "offsetSeconds",
+     "kind": "method",
+     "sig": "fun offsetSeconds(at: DateTime): Int"
+    },
+    {
+     "name": "abbreviation",
+     "kind": "method",
+     "sig": "fun abbreviation(at: DateTime): String"
+    },
+    {
+     "name": "isDaylightTime",
+     "kind": "method",
+     "sig": "fun isDaylightTime(at: DateTime): Bool"
+    }
+   ],
+   "statics": [
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(id: String): Result<TimeZone, String>"
+    },
+    {
+     "name": "utc",
+     "kind": "method",
+     "sig": "fun utc(): TimeZone"
+    },
+    {
+     "name": "local",
+     "kind": "method",
+     "sig": "fun local(): TimeZone"
+    },
+    {
+     "name": "fixed",
+     "kind": "method",
+     "sig": "fun fixed(offsetMinutes: Int): TimeZone"
+    },
+    {
+     "name": "available",
+     "kind": "method",
+     "sig": "fun available(): List<String>"
+    }
+   ]
+  },
+  "ZonedDateTime": {
+   "kind": "class",
+   "module": "time",
+   "ctor": null,
+   "members": [
+    {
+     "name": "year",
+     "kind": "property",
+     "sig": "val year: Int"
+    },
+    {
+     "name": "month",
+     "kind": "property",
+     "sig": "val month: Int"
+    },
+    {
+     "name": "day",
+     "kind": "property",
+     "sig": "val day: Int"
+    },
+    {
+     "name": "hour",
+     "kind": "property",
+     "sig": "val hour: Int"
+    },
+    {
+     "name": "minute",
+     "kind": "property",
+     "sig": "val minute: Int"
+    },
+    {
+     "name": "second",
+     "kind": "property",
+     "sig": "val second: Int"
+    },
+    {
+     "name": "millis",
+     "kind": "property",
+     "sig": "val millis: Int"
+    },
+    {
+     "name": "dayOfWeek",
+     "kind": "property",
+     "sig": "val dayOfWeek: Int"
+    },
+    {
+     "name": "dayOfYear",
+     "kind": "property",
+     "sig": "val dayOfYear: Int"
+    },
+    {
+     "name": "offsetSeconds",
+     "kind": "property",
+     "sig": "val offsetSeconds: Int"
+    },
+    {
+     "name": "abbreviation",
+     "kind": "property",
+     "sig": "val abbreviation: String"
+    },
+    {
+     "name": "zone",
+     "kind": "property",
+     "sig": "val zone: TimeZone"
+    },
+    {
+     "name": "epochMillis",
+     "kind": "property",
+     "sig": "val epochMillis: Int"
+    },
+    {
+     "name": "isDaylightTime",
+     "kind": "method",
+     "sig": "fun isDaylightTime(): Bool"
+    },
+    {
+     "name": "toUtc",
+     "kind": "method",
+     "sig": "fun toUtc(): DateTime"
+    },
+    {
+     "name": "withZone",
+     "kind": "method",
+     "sig": "fun withZone(zone: TimeZone): ZonedDateTime"
+    },
+    {
+     "name": "plus",
+     "kind": "method",
+     "sig": "fun plus(d: Duration): ZonedDateTime"
+    },
+    {
+     "name": "minus",
+     "kind": "method",
+     "sig": "fun minus(d: Duration): ZonedDateTime"
+    },
+    {
+     "name": "compareTo",
+     "kind": "method",
+     "sig": "fun compareTo(other: ZonedDateTime): Int"
+    },
+    {
+     "name": "plusDays",
+     "kind": "method",
+     "sig": "fun plusDays(n: Int): ZonedDateTime"
+    },
+    {
+     "name": "plusMonths",
+     "kind": "method",
+     "sig": "fun plusMonths(n: Int): ZonedDateTime"
+    },
+    {
+     "name": "plusYears",
+     "kind": "method",
+     "sig": "fun plusYears(n: Int): ZonedDateTime"
+    },
+    {
+     "name": "startOfDay",
+     "kind": "method",
+     "sig": "fun startOfDay(): ZonedDateTime"
+    },
+    {
+     "name": "isBefore",
+     "kind": "method",
+     "sig": "fun isBefore(other: ZonedDateTime): Bool"
+    },
+    {
+     "name": "isAfter",
+     "kind": "method",
+     "sig": "fun isAfter(other: ZonedDateTime): Bool"
+    },
+    {
+     "name": "date",
+     "kind": "method",
+     "sig": "fun date(): String"
+    },
+    {
+     "name": "time",
+     "kind": "method",
+     "sig": "fun time(): String"
+    },
+    {
+     "name": "toIso",
+     "kind": "method",
+     "sig": "fun toIso(): String"
+    },
+    {
+     "name": "format",
+     "kind": "method",
+     "sig": "fun format(pattern: String): String"
+    }
+   ],
+   "statics": [
+    {
+     "name": "now",
+     "kind": "method",
+     "sig": "fun now(zone: TimeZone): ZonedDateTime"
+    },
+    {
+     "name": "of",
+     "kind": "method",
+     "sig": "fun of(year: Int, month: Int, day: Int, hour: Int = …, minute: Int = …, second: Int = …, millis: Int = …, zone: TimeZone): ZonedDateTime"
+    },
+    {
+     "name": "at",
+     "kind": "method",
+     "sig": "fun at(instant: DateTime, zone: TimeZone): ZonedDateTime"
+    },
+    {
+     "name": "parse",
+     "kind": "method",
+     "sig": "fun parse(text: String, zone: TimeZone): Result<ZonedDateTime, String>"
     }
    ]
   }
@@ -4293,6 +5219,12 @@
   }
  ],
  "extensions": [
+  {
+   "receiver": "String",
+   "name": "toBytes",
+   "kind": "method",
+   "sig": "fun String.toBytes(): List<UInt8>"
+  },
   {
    "receiver": "String",
    "name": "toRegex",

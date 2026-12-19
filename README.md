@@ -69,7 +69,7 @@ On Windows, run the compiler as `python nova run hello.nv`.
 
 ## VS Code
 
-The `editors/nova-lang-0.8.0.vsix` file adds Nova support to VS Code. It gives you:
+The `editors/nova-lang-0.9.0.vsix` file adds Nova support to VS Code. It gives you:
 
 - syntax colors and code shortcuts
 - errors underlined as you type
