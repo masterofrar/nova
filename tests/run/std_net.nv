@@ -23,6 +23,6 @@ fun main() {
     val pkt = b.receive()!!
     println("${pkt.text} from port ${pkt.port == a.localPort}")
     println(TcpConnection.connect("127.0.0.1", 1, 1.sec).isErr())
-    println(Http.get("https://example.com").errorOrNull())
+    println(Http.get("ftp://example.com").errorOrNull())
     println(Http.urlEncode("a b&c=d/é"))
 }

@@ -14,6 +14,19 @@ fn resolve(host: &str, port: i64) -> Result<std::net::SocketAddr, Str> {
         .next().ok_or_else(|| s(format!("'{}' has no address", host)))
 }
 
+/// Connect to the first address of `host` that answers (a name can have IPv6 and IPv4 addresses).
+fn connect_any(host: &str, port: i64, timeout: Option<std::time::Duration>) -> Result<TcpStream, Str> {
+    if !(0..=65535).contains(&port) { return Err(s(format!("port {} is out of range (0-65535)", port))); }
+    let addrs: Vec<std::net::SocketAddr> = (host, port as u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host, e)))?.collect();
+    if addrs.is_empty() { return Err(s(format!("'{}' has no address", host))); }
+    let mut last = None;
+    for a in &addrs {
+        let r = match timeout { Some(t) => TcpStream::connect_timeout(a, t), None => TcpStream::connect(a) };
+        match r { Ok(st) => return Ok(st), Err(e) => last = Some(e) }
+    }
+    Err(s(format!("can't connect to {}:{}: {}", host, port, last.unwrap())))
+}
+
 // ---------------------------------------------------------------- DNS
 
 pub struct NDns;
@@ -63,9 +76,7 @@ impl NTcpConnection {
         crate::conc::Task::spawn_thread(move || NTcpConnection::connect(host, port, timeout)).wait().await
     }
     pub fn connect(host: Str, port: i64, timeout: Option<NDuration>) -> Result<NTcpConnection, Str> {
-        let addr = resolve(host.as_str(), port)?;
-        let st = match timeout { Some(t) => TcpStream::connect_timeout(&addr, t.std()), None => TcpStream::connect(addr) }
-            .map_err(|e| s(format!("can't connect to {}:{}: {}", host.as_str(), port, e)))?;
+        let st = connect_any(host.as_str(), port, timeout.map(|t| t.std()))?;
         Self::wrap(st)
     }
     pub fn peerAddress(&self) -> Str { s(self.0.peer.as_str()) }
@@ -731,8 +742,7 @@ impl NHttp {
         for _ in 0..6 {
             let u = parse_url(&url)?;
             let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
-            let addr = resolve(&u.host, u.port as i64)?;
-            let sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| s(format!("can't connect to {}:{}: {}", u.host, u.port, e)))?;
+            let sock = connect_any(&u.host, u.port as i64, Some(timeout))?;
             let _ = sock.set_nodelay(true);
             let default_port = if u.tls { 443 } else { 80 };
             let host_hdr = if u.port == default_port { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
@@ -851,9 +861,8 @@ impl NTlsConnection {
     fn wrap(st: TlsStream) -> NTlsConnection { NTlsConnection(Arc::new(TlsConn { st, pending: Mutex::new(Vec::new()) })) }
 
     pub fn connect(host: Str, port: i64, options: Option<NTlsOptions>, timeout: Option<NDuration>) -> Result<NTlsConnection, Str> {
-        let addr = resolve(host.as_str(), port)?;
         let t = timeout.map(|t| t.std()).unwrap_or(HANDSHAKE_TIMEOUT);
-        let sock = TcpStream::connect_timeout(&addr, t).map_err(|e| s(format!("can't connect to {}:{}: {}", host.as_str(), port, e)))?;
+        let sock = connect_any(host.as_str(), port, Some(t))?;
         let _ = sock.set_nodelay(true);
         let opts = options.map(|o| o.0).unwrap_or_default();
         let st = TlsStream::connect(sock, host.as_str(), &opts, t).map_err(|e| s(format!("{}:{}: {}", host.as_str(), port, e)))?;
@@ -1019,8 +1028,7 @@ impl NWebSocket {
             else { return Err(s(format!("'{}' is not a ws:// or wss:// URL", u))) };
         let p = parse_url(&format!("{}://{}", if tls { "https" } else { "http" }, rest))?;
         let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
-        let sock = TcpStream::connect_timeout(&resolve(&p.host, p.port as i64)?, timeout)
-            .map_err(|e| s(format!("can't connect to {}:{}: {}", p.host, p.port, e)))?;
+        let sock = connect_any(&p.host, p.port as i64, Some(timeout))?;
         let _ = sock.set_nodelay(true);
         let key = crate::NBase64::encodeBytes(&crate::stdcrypto::random_bytes(16)).as_str().to_string();
         let default_port = if tls { 443 } else { 80 };
