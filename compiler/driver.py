@@ -23,8 +23,8 @@ USAGE = """Nova {v} - a simple, safe systems language
 
 usage:
   nova run <file.nv> [args...]     compile and run
-  nova build <file.nv> [-o out] [--release]
-                                   compile to a native executable
+  nova build <file.nv> [-o out] [--release | --small]
+                                   compile to a native executable (--small: optimized for size)
   nova build <file.nv> --lib [--release]
                                    compile the @export functions into a C library
                                    (shared + static) and write a C header <name>.h
@@ -202,6 +202,13 @@ overflow-checks = true
 [profile.release]
 opt-level = 3
 overflow-checks = true
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.small]
+inherits = "release"
+opt-level = "s"
 """
     tp = os.path.join(d, "Cargo.toml")
     if not os.path.exists(tp) or open(tp).read() != toml:
@@ -280,7 +287,9 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
     target = os.path.join(BUILD_ROOT, "target")
     cmd = [cargo, "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
-    if release:
+    if release == "small":
+        cmd += ["--profile", "small"]
+    elif release:
         cmd.append("--release")
     if cross:
         cmd += ["--target", tgt.triple]
@@ -340,7 +349,7 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             print("nova: the Rust build failed (see above)", file=sys.stderr)
             sys.exit(1)
         fail(errors)
-    outdir = os.path.join(target, *([tgt.triple] if cross else []), "release" if release else "debug")
+    outdir = os.path.join(target, *([tgt.triple] if cross else []), "small" if release == "small" else "release" if release else "debug")
     if lib:
         return outdir, pkg
     exe = os.path.join(outdir, pkg + tgt.exe_ext)
@@ -360,7 +369,7 @@ def build_universal(path, argv):
     if T.host().os != "macos" or not shutil.which("lipo"):
         target_error(T.TargetError("macos-universal is built on a Mac (it uses Apple's lipo tool)",
                                    hint="on a Mac: nova build app.nv --target macos-universal; or use the GitHub workflow"))
-    release = "--release" in argv
+    release = "small" if "--small" in argv else "--release" in argv
     out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.splitext(os.path.basename(path))[0] + "-macos-universal"
     parts = []
     for name in ("macos-x64", "macos-arm64"):
@@ -463,7 +472,7 @@ def main(argv=None):
     if cmd == "build" and tgt == T.UNIVERSAL:
         return build_universal(path, argv)
     if cmd == "build" and "--lib" in argv:
-        release = "--release" in argv
+        release = "small" if "--small" in argv else "--release" in argv
         checker, _ = front_end(path, lib=True, target=tgt)
         rust = generate_for(checker)
         outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
@@ -483,7 +492,7 @@ def main(argv=None):
         print("built " + ", ".join(sorted(made)))
         return 0
     if cmd == "build":
-        release = "--release" in argv
+        release = "small" if "--small" in argv else "--release" in argv
         out = None
         if "-o" in argv:
             i = argv.index("-o")

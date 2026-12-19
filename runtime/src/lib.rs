@@ -235,15 +235,24 @@ pub trait ListExt<T> {
     fn last_or_null(&self) -> Option<&T>;
 }
 
+/// The error for a bad index, kept out of line so list reads and writes stay small and fast.
+#[cold]
+#[inline(never)]
+pub fn index_out_of_bounds(i: i64, n: usize, what: &str) -> ! {
+    panic!("index {} out of bounds for {} of size {}", i, what, n)
+}
+
 impl<T> ListExt<T> for Vec<T> {
+    #[inline(always)]
     fn size(&self) -> i64 { self.len() as i64 }
+    #[inline(always)]
     fn get_at(&self, i: i64) -> &T {
-        let n = self.len();
-        self.get(i as usize).unwrap_or_else(|| panic!("index {} out of bounds for list of size {}", i, n))
+        match self.get(i as usize) { Some(x) => x, None => index_out_of_bounds(i, self.len(), "list") }
     }
+    #[inline(always)]
     fn set_at(&mut self, i: i64, v: T) {
         let n = self.len();
-        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => panic!("index {} out of bounds for list of size {}", i, n) }
+        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => index_out_of_bounds(i, n, "list") }
     }
     fn add(&mut self, v: T) { self.push(v) }
     fn remove_at(&mut self, i: i64) -> T {
@@ -265,13 +274,14 @@ pub trait SliceExt<T> {
 }
 impl<T> SliceExt<T> for [T] {
     fn size(&self) -> i64 { self.len() as i64 }
+    #[inline(always)]
     fn get_at(&self, i: i64) -> &T {
-        let n = self.len();
-        self.get(i as usize).unwrap_or_else(|| panic!("index {} out of bounds for array of size {}", i, n))
+        match self.get(i as usize) { Some(x) => x, None => index_out_of_bounds(i, self.len(), "array") }
     }
+    #[inline(always)]
     fn set_at(&mut self, i: i64, v: T) {
         let n = self.len();
-        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => panic!("index {} out of bounds for array of size {}", i, n) }
+        match self.get_mut(i as usize) { Some(slot) => *slot = v, None => index_out_of_bounds(i, n, "array") }
     }
     fn first_or_null(&self) -> Option<&T> { self.first() }
     fn last_or_null(&self) -> Option<&T> { self.last() }
@@ -285,8 +295,13 @@ pub fn join_to_string<T: Show>(v: &[T], sep: &str) -> Str {
 }
 
 /// Integer division and remainder with Kotlin semantics (panics on zero).
-pub fn idiv(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.wrapping_div(b) }
-pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { panic!("division by zero") } a.wrapping_rem(b) }
+#[cold]
+#[inline(never)]
+fn division_by_zero() -> ! { panic!("division by zero") }
+#[inline(always)]
+pub fn idiv(a: i64, b: i64) -> i64 { if b == 0 { division_by_zero() } a.wrapping_div(b) }
+#[inline(always)]
+pub fn irem(a: i64, b: i64) -> i64 { if b == 0 { division_by_zero() } a.wrapping_rem(b) }
 
 /// Clean panic output: Nova programs print `error: <message>` and exit with code 1.
 pub fn install_panic_hook() {
@@ -379,12 +394,63 @@ impl Show for IntRange {
 
 // ---------------------------------------------------------------- maps
 
+/// The hash function behind Nova's Map and Set: a fast multiply-and-fold hash with a random key
+/// chosen when the program starts (so an attacker can't predict collisions), several times faster
+/// than Rust's default SipHash on short keys like words and numbers.
+#[derive(Clone, Copy)]
+pub struct FastState { seed: u64 }
+impl Default for FastState {
+    fn default() -> Self {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = *SEED.get_or_init(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(0x9E37_79B9_7F4A_7C15);
+            h.finish() | 1
+        });
+        FastState { seed }
+    }
+}
+impl std::hash::BuildHasher for FastState {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher { FastHasher { h: self.seed } }
+}
+pub struct FastHasher { h: u64 }
+impl FastHasher {
+    #[inline(always)]
+    fn mix(&mut self, x: u64) {
+        let m = ((self.h ^ x) as u128).wrapping_mul(0x5851_F42D_4C95_7F2D_u128 ^ 0xA076_1D64_78BD_642F);
+        self.h = (m as u64) ^ ((m >> 64) as u64);
+    }
+}
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks { self.mix(u64::from_le_bytes(c.try_into().unwrap())); }
+        let rest = chunks.remainder();
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        self.mix(u64::from_le_bytes(last) ^ ((bytes.len() as u64) << 56));
+    }
+    #[inline] fn write_u8(&mut self, i: u8) { self.mix(i as u64) }
+    #[inline] fn write_u32(&mut self, i: u32) { self.mix(i as u64) }
+    #[inline] fn write_u64(&mut self, i: u64) { self.mix(i) }
+    #[inline] fn write_i64(&mut self, i: i64) { self.mix(i as u64) }
+    #[inline] fn write_usize(&mut self, i: usize) { self.mix(i as u64) }
+    #[inline] fn finish(&self) -> u64 {
+        let m = (self.h as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (m as u64) ^ ((m >> 64) as u64)
+    }
+}
+pub type FastMap<K, V> = std::collections::HashMap<K, V, FastState>;
+
 /// Nova `Map<K, V>`: a hash map that keeps insertion order (like Kotlin's).
 #[derive(Clone)]
-pub struct NMap<K, V> { pub(crate) keys: Vec<K>, pub(crate) vals: Vec<V>, idx: std::collections::HashMap<K, usize> }
+pub struct NMap<K, V> { pub(crate) keys: Vec<K>, pub(crate) vals: Vec<V>, idx: FastMap<K, usize> }
 
 impl<K: Clone + Eq + std::hash::Hash, V: Clone> NMap<K, V> {
-    pub fn new() -> Self { NMap { keys: Vec::new(), vals: Vec::new(), idx: std::collections::HashMap::new() } }
+    pub fn new() -> Self { NMap { keys: Vec::new(), vals: Vec::new(), idx: FastMap::default() } }
     pub fn size(&self) -> i64 { self.keys.len() as i64 }
     pub fn is_empty(&self) -> bool { self.keys.is_empty() }
     pub fn get(&self, k: &K) -> Option<&V> { self.idx.get(k).map(|&i| &self.vals[i]) }
@@ -455,10 +521,10 @@ impl Show for NStrBuf { fn show(&self) -> String { self.0.clone() } }
 
 /// Nova `Set<T>`: unique elements, kept in insertion order (like Kotlin's setOf).
 #[derive(Clone)]
-pub struct NSet<T> { items: Vec<T>, idx: std::collections::HashMap<T, usize> }
+pub struct NSet<T> { items: Vec<T>, idx: FastMap<T, usize> }
 
 impl<T: Clone + Eq + std::hash::Hash> NSet<T> {
-    pub fn new() -> Self { NSet { items: Vec::new(), idx: std::collections::HashMap::new() } }
+    pub fn new() -> Self { NSet { items: Vec::new(), idx: FastMap::default() } }
     pub fn from_vec(v: Vec<T>) -> Self { let mut s = NSet::new(); for x in v { s.add(x); } s }
     pub fn add(&mut self, x: T) -> bool {
         if self.idx.contains_key(&x) { return false; }
@@ -586,10 +652,9 @@ pub fn lview<T>(v: &[T], from: i64, to: i64) -> &[T] {
     }
     &v[from as usize..to as usize]
 }
+#[inline(always)]
 pub fn lget<T>(v: &[T], i: i64) -> &T {
-    let n = v.len();
-    if i < 0 || i as usize >= n { panic!("index {} out of bounds for list of size {}", i, n) }
-    &v[i as usize]
+    match v.get(i as usize) { Some(x) => x, None => index_out_of_bounds(i, v.len(), "list") }
 }
 pub fn lget_or_null<T>(v: &[T], i: i64) -> Option<&T> { if i < 0 { None } else { v.get(i as usize) } }
 

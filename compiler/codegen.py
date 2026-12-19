@@ -1449,7 +1449,7 @@ class Gen:
             return
         var = rid(s.var)
         if s.iter_kind == "range":
-            it = f"({self.gen(s.iterable)})"
+            it = f"({self.native_range(s.iterable) or self.gen(s.iterable)})"
         elif s.iter_kind == "string":
             it = f"({self.place(s.iterable)}).as_str().chars().collect::<Vec<char>>()"
         elif s.iter_kind == "channel":
@@ -1725,15 +1725,40 @@ class Gen:
     def g_NullLit(self, e, mode):
         return "None"
 
+    # Types whose Rust Display text is exactly what Nova prints (no Float: Nova shows 1.0, Rust 1).
+    DISPLAY_PRIMS = {"Int", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64", "Size", "Bool", "Char"}
+
+    def fmt_pieces(self, e, fmt, args):
+        """Flatten `"a" + x + "b${y}"` into one format! call: literals go into the format string,
+        Strings and numbers are formatted in place, so building a string allocates once."""
+        t = strip_ref(e.ty)
+        if isinstance(e, A.StrLit):
+            fmt.append(e.value.replace("{", "{{").replace("}", "}}"))
+        elif isinstance(e, A.Binary) and getattr(e, "string_concat", False):
+            self.fmt_pieces(e.left, fmt, args)
+            self.fmt_pieces(e.right, fmt, args)
+        elif isinstance(e, A.Template):
+            for p in e.parts:
+                if isinstance(p, str):
+                    fmt.append(p.replace("{", "{{").replace("}", "}}"))
+                else:
+                    self.fmt_pieces(p, fmt, args)
+        elif (isinstance(e, A.Call) and isinstance(e.callee, A.Member) and e.callee.name == "toString"
+              and not e.args and not e.callee.safe
+              and isinstance(strip_ref(getattr(e.callee.obj, "ty", None)), Prim)
+              and strip_ref(e.callee.obj.ty).name in self.DISPLAY_PRIMS):
+            self.fmt_pieces(e.callee.obj, fmt, args)
+        elif t is STRING or (isinstance(t, Prim) and t.name in self.DISPLAY_PRIMS):
+            fmt.append("{}")
+            args.append(f"({self.place(e)})")
+        else:
+            fmt.append("{}")
+            args.append(f"show(&({self.place(e)}))")
+
     def g_Template(self, e, mode):
         fmt = []
         args = []
-        for p in e.parts:
-            if isinstance(p, str):
-                fmt.append(p.replace("{", "{{").replace("}", "}}"))
-            else:
-                fmt.append("{}")
-                args.append(f"show(&({self.place(p)}))")
+        self.fmt_pieces(e, fmt, args)
         f = rust_str("".join(fmt))
         if not args:
             return f"Str::new({f})"
@@ -1942,7 +1967,7 @@ class Gen:
                 return f"{code}.clone()" if not is_copy(e.ty) else f"(*{code})"
             return code
         if e.kind == "map":
-            return f"({obj}).get(&({idx})).cloned()"
+            return f"({obj}).get({self.ref_of(e.index)}).cloned()"
         if e.kind == "string":
             return f"({obj}).char_at({idx})"
         return "()"
@@ -2005,7 +2030,11 @@ class Gen:
             if rt is STRING:
                 return f"({r}).contains({l})"
         if getattr(e, "string_concat", False):
-            return f"Str::from(format!(\"{{}}{{}}\", show(&({self.place(e.left)})), show(&({self.place(e.right)}))))"
+            fmt, args = [], []
+            self.fmt_pieces(e, fmt, args)
+            if not args:
+                return f"Str::new({rust_str(''.join(fmt))})"
+            return f"Str::from(format!({rust_str(''.join(fmt))}, {', '.join(args)}))"
         if op in ("==", "!=") and getattr(e, "any_eq", False):
             a, o = (e.left, e.right) if strip_ref(e.left.ty) is ANY else (e.right, e.left)
             code = f"({self.place(a)}).eq_val(&({self.gen(o)}))"
@@ -2033,6 +2062,20 @@ class Gen:
         l = self.gen(e.left)
         r = self.gen(e.right)
         return f"({l} {op} {r})"
+
+    def native_range(self, e):
+        """A for loop over a step-1 range uses Rust's own range, which the optimizer turns into a plain
+        counting loop (Nova's general IntRange handles steps and overflow at every iteration)."""
+        if isinstance(e, A.RangeExpr) and e.step is None:
+            a, b = self.gen(e.start), self.gen(e.end)
+            if e.kind == "until":
+                return f"({a})..({b})"
+            if e.kind == "..":
+                return f"({a})..=({b})"
+            return f"(({b})..=({a})).rev()"
+        if isinstance(e, A.Member) and e.name == "indices" and isinstance(getattr(e, "obj_ty", None), ListTy):
+            return f"0_i64..(({self.place(e.obj)}).len() as i64)"
+        return None
 
     def g_RangeExpr(self, e, mode):
         a = self.gen(e.start)

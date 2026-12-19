@@ -59,6 +59,7 @@ Or do it by hand:
 ./nova run examples/hello.nv          # compile and run
 ./nova build examples/shapes.nv --release -o shapes
 ./shapes                              # a standalone native program
+./nova build examples/shapes.nv --small -o shapes   # optimized for size instead of speed
 ./nova check myprogram.nv             # report errors without building
 ./nova test tests/unit/shop_test.nv   # run a file's @Test functions
 ./nova run examples/http_server.nv    # a JSON web API that tests itself
@@ -1308,6 +1309,37 @@ Inheritance is lowered to Rust in four steps:
 
 `nova emit-rust file.nv` shows the generated code.
 
+### Speed and program size
+
+`--release` builds use link-time optimization and strip symbols. `--small` optimizes for size
+instead (about 5–10% slower). Time in seconds, best of 3 runs, on x86-64 Linux:
+
+| Program | C (gcc -O2) | Rust | Nova `--release` |
+|---|---|---|---|
+| `fib(38)`, recursive calls | 0.07 | 0.14 | 0.21 |
+| prime sieve, 30 million entries | 0.17 | 0.20 | 0.20 |
+| Mandelbrot, 1200×1200 | 0.27 | 0.28 | 0.28 |
+| 200,000 objects, 200 steps | 0.07 | 0.09 | 0.08 |
+| 2 million map updates with string keys | 0.30 | 0.26 | 0.42 |
+
+- **Number-heavy code and objects run as fast as Rust.**
+- **Recursive integer code is slower because Nova checks every addition for overflow** (Rust's
+  release builds don't). Without those checks `fib` takes 0.12 s.
+- **Map-heavy code is about 1.5× Rust.** Nova strings are shared and immutable, which costs a
+  copy when one is built.
+
+Size of the stripped program:
+
+| Program | `--release` | `--small` |
+|---|---|---|
+| hello | 318 KB | 302 KB |
+| JSON round trip | 518 KB | 471 KB |
+| HTTP server with JSON API | 797 KB | 698 KB |
+
+About 280 KB of every program is Rust's standard library, which is linked into the program so
+that it runs without installing anything. A C program is smaller because it uses the C library
+already on the system. To run the comparison yourself: `python benchmarks/run.py`.
+
 ```
 compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  borrows.py  codegen.py
             derive.py (@derive)  reflectgen.py (@Reflect tables, JSON codecs)  consteval.py (const fun)
@@ -1318,6 +1350,7 @@ runtime/    nova_rt Rust crate: strings, printing, collections, concurrency (con
             library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite)
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime
             errors), unit/ (files for `nova test`)
+benchmarks/ the speed comparison above: each program in Nova, C and Rust, and run.py
 examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
             http_server (a JSON API that tests itself), reflection, json_roundtrip, clib (a C program
             calling a Nova library)

@@ -1,0 +1,32 @@
+// String concatenation and templates build the text in one go; these are the cases that must
+// print exactly as before.
+class Point(val x: Int, val y: Int) {
+    override fun toString(): String = "($x, $y)"
+}
+
+fun main() {
+    val n = 42
+    val f = 1.0
+    val half = 0.5
+    val c = 'z'
+    val b = true
+    val name: String? = null
+    val small: Int8 = 7
+    val p = Point(1, 2)
+    println("n=" + n + " f=" + f + " half=" + half)
+    println("c=" + c + " b=" + b + " null=" + name)
+    println("braces {} and {{x}}: " + n.toString() + "{" + f.toString() + "}")
+    println("nested ${"in" + n} and ${n + 1} and $p and " + p)
+    println("small=" + small + " neg=" + (-n) + " big=" + 9007199254740993)
+    val s = "a" + "b" + "c"
+    println(s + s.length)
+    var acc = ""
+    for (i in 0 until 3) acc = acc + i + ","
+    println(acc)
+    println("" + f.toString() + n.toString())
+    for (i in 3 downTo 1) print(i)
+    for (i in 1..3) print(i)
+    val xs = listOf(10, 20, 30)
+    for (i in xs.indices) print(xs[i])
+    println()
+}

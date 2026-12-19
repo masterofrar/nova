@@ -1,0 +1,17 @@
+fun main() {
+    val n = 30000000
+    val composite = mutableListOf<Bool>()
+    for (i in 0 until n + 1) composite.add(false)
+    var count = 0
+    for (i in 2 until n + 1) {
+        if (!composite[i]) {
+            count += 1
+            var j = i * i
+            while (j <= n) {
+                composite[j] = true
+                j += i
+            }
+        }
+    }
+    println(count)
+}

@@ -1,0 +1,9 @@
+n=42 f=1.0 half=0.5
+c=z b=true null=null
+braces {} and {{x}}: 42{1.0}
+nested in42 and 43 and (1, 2) and (1, 2)
+small=7 neg=-42 big=9007199254740993
+abc3
+0,1,2,
+1.042
+321123102030

@@ -1,0 +1,12 @@
+fun main() {
+    val counts = mutableMapOf<String, Int>()
+    var seed = 12345
+    for (i in 0 until 2000000) {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        val key = "w" + (seed % 50000).toString()
+        counts[key] = (counts[key] ?: 0) + 1
+    }
+    var best = 0
+    for ((k, v) in counts) if (v > best) best = v
+    println("${counts.size} $best")
+}

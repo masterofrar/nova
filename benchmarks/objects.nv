@@ -1,0 +1,22 @@
+class Particle(var x: Float, var y: Float, var vx: Float, var vy: Float) {
+    mut fun step(dt: Float) {
+        x += vx * dt
+        y += vy * dt
+        if (x < 0.0 || x > 100.0) vx = -vx
+        if (y < 0.0 || y > 100.0) vy = -vy
+    }
+}
+
+fun main() {
+    val ps = mutableListOf<Particle>()
+    for (i in 0 until 200000) {
+        val f = i.toFloat()
+        ps.add(Particle(f % 100.0, (f * 7.0) % 100.0, (f % 13.0) - 6.0, (f % 7.0) - 3.0))
+    }
+    for (s in 0 until 200) {
+        for (i in 0 until ps.size) ps[i].step(0.01)
+    }
+    var sx = 0.0
+    for (p in ps) sx += p.x + p.y
+    println((sx * 1000.0).toInt())
+}
