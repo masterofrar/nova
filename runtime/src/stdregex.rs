@@ -1,7 +1,8 @@
 //! std.regex: Nova's own backtracking regular-expression engine.
 //! Supports literals, `.`, classes `[a-z]` `[^...]`, escapes `\d \w \s \D \W \S \b \B`, anchors `^ $`,
 //! groups `( )`, `(?: )`, named groups `(?<name> )`, alternation `|`, quantifiers `* + ? {n} {n,} {n,m}`
-//! and their lazy forms, back-references `\1`, and the inline flags `(?i)`, `(?m)`, `(?s)`.
+//! and their lazy forms, back-references `\1`, look-ahead `(?=...)` `(?!...)`, look-behind `(?<=...)`
+//! `(?<!...)` (any length), and the inline flags `(?i)`, `(?m)`, `(?s)`.
 use crate::{Show, Str};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -20,6 +21,30 @@ enum Node {
     Group(Vec<Vec<Node>>, Option<usize>),
     Repeat(Box<Node>, usize, usize, bool),
     Backref(usize),
+    /// look-around: (branches, ahead, negative)
+    Look(Vec<Vec<Node>>, bool, bool),
+}
+
+/// The shortest and longest text a node can match (None: unbounded or unknown).
+fn width(n: &Node) -> (usize, Option<usize>) {
+    match n {
+        Node::Ch(_) | Node::Any | Node::Class(..) => (1, Some(1)),
+        Node::Start | Node::End | Node::WordB(_) | Node::Look(..) => (0, Some(0)),
+        Node::Backref(_) => (0, None),
+        Node::Group(bs, _) => {
+            let ws: Vec<(usize, Option<usize>)> = bs.iter().map(|b| seq_width(b)).collect();
+            let min = ws.iter().map(|w| w.0).min().unwrap_or(0);
+            let max = ws.iter().try_fold(0usize, |m, w| w.1.map(|x| m.max(x)));
+            (min, max)
+        }
+        Node::Repeat(inner, lo, hi, _) => {
+            let (a, b) = width(inner);
+            (a.saturating_mul(*lo), b.and_then(|b| if *hi == usize::MAX { if b == 0 { Some(0) } else { None } } else { b.checked_mul(*hi) }))
+        }
+    }
+}
+fn seq_width(seq: &[Node]) -> (usize, Option<usize>) {
+    seq.iter().fold((0usize, Some(0usize)), |(a, b), n| { let (x, y) = width(n); (a + x, b.and_then(|b| y.map(|y| b + y))) })
 }
 
 struct Parser<'a> { c: Vec<char>, i: usize, ngroups: usize, names: Vec<(String, usize)>, src: &'a str, flags: Flags }
@@ -70,7 +95,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Ok(atom),
         };
-        if matches!(atom, Node::Start | Node::End | Node::WordB(_)) { return Err(self.err("nothing to repeat")); }
+        if matches!(atom, Node::Start | Node::End | Node::WordB(_) | Node::Look(..)) { return Err(self.err("nothing to repeat")); }
         let greedy = !self.eat('?');
         let n = Node::Repeat(Box::new(atom), min, max, greedy);
         if matches!(self.peek(), Some('*') | Some('+') | Some('?')) { return Err(self.err("double quantifier")); }
@@ -102,6 +127,19 @@ impl<'a> Parser<'a> {
             '(' => {
                 let mut idx = None;
                 if self.eat('?') {
+                    let look = match (self.peek(), self.c.get(self.i + 1).copied()) {
+                        (Some('='), _) => Some((true, false, 1)),
+                        (Some('!'), _) => Some((true, true, 1)),
+                        (Some('<'), Some('=')) => Some((false, false, 2)),
+                        (Some('<'), Some('!')) => Some((false, true, 2)),
+                        _ => None,
+                    };
+                    if let Some((ahead, negative, skip)) = look {
+                        self.i += skip;
+                        let inner = self.alt()?;
+                        if !self.eat(')') { return Err(self.err("missing ')'")); }
+                        return Ok(Some(Node::Look(inner, ahead, negative)));
+                    }
                     if self.eat(':') {
                     } else if self.peek() == Some('<') || self.peek() == Some('P') {
                         if self.peek() == Some('P') { self.i += 1; }
@@ -235,6 +273,31 @@ impl<'p> M<'p> {
                         let ok = (0..len).all(|d| fold(self.t[s + d], f.icase) == fold(self.t[pos + d], f.icase));
                         ok && self.seq(rest, pos + len, k)
                     }
+                }
+            }
+            Node::Look(branches, ahead, negative) => {
+                let saved = self.caps.borrow().clone();
+                let hit = if *ahead {
+                    branches.iter().any(|b| self.seq(b, pos, &mut |_| true))
+                } else {
+                    // look-behind: some start s <= pos where the branch ends exactly at pos
+                    branches.iter().any(|b| {
+                        let (lo, hi) = seq_width(b);
+                        if lo > pos { return false; }
+                        let earliest = hi.map_or(0, |h| pos.saturating_sub(h));
+                        (earliest..=pos - lo).rev().any(|st| self.seq(b, st, &mut |e| e == pos))
+                    })
+                };
+                if *negative {
+                    *self.caps.borrow_mut() = saved;
+                    !hit && self.seq(rest, pos, k)
+                } else if !hit {
+                    *self.caps.borrow_mut() = saved;
+                    false
+                } else {
+                    let ok = self.seq(rest, pos, k);
+                    if !ok { *self.caps.borrow_mut() = saved; }
+                    ok
                 }
             }
             Node::Group(branches, idx) => {

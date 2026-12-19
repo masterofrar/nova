@@ -1,0 +1,19 @@
+// Regex look-ahead and look-behind (any length), checked against JavaScript's engine
+
+fun main() {
+    println(Regex("\\d+(?=px)").findAll("width: 100px, height: 20em, margin: 5px").map { it.value })
+    println(Regex("\\d+(?!px|\\d)").findAll("width: 100px, height: 20em, margin: 5px").map { it.value })
+    println(Regex("(?<=\\\$)\\d+(\\.\\d\\d)?").findAll("cost \$42.50 or \$7, not 99").map { it.value })
+    println(Regex("(?<!\\\$)\\b\\d+\\b").findAll("cost \$42 or \$7, not 99 and 13").map { it.value })
+    println(Regex("(?<=@)[\\w.]+").findAll("mail bob@example.com and amy@nova-lang.org").map { it.value })
+    println(Regex("\\b(?=\\w*a)(?=\\w*e)\\w+").findAll("apple banana cherry grape lemon").map { it.value })
+    println(Regex("(?<=\\bre)\\w+").findAll("redo replay undo review").map { it.value })
+    println(Regex("q(?!u)\\w*").findAll("Iraq qatar quick qintar").map { it.value })
+    println(Regex("(?<![a-z])cat").findAll("cat bobcat concat Cat _cat").map { it.value })
+    println(Regex("^(?=.*\\d)(?=.*[A-Z]).{8,}\$").findAll("Passw0rdOK").map { it.value })
+    println(Regex("^(?=.*\\d)(?=.*[A-Z]).{8,}\$").findAll("password1").map { it.value })
+    println(Regex("(?<=(a|bc))x").findAll("ax bcx cx").map { it.value })
+    println(Regex("(\\w)(?=\\1)").findAll("bookkeeper").map { it.value })
+    println(Regex("(?<=\\b\\w+ )dog").findAll("lazy dog, the dog, dog").map { it.value })
+    println(Regex.compile("a(?=b)*").isErr())
+}
