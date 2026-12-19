@@ -23,7 +23,8 @@ fun main() {
 ```
 
 **Status: prototype, Stages 1 to 6 done (language, safety, concurrency, compile time, standard
-library, platforms).** Programs can span many files (modules), and the language closes the main
+library, platforms).** The standard library covers HTTPS and HTTP/2, WebSockets, TLS servers,
+cryptography, compression and zip archives, and time zones. Programs can span many files (modules), and the language closes the main
 gaps with Kotlin, Rust, C++ and C#: closures that share variables, pattern matching, delegation,
 slices and borrowing classes, variance (also for interfaces and open classes), associated
 types, const generics, fixed-size arrays, user code generators (`@macro`), a task-pool scheduler
@@ -1114,18 +1115,20 @@ with `!!`.
 |---|---|
 | Files and paths | `Fs` (read/write/append text, lines and bytes; list, walk, copy, move, remove; size, modified time), `Path` (join, parent, fileName, extension, normalize, absolute) |
 | Operating system | `Os` (environment variables, arguments, cwd, platform, exit), `Process` (run with captured output, shell, spawn with pipes), `Cli` (flags, options with defaults, positional arguments, subcommands, generated help) |
-| Time | `Duration` (`5.sec`, `200.ms`, `2.hours`; `sleep(200.ms)` works), `Instant` (timing), `DateTime` (UTC, ISO 8601 parse and format, `format("EEE d MMM yyyy")`, calendar arithmetic) |
+| Time | `Duration` (`5.sec`, `200.ms`, `2.hours`; `sleep(200.ms)` works), `Instant` (timing), `DateTime` (UTC, ISO 8601 parse and format, `format("EEE d MMM yyyy")`, calendar arithmetic), `TimeZone` and `ZonedDateTime` (every IANA zone from the OS, daylight saving, `format("HH:mm zzz XXX")`) |
 | Math | `Math` (trigonometry, logs, powers, rounding, gcd/lcm, primes), `Random` (seeded and repeatable, or unseeded), `BigInt` (any size), `Decimal` (exact, for money), `Stats` (mean, median, percentiles, standard deviation, correlation) |
 | Data formats | `Json` (parse, build, path lookups like `"users[0].name"`, pretty printing; `Json.encode`/`Json.decode` for your own `@derive(Json)` classes), `Csv` (RFC 4180 quoting, records with headers), `Toml` (configuration files, read into `Json`) |
 | Sequences | `Sequence<T>` (lazy `map`, `filter`, `take`, `drop`, `flatMap`, `chunked`, `distinct`...), `seq { yield x }`, `asSequence()`, `generateSequence`, `sequenceOf` |
 | Reflection | `Reflect` (`typeOf`, `get`, `set`, `call`, `callMut`, `construct`, `fieldValues`, `forName`), `TypeInfo`, `FieldInfo`, `MethodInfo`, `AnnotationInfo`, `ReflectError` |
 | Templates | `Template`, and the `sql`, `html` and `url` tags; `Database.run`/`select` take a `sql"..."` query |
-| Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, flags), `"\\d+".toRegex()` |
-| Hashing and encoding | `Hash` (SHA-256, HMAC-SHA256, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
+| Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, look-ahead and look-behind of any length, flags), `"\\d+".toRegex()`, `Utf8`, `"text".toBytes()` |
+| Hashing and encoding | `Hash` (SHA-1/256/384/512, HMAC, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
+| Cryptography | `SecureRandom` (the OS's generator: bytes, numbers, tokens, UUIDs), `Crypto` (encrypt/decrypt with a key, HKDF, PBKDF2, HMAC), `Password` (hash and verify), `AesGcm`, `ChaCha20Poly1305`, `X25519` (key agreement), `Ed25519` (signatures) |
+| Compression | `Gzip`, `Zlib`, `Deflate` (levels 0-9; decompression limits against "zip bombs"), `ZipWriter` and `ZipArchive` |
 | Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
 | Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
-| Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup` |
-| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, `start()` on a free port or `listen(8080)`), `Http` client (get/post/put/delete, JSON, redirects, timeouts) |
+| Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup`, `TlsListener` / `TlsConnection` (TLS 1.2 and 1.3 with the OS's TLS and certificate store, ALPN), `WebSocket` (`ws://` and `wss://`) |
+| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`), `Http` client (http and https, HTTP/2 when the server offers it, gzip, get/post/put/delete, JSON, redirects, timeouts) |
 | Databases | the `Database` interface and `Sqlite` (parameters with `?`, rows as `Json`); it links the system SQLite library only when a program uses it |
 | Testing | `@Test` and `@Bench` functions, `assertEq`, `assertNotEq`, `assertTrue`, `assertClose`, `assertFails` |
 
@@ -1148,6 +1151,61 @@ fun main() {
     }
     server.listen(8080)!!
 }
+```
+
+HTTPS, WebSockets and certificates:
+
+```kotlin
+val page = Http.get("https://example.com/")!!          // checked against the OS's trusted certificates
+
+val cert = TlsCertificate.fromFiles("cert.pem", "key.pem")!!   // Linux and macOS; on Windows use
+val server = HttpServer()                                     // TlsCertificate.fromPkcs12(bytes, password)
+server.get("/") { req -> HttpResponse.text("hello over https") }
+server.websocket("/chat") { req, ws ->
+    while (true) {
+        val msg = ws.receiveText() ?: break                   // null when the client leaves
+        ws.send("you said: $msg")!!
+    }
+}
+server.setCompression(true)                                   // gzip text responses
+server.listenTls(443, cert)!!
+
+val ws = WebSocket.connect("wss://chat.example.com/chat")!!
+ws.send("hi")!!
+```
+
+TLS uses each operating system's own TLS stack: OpenSSL on Linux (loaded when a program first
+uses TLS), SChannel on Windows and the Security framework on macOS. Certificates are checked
+against the system's trusted roots and the host name. `TlsOptions.create().trust(pem)` adds
+your own CA or a self-signed certificate.
+
+Encryption, signatures and passwords:
+
+```kotlin
+val key = Crypto.newKey()                                    // 32 random bytes
+val secret = Crypto.encryptText(ref key, "meet at noon")!!   // ChaCha20-Poly1305, random nonce
+println(Crypto.decryptText(ref key, secret)!!)
+
+val stored = Password.hash("correct horse")                  // PBKDF2-SHA256, 600,000 rounds, random salt
+Password.verify("correct horse", stored)                     // true
+
+val me = Ed25519.generate()
+val msg = "pay 10 to bob".toBytes()
+val sig = Ed25519.sign(ref me.secretKey, ref msg)
+Ed25519.verify(ref me.publicKey, ref msg, ref sig)           // true
+```
+
+The algorithms are Nova's own Rust code, checked against the official RFC and NIST test vectors
+on every CI run. They run in constant time with respect to secret data, and AES uses the CPU's
+AES instructions on x86-64 and ARM64.
+
+Time zones:
+
+```kotlin
+val baghdad = TimeZone.of("Asia/Baghdad")!!
+val call = ZonedDateTime.of(2026, 12, 20, 9, 0, zone = TimeZone.of("Europe/Paris")!!)
+println(call.withZone(baghdad).format("HH:mm zzz"))         // 11:00 +03
+println(DateTime.now().toLocal())                            // this machine's zone
 ```
 
 Files, JSON and the command line:
@@ -1273,7 +1331,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 2. Safety | ownership and borrow checker (moves, partial moves, borrow lifetimes, loops, lambdas, calls), `consume fun`, `Rc`/`Weak`, `SharedRw`, `AtomicBool`, Send checks, `deinit`, `defer`, `unsafe`, `Ptr<T>`, `extern "C"`, C number types, `@repr(C)`, `@export` + `nova build --lib`, overflow checks | **done** |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
-| 5. Standard library | fs, path, os, process, Cli, time, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex, hashing, Base64/Hex, logging, ThreadPool, Once, TCP, UDP, DNS, HTTP client and server, SQLite, `nova test` / `nova bench` | **done** |
+| 5. Standard library | fs, path, os, process, Cli, time and time zones, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex (with look-around), hashing, Base64/Hex, crypto (AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, HKDF, PBKDF2, passwords, secure random), gzip/zlib/zip, logging, ThreadPool, Once, TCP, UDP, DNS, TLS, HTTP/1.1 and HTTP/2 client, HTTPS server, WebSockets, SQLite, `nova test` / `nova bench` | **done** |
 | 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | VS Code extension (errors, hover, go to definition, outline, standard-library completion, snippets, run/build/test) | **started** |
@@ -1328,12 +1386,16 @@ Reflection and compile-time limits:
 
 Standard library limits:
 
-- HTTP is HTTP/1.1 over plain TCP. TLS (https), HTTP/2 and compression aren't included yet;
-  `Http.get("https://...")` returns an error that says so.
+- The HTTP client speaks HTTP/2 over TLS; the server speaks HTTP/1.1 (with keep-alive, gzip and
+  WebSockets). There's no HTTP/3.
 - The HTTP server uses one thread per open connection (up to 1024 at once). That's fine for
   services and tools, not for tens of thousands of idle connections.
-- `DateTime` is UTC only; time zones aren't included yet.
-- `Regex` has no look-ahead or look-behind.
+- On macOS, TLS clients use the Security framework (TLS 1.2), and TLS servers need OpenSSL 3
+  from Homebrew. On Windows, a TLS server's certificate must be PKCS#12 (`.pfx`).
+- Crypto has no RSA or ECDSA (P-256) keys yet; X25519 and Ed25519 cover key agreement and
+  signatures. Zip archives over 4 GB (Zip64) and encrypted zip entries aren't supported.
+- Time zone abbreviations come from the OS: on Windows they're ICU's (often `GMT+3`) rather than
+  the database's (`+03`).
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
   plain classes, enums, lists, maps and sets can.
 - `Sqlite` needs the SQLite library on the machine that builds the program (`libsqlite3-dev`
