@@ -26,7 +26,9 @@ yIuwWJmsfSRxeenHL49JcA3MYNuFS0T6YIMld9kTEf6dN/ICGlTVkVJ1
 val P12 = "MIIETAIBAzCCBAIGCSqGSIb3DQEHAaCCA/MEggPvMIID6zCCAqIGCSqGSIb3DQEHBqCCApMwggKPAgEAMIICiAYJKoZIhvcNAQcBMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhglKDp4XVtnAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEHYtJVpHvb3jiTtaqOynNZSAggIgis45aNcVzhppK4FkYkCkVrJMMc7stgrGqZbF4mISTSeR5t+/rlIZ+st+lacg17zIJ5VYSkGA+Co9pSDtCpjVwVpsrMzsEICEAeqZWkfchskv8/elL3iLacDLhDIIBQ2B5rOUVPdYN3fA51kyTzTUr5ZnSVEny2JenR5xymatE/XxD/y+kdfzcVLC5d/0funcV/zVCjbh+1/JvpkU9uXlmWp1Z+wI/L5jccm/qlbfFwUXWN4vDgM4DN2HHzJSLqTDi8dmmGTojCAef7vKr4tf9RpUH92eHwhz5ebjJT/9XmqW1+6KuWFjPAiMc4qSwE4ioLkIq1WH4feoHv93o1BoayKVhnMRgh0RC+0yKr8iNW0kIJG9esuN7gFX4FJka/YOq2+JFAUXWdcuLdG/O2Ut4fAS4ZYzPzV6uYy9CGa0wsreT79kTNDGGmKkzv+/WPUcTCTa7x1ZOLyV1YKai9yqy15POjjWM9Ca6UhsvN25Ro6dih7Bjiltxr7GrxIQFuP8i1I2bD8D6YJMm1mdHRMM6kDG+2Mgw8V5Aedq8jh7YG4uiz2OJlQM1/230cmS5keeWlRtsqkErTi7920gQKCxpoDQlDNRjULq5umVa+2vVP3HV08G4gMFErNcMwYG+UiTXkJ9RuunHDNhkW4XExN/S2NTWK2wxkZbNShC++qWXNmBnKQ5CZXr13CrgMJJmaT89YnzOboprmFl35Hz75NLCzCCAUEGCSqGSIb3DQEHAaCCATIEggEuMIIBKjCCASYGCyqGSIb3DQEMCgECoIHvMIHsMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAgeLSoyC0TKpwICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEJd2W/EIftDQRY4vPCql5SUEgZDZt0VOMo+XBQGNLDC/sqwjB+TTZep9rC3Jwyl5/mDvcR7HxAMwtsBuQU5W5JLq28hDeg6RVmk1a07E1I51HewBAMYhFTVQbQPIBIBtITFyiSoWbY+qTM2PNuuRNsUe1TkCtqmxwifJDt2gKAJrgdHtQoLWpPaUkfNnvuDwyozirOY2oimJ/HDGcU9eaiOoSX4xJTAjBgkqhkiG9w0BCRUxFgQUwIUug3hC5+vlOMbLzuMVLOIlWyUwQTAxMA0GCWCGSAFlAwQCAQUABCDa4L2z1SaNUhp/xGc8mW9FtJXtgtunD+2yHnyMpLU7BAQI1zZ8Fg/8BKkCAggA"
 
 fun main() {
-    val cert = TlsCertificate.fromPem(CERT, KEY)!!
+    // PKCS#12 works on every OS (Windows servers need it); PEM works with OpenSSL (Linux, macOS)
+    val cert = TlsCertificate.fromPkcs12(ref Base64.decodeBytes(P12)!!, "nova")!!
+    println(TlsCertificate.fromPem(CERT, KEY).isOk())
     val listener = TlsListener.bind("127.0.0.1", 0, cert, listOf("echo/1"))!!
     val port = listener.localPort
     val server = spawn {
@@ -63,8 +65,8 @@ fun main() {
     println(wrongName.isErr())
     val _ = s3.join()
 
-    // HTTPS: a server with the PKCS#12 form of the same certificate
-    val pfx = TlsCertificate.fromPkcs12(ref Base64.decodeBytes(P12)!!, "nova")!!
+    // HTTPS
+    val pfx = cert
     val web = HttpServer()
     web.get("/hello/:name") { req -> HttpResponse.text("hello ${req.param("name")}") }
     web.get("/big") { req -> HttpResponse.text("x".repeat(5000)) }

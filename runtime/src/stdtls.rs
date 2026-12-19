@@ -563,3 +563,734 @@ pub mod backend {
 pub mod backend {
     pub use super::schannel::{client, server, server_ctx, ServerCtx};
 }
+
+// ================================================================ SChannel (Windows)
+
+#[cfg(windows)]
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+pub mod schannel {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::ErrorKind;
+
+    type P = *mut c_void;
+    #[repr(C)] #[derive(Clone, Copy)]
+    pub struct SecHandle { lower: usize, upper: usize }
+    #[repr(C)]
+    struct SecBuffer { cb: u32, kind: u32, pv: P }
+    #[repr(C)]
+    struct SecBufferDesc { version: u32, count: u32, buffers: *mut SecBuffer }
+    #[repr(C)]
+    struct SchannelCred {
+        dwVersion: u32, cCreds: u32, paCred: *const P, hRootStore: P, cMappers: u32, aphMappers: P,
+        cSupportedAlgs: u32, palgSupportedAlgs: P, grbitEnabledProtocols: u32, dwMinimumCipherStrength: u32,
+        dwMaximumCipherStrength: u32, dwSessionLifespan: u32, dwFlags: u32, dwCredFormat: u32,
+    }
+    #[repr(C)] #[derive(Default)]
+    struct StreamSizes { header: u32, trailer: u32, max_message: u32, buffers: u32, block: u32 }
+    #[repr(C)]
+    struct AppProtocol { status: u32, ext: u32, size: u8, id: [u8; 255] }
+    #[repr(C)]
+    struct CertContext { enc_type: u32, encoded: *const u8, cb_encoded: u32, info: P, store: P }
+    #[repr(C)]
+    struct CryptBlob { cb: u32, pb: *const u8 }
+    #[repr(C)]
+    struct ChainEngineConfig {
+        cbSize: u32, hRestrictedRoot: P, hRestrictedTrust: P, hRestrictedOther: P, cAdditionalStore: u32,
+        rghAdditionalStore: P, dwFlags: u32, dwUrlRetrievalTimeout: u32, MaximumCachedCertificates: u32,
+        CycleDetectionModulus: u32, hExclusiveRoot: P, hExclusiveTrustedPeople: P, dwExclusiveFlags: u32,
+    }
+    #[repr(C)]
+    struct ChainPara { cbSize: u32, usage_type: u32, usage_count: u32, usage_ids: P }
+    #[repr(C)]
+    struct SslPolicyPara { cbSize: u32, dwAuthType: u32, fdwChecks: u32, pwszServerName: *const u16 }
+    #[repr(C)]
+    struct PolicyPara { cbSize: u32, dwFlags: u32, pvExtra: P }
+    #[repr(C)]
+    struct PolicyStatus { cbSize: u32, dwError: u32, lChainIndex: i32, lElementIndex: i32, pvExtra: P }
+
+    #[link(name = "secur32")]
+    unsafe extern "system" {
+        fn AcquireCredentialsHandleW(principal: *const u16, package: *const u16, usage: u32, logon: P, auth: P,
+                                     get_key: P, arg: P, cred: *mut SecHandle, expiry: *mut i64) -> i32;
+        fn FreeCredentialsHandle(cred: *mut SecHandle) -> i32;
+        fn InitializeSecurityContextW(cred: *mut SecHandle, ctx: *mut SecHandle, target: *const u16, req: u32, r1: u32,
+                                      drep: u32, input: *mut SecBufferDesc, r2: u32, new_ctx: *mut SecHandle,
+                                      output: *mut SecBufferDesc, attrs: *mut u32, expiry: *mut i64) -> i32;
+        fn AcceptSecurityContext(cred: *mut SecHandle, ctx: *mut SecHandle, input: *mut SecBufferDesc, req: u32, drep: u32,
+                                 new_ctx: *mut SecHandle, output: *mut SecBufferDesc, attrs: *mut u32, expiry: *mut i64) -> i32;
+        fn DeleteSecurityContext(ctx: *mut SecHandle) -> i32;
+        fn FreeContextBuffer(p: P) -> i32;
+        fn QueryContextAttributesW(ctx: *mut SecHandle, attr: u32, buf: P) -> i32;
+        fn EncryptMessage(ctx: *mut SecHandle, qop: u32, msg: *mut SecBufferDesc, seq: u32) -> i32;
+        fn DecryptMessage(ctx: *mut SecHandle, msg: *mut SecBufferDesc, seq: u32, qop: *mut u32) -> i32;
+        fn ApplyControlToken(ctx: *mut SecHandle, input: *mut SecBufferDesc) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenStore(provider: usize, enc: u32, prov: usize, flags: u32, para: P) -> P;
+        fn CertCloseStore(store: P, flags: u32) -> i32;
+        fn CertAddEncodedCertificateToStore(store: P, enc: u32, data: *const u8, len: u32, disp: u32, out: *mut P) -> i32;
+        fn CertFreeCertificateContext(c: P) -> i32;
+        fn CertFindCertificateInStore(store: P, enc: u32, flags: u32, find: u32, para: P, prev: P) -> P;
+        fn PFXImportCertStore(pfx: *const CryptBlob, password: *const u16, flags: u32) -> P;
+        fn CertCreateCertificateChainEngine(config: *const ChainEngineConfig, engine: *mut P) -> i32;
+        fn CertFreeCertificateChainEngine(engine: P);
+        fn CertGetCertificateChain(engine: P, cert: P, time: P, extra: P, para: *const ChainPara, flags: u32, r: P, chain: *mut P) -> i32;
+        fn CertFreeCertificateChain(chain: P);
+        fn CertVerifyCertificateChainPolicy(policy: usize, chain: P, para: *const PolicyPara, status: *mut PolicyStatus) -> i32;
+    }
+
+    const SEC_E_OK: i32 = 0;
+    const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312;
+    const SEC_I_CONTEXT_EXPIRED: i32 = 0x0009_0317;
+    const SEC_I_INCOMPLETE_CREDENTIALS: i32 = 0x0009_0320;
+    const SEC_I_RENEGOTIATE: i32 = 0x0009_0321;
+    const SEC_E_INCOMPLETE_MESSAGE: i32 = 0x8009_0318u32 as i32;
+    const B_EMPTY: u32 = 0;
+    const B_DATA: u32 = 1;
+    const B_TOKEN: u32 = 2;
+    const B_EXTRA: u32 = 5;
+    const B_TRAILER: u32 = 6;
+    const B_HEADER: u32 = 7;
+    const B_ALPN: u32 = 18;
+    const ISC_FLAGS: u32 = 0x8 | 0x4 | 0x10 | 0x4000 | 0x100 | 0x8000 | 0x80;   // sequence, replay, confidentiality, extended error, allocate, stream, supplied creds
+    const ASC_FLAGS: u32 = 0x8 | 0x4 | 0x10 | 0x8000 | 0x100 | 0x10000;
+    const ENC: u32 = 0x0001_0001;              // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
+
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+    fn status_text(st: i32) -> String {
+        let m = match st as u32 {
+            0x8009_0325 => "the server's certificate isn't trusted (unknown or self-signed issuer)",
+            0x8009_0322 => "the server's certificate is for a different name",
+            0x8009_0328 => "the server's certificate has expired or isn't valid yet",
+            0x8009_0349 => "the server's certificate isn't valid for this use",
+            0x8009_030d => "the certificate or its private key couldn't be used",
+            0x8009_0331 => "the client and server have no TLS version or cipher in common",
+            0x8009_0326 => "the TLS message was damaged",
+            0x8009_0304 => "the TLS handshake failed (internal error; is the certificate's key usable by this account?)",
+            0x8009_0302 => "a required TLS function isn't supported",
+            0x8009_0308 => "the TLS token is invalid",
+            _ => "",
+        };
+        if m.is_empty() { format!("SChannel error 0x{:08x}", st as u32) } else { format!("{} (0x{:08x})", m, st as u32) }
+    }
+
+    pub struct Cred(SecHandle);
+    unsafe impl Send for Cred {}
+    unsafe impl Sync for Cred {}
+    impl Drop for Cred { fn drop(&mut self) { unsafe { FreeCredentialsHandle(&mut self.0) }; } }
+
+    fn acquire(outbound: bool, certs: &[P], flags: u32) -> Result<Cred, String> {
+        let package = wide("Microsoft Unified Security Protocol Provider");
+        let cred = SchannelCred {
+            dwVersion: 4, cCreds: certs.len() as u32, paCred: if certs.is_empty() { std::ptr::null() } else { certs.as_ptr() },
+            hRootStore: std::ptr::null_mut(), cMappers: 0, aphMappers: std::ptr::null_mut(), cSupportedAlgs: 0,
+            palgSupportedAlgs: std::ptr::null_mut(), grbitEnabledProtocols: 0, dwMinimumCipherStrength: 0,
+            dwMaximumCipherStrength: 0, dwSessionLifespan: 0, dwFlags: flags, dwCredFormat: 0,
+        };
+        let mut h = SecHandle { lower: 0, upper: 0 };
+        let mut expiry = 0i64;
+        let st = unsafe {
+            AcquireCredentialsHandleW(std::ptr::null(), package.as_ptr(), if outbound { 2 } else { 1 }, std::ptr::null_mut(),
+                                      &cred as *const SchannelCred as P, std::ptr::null_mut(), std::ptr::null_mut(), &mut h, &mut expiry)
+        };
+        if st != SEC_E_OK { return Err(format!("can't set up TLS: {}", status_text(st))); }
+        Ok(Cred(h))
+    }
+
+    fn alpn_buffer(protos: &[String]) -> Vec<u8> {
+        let wire = alpn_wire(protos);
+        let mut b = Vec::new();
+        b.extend_from_slice(&((4 + 2 + wire.len()) as u32).to_le_bytes());   // ProtocolListsSize
+        b.extend_from_slice(&2u32.to_le_bytes());                            // SecApplicationProtocolNegotiationExt_ALPN
+        b.extend_from_slice(&(wire.len() as u16).to_le_bytes());
+        b.extend_from_slice(&wire);
+        b
+    }
+
+    pub struct Sch {
+        _cred: Arc<Cred>,
+        ctx: SecHandle,
+        sock: TcpStream,
+        sizes: StreamSizes,
+        enc: Vec<u8>,          // received, not yet decrypted
+        plain: Vec<u8>,        // decrypted, not yet read
+        out: Vec<u8>,          // encrypted, not yet sent
+        out_for: usize,
+        alpn: Option<String>,
+        closed: bool,
+        server: bool,
+    }
+    unsafe impl Send for Sch {}
+
+    impl Drop for Sch { fn drop(&mut self) { unsafe { DeleteSecurityContext(&mut self.ctx) }; } }
+
+    fn read_more(sock: &TcpStream, into: &mut Vec<u8>) -> Result<(), String> {
+        let mut tmp = [0u8; 16384];
+        loop {
+            match (&*sock).read(&mut tmp) {
+                Ok(0) => return Err("the connection closed during the TLS handshake".into()),
+                Ok(n) => { into.extend_from_slice(&tmp[..n]); return Ok(()); }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("the TLS handshake failed: {}", e)),
+            }
+        }
+    }
+
+    fn send_all(sock: &TcpStream, data: &[u8]) -> Result<(), String> {
+        (&*sock).write_all(data).map_err(|e| format!("the TLS handshake failed: {}", e))
+    }
+
+    /// Run handshake steps until done. `enc` holds bytes already received.
+    fn handshake(cred: &Cred, ctx: &mut SecHandle, have_ctx: bool, sock: &TcpStream, target: Option<&[u16]>,
+                 alpn: &[String], server: bool, enc: &mut Vec<u8>, manual: bool) -> Result<(), String> {
+        let mut first = !have_ctx;
+        let alpn_buf = alpn_buffer(alpn);
+        loop {
+            if server && enc.is_empty() { read_more(sock, enc)?; }
+            let mut inb = [
+                SecBuffer { cb: enc.len() as u32, kind: B_TOKEN, pv: enc.as_mut_ptr() as P },
+                SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+                SecBuffer { cb: alpn_buf.len() as u32, kind: B_ALPN, pv: alpn_buf.as_ptr() as P },
+            ];
+            let n_in = if alpn.is_empty() || !first { 2 } else { 3 };
+            let mut in_desc = SecBufferDesc { version: 0, count: n_in, buffers: inb.as_mut_ptr() };
+            let mut outb = [
+                SecBuffer { cb: 0, kind: B_TOKEN, pv: std::ptr::null_mut() },
+                SecBuffer { cb: 0, kind: 17, pv: std::ptr::null_mut() },        // alert
+                SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+            ];
+            let mut out_desc = SecBufferDesc { version: 0, count: 3, buffers: outb.as_mut_ptr() };
+            let mut attrs = 0u32;
+            let mut expiry = 0i64;
+            let mut cred_h = cred.0;
+            let st = unsafe {
+                if server {
+                    AcceptSecurityContext(&mut cred_h, if first { std::ptr::null_mut() } else { ctx }, &mut in_desc, ASC_FLAGS, 0x10,
+                                          ctx, &mut out_desc, &mut attrs, &mut expiry)
+                } else {
+                    // the first call has no input, except the ALPN list when there is one
+                    let mut alpn_only = [SecBuffer { cb: alpn_buf.len() as u32, kind: B_ALPN, pv: alpn_buf.as_ptr() as P }];
+                    let mut alpn_desc = SecBufferDesc { version: 0, count: 1, buffers: alpn_only.as_mut_ptr() };
+                    let input: *mut SecBufferDesc = if !first { &mut in_desc }
+                        else if !alpn.is_empty() { &mut alpn_desc } else { std::ptr::null_mut() };
+                    InitializeSecurityContextW(&mut cred_h, if first { std::ptr::null_mut() } else { ctx },
+                                               target.map_or(std::ptr::null(), |t| t.as_ptr()),
+                                               ISC_FLAGS | if manual { 0x80000 } else { 0 }, 0, 0, input, 0, ctx, &mut out_desc, &mut attrs, &mut expiry)
+                }
+            };
+            let first_call = first;
+            first = false;
+            for b in outb.iter() {
+                if b.kind == B_TOKEN && b.cb > 0 && !b.pv.is_null() {
+                    let data = unsafe { std::slice::from_raw_parts(b.pv as *const u8, b.cb as usize) };
+                    let r = send_all(sock, data);
+                    unsafe { FreeContextBuffer(b.pv) };
+                    r?;
+                } else if !b.pv.is_null() {
+                    unsafe { FreeContextBuffer(b.pv) };
+                }
+            }
+            if st == SEC_E_INCOMPLETE_MESSAGE { read_more(sock, enc)?; continue; }
+            // keep any bytes after this handshake message
+            let used_input = server || !first_call;
+            if !used_input {
+                // nothing was read yet
+            } else if inb[1].kind == B_EXTRA && inb[1].cb > 0 {
+                let keep = inb[1].cb as usize;
+                let start = enc.len() - keep;
+                enc.drain(..start);
+            } else if n_in >= 2 && !enc.is_empty() {
+                enc.clear();
+            }
+            match st {
+                SEC_E_OK => return Ok(()),
+                SEC_I_CONTINUE_NEEDED | SEC_I_INCOMPLETE_CREDENTIALS => {
+                    if enc.is_empty() { read_more(sock, enc)?; }
+                }
+                _ => return Err(format!("the TLS handshake failed: {}", status_text(st))),
+            }
+        }
+    }
+
+    fn query_alpn(ctx: &mut SecHandle) -> Option<String> {
+        let mut ap = AppProtocol { status: 0, ext: 0, size: 0, id: [0; 255] };
+        let st = unsafe { QueryContextAttributesW(ctx, 35, &mut ap as *mut AppProtocol as P) };
+        if st != SEC_E_OK || ap.status != 1 || ap.size == 0 { return None; }
+        Some(String::from_utf8_lossy(&ap.id[..ap.size as usize]).into_owned())
+    }
+
+    /// Check the server's certificate against extra roots (CertGetCertificateChain + the SSL policy).
+    fn verify_with_roots(ctx: &mut SecHandle, host: &str, opts: &ClientOptions) -> Result<(), String> {
+        let mut cert: P = std::ptr::null_mut();
+        let st = unsafe { QueryContextAttributesW(ctx, 0x53, &mut cert as *mut P as P) };
+        if st != SEC_E_OK || cert.is_null() { return Err("the server sent no certificate".into()); }
+        let extra = unsafe { (*(cert as *const CertContext)).store };
+        let roots = unsafe { CertOpenStore(2, 0, 0, 0, std::ptr::null_mut()) };          // in-memory store
+        for pem in &opts.roots_pem {
+            for der in pem_blocks(pem, "CERTIFICATE") {
+                unsafe { CertAddEncodedCertificateToStore(roots, ENC, der.as_ptr(), der.len() as u32, 4, std::ptr::null_mut()) };
+            }
+        }
+        let name = wide(host);
+        let check = |engine: P| -> u32 {
+            let para = ChainPara { cbSize: std::mem::size_of::<ChainPara>() as u32, usage_type: 0, usage_count: 0, usage_ids: std::ptr::null_mut() };
+            let mut chain: P = std::ptr::null_mut();
+            if unsafe { CertGetCertificateChain(engine, cert, std::ptr::null_mut(), extra, &para, 0, std::ptr::null_mut(), &mut chain) } == 0 {
+                return 1;
+            }
+            let ssl = SslPolicyPara { cbSize: std::mem::size_of::<SslPolicyPara>() as u32, dwAuthType: 2, fdwChecks: 0, pwszServerName: name.as_ptr() };
+            let pp = PolicyPara { cbSize: std::mem::size_of::<PolicyPara>() as u32, dwFlags: 0, pvExtra: &ssl as *const SslPolicyPara as P };
+            let mut ps = PolicyStatus { cbSize: std::mem::size_of::<PolicyStatus>() as u32, dwError: 0, lChainIndex: 0, lElementIndex: 0, pvExtra: std::ptr::null_mut() };
+            let ok = unsafe { CertVerifyCertificateChainPolicy(4, chain, &pp, &mut ps) };
+            unsafe { CertFreeCertificateChain(chain) };
+            if ok == 0 { 1 } else { ps.dwError }
+        };
+        let mut err = 1u32;
+        if !opts.only_these_roots { err = check(std::ptr::null_mut()); }          // the system's roots
+        if err != 0 {
+            let cfg = ChainEngineConfig {
+                cbSize: std::mem::size_of::<ChainEngineConfig>() as u32, hRestrictedRoot: std::ptr::null_mut(),
+                hRestrictedTrust: std::ptr::null_mut(), hRestrictedOther: std::ptr::null_mut(), cAdditionalStore: 0,
+                rghAdditionalStore: std::ptr::null_mut(), dwFlags: 0, dwUrlRetrievalTimeout: 0, MaximumCachedCertificates: 0,
+                CycleDetectionModulus: 0, hExclusiveRoot: roots, hExclusiveTrustedPeople: std::ptr::null_mut(), dwExclusiveFlags: 0,
+            };
+            let mut engine: P = std::ptr::null_mut();
+            if unsafe { CertCreateCertificateChainEngine(&cfg, &mut engine) } != 0 {
+                err = check(engine);
+                unsafe { CertFreeCertificateChainEngine(engine) };
+            }
+        }
+        unsafe { CertFreeCertificateContext(cert); CertCloseStore(roots, 0); }
+        if err == 0 { Ok(()) } else { Err(format!("the server's certificate isn't trusted: {}", status_text(err as i32))) }
+    }
+
+    pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+        let manual = opts.insecure || !opts.roots_pem.is_empty();
+        // SCH_CRED_NO_DEFAULT_CREDS | (manual: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK)
+        let flags = 0x10 | if manual { 0x8 | 0x4 } else { 0 };
+        let cred = Arc::new(acquire(true, &[], flags)?);
+        let name = opts.server_name.as_deref().unwrap_or(host).to_string();
+        let target = wide(&name);
+        let mut ctx = SecHandle { lower: 0, upper: 0 };
+        let mut enc = Vec::new();
+        handshake(&cred, &mut ctx, false, sock, Some(&target), &opts.alpn, false, &mut enc, manual)
+            .inspect_err(|_| unsafe { if ctx.lower != 0 || ctx.upper != 0 { DeleteSecurityContext(&mut ctx); } })?;
+        if manual && !opts.insecure {
+            if let Err(e) = verify_with_roots(&mut ctx, &name, opts) { unsafe { DeleteSecurityContext(&mut ctx) }; return Err(e); }
+        }
+        finish_engine(cred, ctx, sock, enc, false)
+    }
+
+    fn finish_engine(cred: Arc<Cred>, mut ctx: SecHandle, sock: &TcpStream, enc: Vec<u8>, server: bool) -> Result<Box<dyn Engine>, String> {
+        let mut sizes = StreamSizes::default();
+        let st = unsafe { QueryContextAttributesW(&mut ctx, 4, &mut sizes as *mut StreamSizes as P) };
+        if st != SEC_E_OK { unsafe { DeleteSecurityContext(&mut ctx) }; return Err(status_text(st)); }
+        let alpn = query_alpn(&mut ctx);
+        Ok(Box::new(Sch { _cred: cred, ctx, sock: sock.try_clone().map_err(|e| e.to_string())?, sizes, enc,
+                          plain: Vec::new(), out: Vec::new(), out_for: 0, alpn, closed: false, server }))
+    }
+
+    pub struct ServerCtx { cred: Arc<Cred>, alpn: Vec<String> }
+
+    pub fn server_ctx(cert: &ServerCert, alpn: &[String]) -> Result<ServerCtx, String> {
+        let (data, password) = match cert {
+            ServerCert::Pkcs12 { data, password } => (data.clone(), password.clone()),
+            ServerCert::Pem { .. } => return Err("on Windows, a TLS server needs its certificate as PKCS#12 (.pfx): use TlsCertificate.fromPkcs12 \
+                                                 (make one with: openssl pkcs12 -export -in cert.pem -inkey key.pem -out cert.pfx)".into()),
+        };
+        let blob = CryptBlob { cb: data.len() as u32, pb: data.as_ptr() };
+        let pw = wide(&password);
+        let store = unsafe { PFXImportCertStore(&blob, pw.as_ptr(), 0) };
+        if store.is_null() { return Err(format!("can't read the PKCS#12 data (wrong password?): {}", std::io::Error::last_os_error())); }
+        // CERT_FIND_HAS_PRIVATE_KEY
+        let c = unsafe { CertFindCertificateInStore(store, ENC, 0, 21 << 16, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if c.is_null() { unsafe { CertCloseStore(store, 0) }; return Err("the PKCS#12 data has no certificate with a private key".into()); }
+        let r = acquire(false, &[c], 0);
+        unsafe { CertFreeCertificateContext(c); CertCloseStore(store, 0); }
+        Ok(ServerCtx { cred: Arc::new(r?), alpn: alpn.to_vec() })
+    }
+
+    pub fn server(sock: &TcpStream, sc: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> {
+        let mut ctx = SecHandle { lower: 0, upper: 0 };
+        let mut enc = Vec::new();
+        handshake(&sc.cred, &mut ctx, false, sock, None, &sc.alpn, true, &mut enc, false)
+            .inspect_err(|_| unsafe { if ctx.lower != 0 || ctx.upper != 0 { DeleteSecurityContext(&mut ctx); } })?;
+        finish_engine(sc.cred.clone(), ctx, sock, enc, true)
+    }
+
+    impl Sch {
+        /// Send what's queued; false if the socket would block.
+        fn flush(&mut self) -> Result<bool, String> {
+            while !self.out.is_empty() {
+                match (&self.sock).write(&self.out) {
+                    Ok(0) => return Err("the TLS connection was closed".into()),
+                    Ok(n) => { self.out.drain(..n); }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    impl Engine for Sch {
+        fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String> {
+            loop {
+                if !self.plain.is_empty() {
+                    let n = buf.len().min(self.plain.len());
+                    buf[..n].copy_from_slice(&self.plain[..n]);
+                    self.plain.drain(..n);
+                    return Ok(Io::Done(n));
+                }
+                if self.closed { return Ok(Io::Done(0)); }
+                if !self.enc.is_empty() {
+                    let mut b = [
+                        SecBuffer { cb: self.enc.len() as u32, kind: B_DATA, pv: self.enc.as_mut_ptr() as P },
+                        SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+                        SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+                        SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+                    ];
+                    let mut desc = SecBufferDesc { version: 0, count: 4, buffers: b.as_mut_ptr() };
+                    let st = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, std::ptr::null_mut()) };
+                    if st == SEC_E_INCOMPLETE_MESSAGE {
+                        // fall through: read more from the socket
+                    } else if st == SEC_E_OK || st == SEC_I_RENEGOTIATE || st == SEC_I_CONTEXT_EXPIRED {
+                        let mut extra: Option<Vec<u8>> = None;
+                        for x in b.iter() {
+                            if x.kind == B_DATA && x.cb > 0 {
+                                self.plain.extend_from_slice(unsafe { std::slice::from_raw_parts(x.pv as *const u8, x.cb as usize) });
+                            } else if x.kind == B_EXTRA && x.cb > 0 {
+                                extra = Some(unsafe { std::slice::from_raw_parts(x.pv as *const u8, x.cb as usize) }.to_vec());
+                            }
+                        }
+                        self.enc = extra.unwrap_or_default();
+                        if st == SEC_I_CONTEXT_EXPIRED { self.closed = true; continue; }
+                        if st == SEC_I_RENEGOTIATE {
+                            // post-handshake messages (TLS 1.3 tickets, renegotiation): let SChannel process them
+                            let _ = self.sock.set_nonblocking(false);
+                            let mut enc = std::mem::take(&mut self.enc);
+                            let cred = self._cred.clone();
+                            let r = handshake(&cred, &mut self.ctx, true, &self.sock, None, &[], self.server, &mut enc, false);
+                            let _ = self.sock.set_nonblocking(true);
+                            r?;
+                            self.enc = enc;
+                        }
+                        continue;
+                    } else {
+                        return Err(format!("TLS read failed: {}", status_text(st)));
+                    }
+                }
+                let mut tmp = [0u8; 16384];
+                match (&self.sock).read(&mut tmp) {
+                    Ok(0) => { self.closed = true; if self.plain.is_empty() { return Ok(Io::Done(0)); } }
+                    Ok(n) => self.enc.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Io::WantRead),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset || e.kind() == ErrorKind::ConnectionAborted => { self.closed = true; }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
+            if !self.out.is_empty() {
+                if !self.flush()? { return Ok(Io::WantWrite); }
+                return Ok(Io::Done(self.out_for));
+            }
+            let n = buf.len().min(self.sizes.max_message as usize);
+            let (h, t) = (self.sizes.header as usize, self.sizes.trailer as usize);
+            let mut msg = vec![0u8; h + n + t];
+            msg[h..h + n].copy_from_slice(&buf[..n]);
+            let base = msg.as_mut_ptr();
+            let mut b = [
+                SecBuffer { cb: h as u32, kind: B_HEADER, pv: base as P },
+                SecBuffer { cb: n as u32, kind: B_DATA, pv: unsafe { base.add(h) } as P },
+                SecBuffer { cb: t as u32, kind: B_TRAILER, pv: unsafe { base.add(h + n) } as P },
+                SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
+            ];
+            let mut desc = SecBufferDesc { version: 0, count: 4, buffers: b.as_mut_ptr() };
+            let st = unsafe { EncryptMessage(&mut self.ctx, 0, &mut desc, 0) };
+            if st != SEC_E_OK { return Err(format!("TLS write failed: {}", status_text(st))); }
+            msg.truncate((b[0].cb + b[1].cb + b[2].cb) as usize);
+            self.out = msg;
+            self.out_for = n;
+            if !self.flush()? { return Ok(Io::WantWrite); }
+            Ok(Io::Done(n))
+        }
+
+        fn alpn(&self) -> Option<String> { self.alpn.clone() }
+
+        fn close(&mut self) {
+            if self.closed { return; }
+            self.closed = true;
+            // send close_notify
+            let mut token = 1u32.to_le_bytes();     // SCHANNEL_SHUTDOWN
+            let mut b = [SecBuffer { cb: 4, kind: B_TOKEN, pv: token.as_mut_ptr() as P }];
+            let mut desc = SecBufferDesc { version: 0, count: 1, buffers: b.as_mut_ptr() };
+            if unsafe { ApplyControlToken(&mut self.ctx, &mut desc) } != SEC_E_OK { return; }
+            let mut outb = [SecBuffer { cb: 0, kind: B_TOKEN, pv: std::ptr::null_mut() }];
+            let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: outb.as_mut_ptr() };
+            let (mut attrs, mut expiry) = (0u32, 0i64);
+            let mut cred = self._cred.0;
+            unsafe {
+                if self.server {
+                    AcceptSecurityContext(&mut cred, &mut self.ctx, std::ptr::null_mut(), ASC_FLAGS, 0x10, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry);
+                } else {
+                    InitializeSecurityContextW(&mut cred, &mut self.ctx, std::ptr::null(), ISC_FLAGS, 0, 0, std::ptr::null_mut(), 0,
+                                               &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry);
+                }
+            }
+            if outb[0].cb > 0 && !outb[0].pv.is_null() {
+                let data = unsafe { std::slice::from_raw_parts(outb[0].pv as *const u8, outb[0].cb as usize) }.to_vec();
+                unsafe { FreeContextBuffer(outb[0].pv) };
+                let _ = (&self.sock).write(&data);
+            }
+        }
+    }
+}
+
+// ================================================================ Security framework (macOS clients)
+
+#[cfg(target_os = "macos")]
+#[allow(non_snake_case, non_upper_case_globals, deprecated)]
+pub mod apple {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::ErrorKind;
+
+    type P = *mut c_void;
+    type CP = *const c_void;
+    #[repr(C)]
+    pub struct CFArrayCallBacks { _v: [usize; 5] }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: CFArrayCallBacks;
+        fn CFRelease(x: CP);
+        fn CFDataCreate(a: P, bytes: *const u8, len: isize) -> P;
+        fn CFArrayCreate(a: P, values: *const CP, n: isize, cb: *const CFArrayCallBacks) -> P;
+        fn CFArrayGetCount(a: CP) -> isize;
+        fn CFArrayGetValueAtIndex(a: CP, i: isize) -> CP;
+        fn CFStringCreateWithBytes(a: P, bytes: *const u8, len: isize, enc: u32, ext: u8) -> P;
+        fn CFStringGetCString(s: CP, buf: *mut u8, size: isize, enc: u32) -> u8;
+        fn CFErrorCopyDescription(e: CP) -> P;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SSLCreateContext(a: P, side: i32, kind: i32) -> P;
+        fn SSLSetIOFuncs(ctx: P, r: unsafe extern "C" fn(CP, P, *mut usize) -> i32, w: unsafe extern "C" fn(CP, CP, *mut usize) -> i32) -> i32;
+        fn SSLSetConnection(ctx: P, conn: CP) -> i32;
+        fn SSLSetPeerDomainName(ctx: P, name: *const u8, len: usize) -> i32;
+        fn SSLSetProtocolVersionMin(ctx: P, v: i32) -> i32;
+        fn SSLSetSessionOption(ctx: P, opt: i32, v: u8) -> i32;
+        fn SSLHandshake(ctx: P) -> i32;
+        fn SSLRead(ctx: P, data: P, len: usize, done: *mut usize) -> i32;
+        fn SSLWrite(ctx: P, data: CP, len: usize, done: *mut usize) -> i32;
+        fn SSLClose(ctx: P) -> i32;
+        fn SSLCopyPeerTrust(ctx: P, trust: *mut P) -> i32;
+        fn SSLSetALPNProtocols(ctx: P, protos: CP) -> i32;
+        fn SSLCopyALPNProtocols(ctx: P, protos: *mut P) -> i32;
+        fn SecCertificateCreateWithData(a: P, data: CP) -> P;
+        fn SecTrustSetAnchorCertificates(t: P, certs: CP) -> i32;
+        fn SecTrustSetAnchorCertificatesOnly(t: P, only: u8) -> i32;
+        fn SecTrustSetPolicies(t: P, policy: CP) -> i32;
+        fn SecPolicyCreateSSL(server: u8, host: CP) -> P;
+        fn SecTrustEvaluateWithError(t: P, err: *mut P) -> u8;
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+    const WOULD_BLOCK: i32 = -9803;
+    const CLOSED_GRACEFUL: i32 = -9805;
+    const CLOSED_ABORT: i32 = -9806;
+    const CLOSED_NO_NOTIFY: i32 = -9816;
+    const SERVER_AUTH_COMPLETED: i32 = -9841;
+
+    fn status_text(st: i32) -> String {
+        let m = match st {
+            -9807 => "the server's certificate chain isn't valid",
+            -9808 => "the server's certificate is bad",
+            -9812 => "the server's certificate isn't trusted (unknown root)",
+            -9813 => "the server sent no certificate",
+            -9814 => "the server's certificate has expired",
+            -9843 => "the server's certificate is for a different name",
+            -9824 => "the server rejected the TLS version",
+            -9806 => "the connection closed during the TLS handshake",
+            _ => "",
+        };
+        if m.is_empty() { format!("Security framework error {}", st) } else { format!("{} ({})", m, st) }
+    }
+
+    fn cfstr(s: &str) -> P { unsafe { CFStringCreateWithBytes(std::ptr::null_mut(), s.as_ptr(), s.len() as isize, UTF8, 0) } }
+    fn cfstring_to(s: CP) -> String {
+        let mut buf = [0u8; 512];
+        if unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, UTF8) } == 0 { return String::new(); }
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    struct IoState { sock: TcpStream, blocked_on_write: bool }
+
+    unsafe extern "C" fn read_cb(conn: CP, data: P, len: *mut usize) -> i32 {
+        let st = unsafe { &mut *(conn as *mut IoState) };
+        let want = unsafe { *len };
+        let buf = unsafe { std::slice::from_raw_parts_mut(data as *mut u8, want) };
+        let mut done = 0;
+        while done < want {
+            match (&st.sock).read(&mut buf[done..]) {
+                Ok(0) => { unsafe { *len = done }; return CLOSED_GRACEFUL; }
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => { st.blocked_on_write = false; unsafe { *len = done }; return WOULD_BLOCK; }
+                Err(_) => { unsafe { *len = done }; return CLOSED_ABORT; }
+            }
+        }
+        unsafe { *len = done };
+        0
+    }
+
+    unsafe extern "C" fn write_cb(conn: CP, data: CP, len: *mut usize) -> i32 {
+        let st = unsafe { &mut *(conn as *mut IoState) };
+        let want = unsafe { *len };
+        let buf = unsafe { std::slice::from_raw_parts(data as *const u8, want) };
+        let mut done = 0;
+        while done < want {
+            match (&st.sock).write(&buf[done..]) {
+                Ok(0) => { unsafe { *len = done }; return CLOSED_ABORT; }
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => { st.blocked_on_write = true; unsafe { *len = done }; return WOULD_BLOCK; }
+                Err(_) => { unsafe { *len = done }; return CLOSED_ABORT; }
+            }
+        }
+        unsafe { *len = done };
+        0
+    }
+
+    pub struct St { ctx: P, io: Box<IoState>, alpn: Option<String>, flushing: Option<usize>, closed: bool }
+    unsafe impl Send for St {}
+    impl Drop for St { fn drop(&mut self) { unsafe { CFRelease(self.ctx) } } }
+
+    fn cf_array(items: &[P]) -> P {
+        unsafe { CFArrayCreate(std::ptr::null_mut(), items.as_ptr() as *const CP, items.len() as isize, &kCFTypeArrayCallBacks) }
+    }
+
+    fn check_trust(ctx: P, host: &str, opts: &ClientOptions) -> Result<(), String> {
+        let mut trust: P = std::ptr::null_mut();
+        if unsafe { SSLCopyPeerTrust(ctx, &mut trust) } != 0 || trust.is_null() { return Err("the server sent no certificate".into()); }
+        let mut certs = Vec::new();
+        for pem in &opts.roots_pem {
+            for der in pem_blocks(pem, "CERTIFICATE") {
+                let d = unsafe { CFDataCreate(std::ptr::null_mut(), der.as_ptr(), der.len() as isize) };
+                let c = unsafe { SecCertificateCreateWithData(std::ptr::null_mut(), d) };
+                unsafe { CFRelease(d) };
+                if !c.is_null() { certs.push(c); }
+            }
+        }
+        let arr = cf_array(&certs);
+        let h = cfstr(host);
+        let policy = unsafe { SecPolicyCreateSSL(1, h) };
+        let mut err: P = std::ptr::null_mut();
+        let ok = unsafe {
+            SecTrustSetPolicies(trust, policy);
+            SecTrustSetAnchorCertificates(trust, arr);
+            SecTrustSetAnchorCertificatesOnly(trust, opts.only_these_roots as u8);
+            SecTrustEvaluateWithError(trust, &mut err)
+        };
+        let msg = if ok == 0 && !err.is_null() {
+            let d = unsafe { CFErrorCopyDescription(err) };
+            let m = cfstring_to(d);
+            unsafe { CFRelease(d); CFRelease(err) };
+            m
+        } else { String::new() };
+        unsafe {
+            CFRelease(policy); CFRelease(h); CFRelease(arr); CFRelease(trust);
+            for c in certs { CFRelease(c); }
+        }
+        if ok != 0 { Ok(()) } else { Err(format!("the server's certificate isn't trusted: {}", msg)) }
+    }
+
+    pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+        let ctx = unsafe { SSLCreateContext(std::ptr::null_mut(), 1, 0) };
+        if ctx.is_null() { return Err("can't set up TLS".into()); }
+        let io = Box::new(IoState { sock: sock.try_clone().map_err(|e| e.to_string())?, blocked_on_write: false });
+        let mut st = St { ctx, io, alpn: None, flushing: None, closed: false };
+        let name = opts.server_name.as_deref().unwrap_or(host);
+        let manual = opts.insecure || !opts.roots_pem.is_empty();
+        unsafe {
+            SSLSetIOFuncs(ctx, read_cb, write_cb);
+            SSLSetConnection(ctx, &*st.io as *const IoState as CP);
+            if name.parse::<std::net::IpAddr>().is_err() || !manual { SSLSetPeerDomainName(ctx, name.as_ptr(), name.len()); }
+            SSLSetProtocolVersionMin(ctx, 8);                    // TLS 1.2
+            if manual { SSLSetSessionOption(ctx, 0, 1); }        // stop after the server's certificate: we check it
+            if !opts.alpn.is_empty() {
+                let strs: Vec<P> = opts.alpn.iter().map(|p| cfstr(p)).collect();
+                let arr = cf_array(&strs);
+                SSLSetALPNProtocols(ctx, arr);
+                CFRelease(arr);
+                for x in strs { CFRelease(x); }
+            }
+        }
+        loop {
+            let r = unsafe { SSLHandshake(ctx) };
+            match r {
+                0 => break,
+                SERVER_AUTH_COMPLETED => {
+                    if !opts.insecure { check_trust(ctx, name, opts)?; }
+                }
+                WOULD_BLOCK => {}
+                _ => return Err(format!("the TLS handshake failed: {}", status_text(r))),
+            }
+        }
+        let mut arr: P = std::ptr::null_mut();
+        if unsafe { SSLCopyALPNProtocols(ctx, &mut arr) } == 0 && !arr.is_null() {
+            if unsafe { CFArrayGetCount(arr) } > 0 { st.alpn = Some(cfstring_to(unsafe { CFArrayGetValueAtIndex(arr, 0) })); }
+            unsafe { CFRelease(arr) };
+        }
+        Ok(Box::new(st))
+    }
+
+    impl Engine for St {
+        fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String> {
+            if self.closed { return Ok(Io::Done(0)); }
+            let mut n = 0usize;
+            let r = unsafe { SSLRead(self.ctx, buf.as_mut_ptr() as P, buf.len(), &mut n) };
+            if n > 0 { return Ok(Io::Done(n)); }
+            match r {
+                0 => Ok(Io::WantRead),
+                WOULD_BLOCK => Ok(if self.io.blocked_on_write { Io::WantWrite } else { Io::WantRead }),
+                CLOSED_GRACEFUL | CLOSED_NO_NOTIFY | CLOSED_ABORT => { self.closed = true; Ok(Io::Done(0)) }
+                _ => Err(format!("TLS read failed: {}", status_text(r))),
+            }
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
+            if let Some(done) = self.flushing {
+                let mut n = 0usize;
+                let r = unsafe { SSLWrite(self.ctx, std::ptr::null(), 0, &mut n) };
+                return match r {
+                    0 => { self.flushing = None; Ok(Io::Done(done)) }
+                    WOULD_BLOCK => Ok(Io::WantWrite),
+                    _ => Err(format!("TLS write failed: {}", status_text(r))),
+                };
+            }
+            let mut n = 0usize;
+            let r = unsafe { SSLWrite(self.ctx, buf.as_ptr() as CP, buf.len(), &mut n) };
+            match r {
+                0 => Ok(Io::Done(n)),
+                WOULD_BLOCK => { if n > 0 { self.flushing = Some(n); } Ok(Io::WantWrite) }
+                _ => Err(format!("TLS write failed: {}", status_text(r))),
+            }
+        }
+        fn alpn(&self) -> Option<String> { self.alpn.clone() }
+        fn close(&mut self) {
+            if self.closed { return; }
+            self.closed = true;
+            unsafe { SSLClose(self.ctx) };
+        }
+    }
+}
