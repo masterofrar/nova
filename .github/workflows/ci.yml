@@ -48,6 +48,12 @@ jobs:
         run: python tests/run_tests.py
         env:
           NOVA_NET_TESTS: "1"
+      - name: TLS test under a debugger (macOS)
+        if: runner.os == 'macOS' && always()
+        shell: bash
+        run: |
+          python nova build tests/run/tls.nv -o tlsdbg
+          lldb --batch -o run -k "bt 30" -k "thread backtrace all" ./tlsdbg 2>&1 | tail -150 || true
       - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
         working-directory: runtime
         run: cargo test --release --lib

@@ -67,6 +67,9 @@ def main():
         elif "SQLite library (libsqlite3) isn't installed" in p.stderr:
             skipped.append(name)
             print(f"  skip  {name} (SQLite isn't installed on this machine)")
+        elif "TLS needs OpenSSL, which isn't installed" in p.stderr:
+            skipped.append(name)
+            print(f"  skip  {name} (OpenSSL isn't installed for this target)")
         else:
             failed.append(name)
             print(f"  FAIL  {name}")
