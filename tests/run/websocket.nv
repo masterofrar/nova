@@ -1,0 +1,38 @@
+// WebSockets: a chat-style echo server and a client, over ws:// and wss://
+
+fun main() {
+    val server = HttpServer()
+    server.websocket("/echo/:room") { req, ws ->
+        val room = req.param("room") ?: "?"
+        ws.send("welcome to $room")!!
+        while (true) {
+            val m = ws.receive() ?: break
+            if (m.isText()) {
+                ws.send("[$room] ${m.text.uppercase()}")!!
+            } else {
+                ws.sendBytes(ref m.bytes.reversed())!!
+            }
+        }
+    }
+    server.get("/") { req -> HttpResponse.text("plain page") }
+    val port = server.start()!!
+
+    val ws = WebSocket.connect("ws://127.0.0.1:$port/echo/lobby")!!
+    println(ws.receiveText())
+    ws.send("hello")!!
+    println(ws.receiveText())
+    ws.sendBytes(ref Hex.decode("010203")!!)!!
+    println(ws.receive()!!.bytes)
+    val big = "x".repeat(100000)
+    ws.send(big)!!
+    println(ws.receiveText()!!.length)
+    ws.close()
+    println(ws.isOpen())
+    println(ws.send("late").isErr())
+
+    // the same route over plain HTTP says it wants a WebSocket
+    println(Http.get("http://127.0.0.1:$port/echo/lobby")!!.status)
+    println(Http.get("http://127.0.0.1:$port/")!!.body)
+    println(WebSocket.connect("ws://127.0.0.1:$port/").isErr())
+    server.stop()
+}

@@ -79,4 +79,16 @@ fun main() {
     println("${big.body.length} ${big.header("Content-Encoding")}")
     println(Http.get("https://localhost:$wport/missing")!!.status)
     web.stop()
+
+    // WebSockets over TLS (wss://)
+    val chat = HttpServer()
+    chat.websocket("/chat") { req, ws ->
+        while (true) { val m = ws.receiveText() ?: break; ws.send("secure: $m")!! }
+    }
+    val cport = chat.startTls(0, cert)!!
+    val wss = WebSocket.connect("wss://localhost:$cport/chat", TlsOptions.create().trust(CERT))!!
+    wss.send("hi")!!
+    println(wss.receiveText())
+    wss.close()
+    chat.stop()
 }

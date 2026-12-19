@@ -143,6 +143,7 @@ class HttpServer() {
     fun put(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
     fun patch(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
     fun delete(path: String, handler: (HttpRequest) -> HttpResponse): HttpServer
+    fun websocket(path: String, handler: (HttpRequest, WebSocket) -> Unit): HttpServer
     fun setMaxBodySize(bytes: Int)
     fun setLogging(on: Bool)
     fun setCompression(on: Bool)
@@ -169,4 +170,26 @@ object Http {
     fun acceptInvalidCertificates(on: Bool)
     fun urlEncode(text: String): String
     fun urlDecode(text: String): String
+}
+
+@native("NWebSocketMessage")
+class WebSocketMessage {
+    fun isText(): Bool
+    val text: String
+    val bytes: List<UInt8>
+}
+
+@native("NWebSocket")
+class WebSocket {
+    fun isOpen(): Bool
+    fun receive(): WebSocketMessage?
+    fun receiveText(): String?
+    fun send(text: String): Result<Unit, String>
+    fun sendBytes(bytes: ref List<UInt8>): Result<Unit, String>
+    fun ping(): Result<Unit, String>
+    fun close(code: Int = 1000, reason: String = "")
+    fun setMaxMessageSize(bytes: Int)
+    companion {
+        fun connect(url: String, options: TlsOptions? = null, headers: Map<String, String>? = null): Result<WebSocket, String>
+    }
 }

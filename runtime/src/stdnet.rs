@@ -402,7 +402,8 @@ impl NHttpResponse {
 
 type Handler = NFn<dyn Fn(NHttpRequest) -> NHttpResponse + Send + Sync>;
 enum Seg { Lit(String), Param(String), Rest(String) }
-struct Route { method: String, segs: Vec<Seg>, handler: Handler }
+type WsHandler = NFn<dyn Fn(NHttpRequest, NWebSocket) + Send + Sync>;
+struct Route { method: String, segs: Vec<Seg>, handler: Handler, ws: Option<WsHandler> }
 
 struct Server {
     routes: Mutex<Vec<Route>>,
@@ -449,8 +450,25 @@ impl NHttpServer {
             else if let Some(n) = p.strip_prefix('*') { Seg::Rest(if n.is_empty() { "rest".into() } else { n.into() }) }
             else { Seg::Lit(p.into()) }
         }).collect();
-        self.0.routes.lock().unwrap().push(Route { method: method.as_str().to_ascii_uppercase(), segs, handler });
+        self.0.routes.lock().unwrap().push(Route { method: method.as_str().to_ascii_uppercase(), segs, handler, ws: None });
         self.clone()
+    }
+    /// A WebSocket endpoint: the handler runs for each connection and owns it until it returns.
+    pub fn websocket(&self, path: Str, handler: WsHandler) -> NHttpServer {
+        let dummy: Handler = NFn(Arc::new(|_r: NHttpRequest| NHttpResponse::status(426)));
+        self.route(s("GET"), path, dummy);
+        self.0.routes.lock().unwrap().last_mut().unwrap().ws = Some(handler);
+        self.clone()
+    }
+    fn find_ws(&self, path: &str) -> Option<(WsHandler, Vec<(String, String)>)> {
+        let parts: Vec<&str> = split_path(path);
+        let routes = self.0.routes.lock().unwrap();
+        for r in routes.iter() {
+            if let Some(params) = match_route(&r.segs, &parts) {
+                return r.ws.clone().map(|h| (h, params));
+            }
+        }
+        None
     }
     pub fn get(&self, p: Str, h: Handler) -> NHttpServer { self.route(s("GET"), p, h) }
     pub fn post(&self, p: Str, h: Handler) -> NHttpServer { self.route(s("POST"), p, h) }
@@ -507,18 +525,31 @@ impl NHttpServer {
             None => {
                 let _ = st.set_read_timeout(Some(std::time::Duration::from_secs(15)));
                 let Ok(w) = st.try_clone() else { return };
-                self.serve_stream(BufReader::new(st), w, remote);
+                let Ok(c) = st.try_clone() else { return };
+                let upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send> = Box::new(move || {
+                    let _ = c.set_read_timeout(None);
+                    Box::new(move || { let _ = c.shutdown(Shutdown::Both); })
+                });
+                self.serve_stream(BufReader::new(st), w, remote, upgrade);
             }
             Some(ctx) => {
                 let Ok(t) = TlsStream::accept(st, &ctx, std::time::Duration::from_secs(15)) else { return };
                 t.set_timeout(Some(std::time::Duration::from_secs(15)));
-                self.serve_stream(BufReader::new(&t), &t, remote);
+                let t = Arc::new(t);
+                let t2 = t.clone();
+                let upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send> = Box::new(move || {
+                    t2.set_timeout(None);
+                    Box::new(move || t2.close())
+                });
+                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade);
                 t.close();
             }
         }
     }
 
-    fn serve_stream<R: Read, W: Write>(&self, mut r: BufReader<R>, mut w: W, remote: String) {
+    fn serve_stream<R: Read + Send + 'static, W: Write + Send + 'static>(&self, mut r: BufReader<R>, mut w: W, remote: String,
+                                                                          upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>) {
+        let mut upgrade_hook = Some(upgrade);
         loop {
             let mut line = String::new();
             match r.read_line(&mut line) { Ok(0) | Err(_) => return, Ok(_) => {} }
@@ -539,7 +570,27 @@ impl NHttpServer {
             let started = std::time::Instant::now();
             let gzip_ok = self.0.gzip.load(Ordering::Relaxed)
                 && find(&headers, "accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-            let req = Req { method: method.to_ascii_uppercase(), path: path.to_string(), query, headers, body, params: vec![], remote: remote.clone() };
+            let mut req = Req { method: method.to_ascii_uppercase(), path: path.to_string(), query, headers, body, params: vec![], remote: remote.clone() };
+            if req.method == "GET" {
+                if let Some((h, params)) = self.find_ws(&req.path) {
+                    let upgrade = find(&req.headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+                    let Some(key) = find(&req.headers, "sec-websocket-key").map(|k| k.trim().to_string()).filter(|_| upgrade) else {
+                        let _ = NHttpResponse::text(s("this endpoint takes WebSocket connections"), 426).withHeader(s("Upgrade"), s("websocket")).write_to(&mut w, false, false);
+                        return;
+                    };
+                    let hs = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws_accept(&key));
+                    if w.write_all(hs.as_bytes()).and_then(|_| w.flush()).is_err() { return; }
+                    req.params = params;
+                    let closer = (upgrade_hook.take().unwrap())();
+                    let ws = NWebSocket::new(Box::new(r), Box::new(w), false, Some(closer));
+                    let ws2 = ws.clone();
+                    crate::conc::defer_panics(true);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(NHttpRequest(Arc::new(req)), ws2)));
+                    crate::conc::defer_panics(false);
+                    if res.is_err() { ws.close(1011, s("server error")); } else { ws.close(1000, s("")); }
+                    return;
+                }
+            }
             let head = req.method == "HEAD";
             let (m, p) = (req.method.clone(), req.path.clone());
             let mut resp = self.dispatch(req);
@@ -905,5 +956,224 @@ impl NTlsListener {
     pub async fn accept_async(&self) -> Result<NTlsConnection, Str> {
         let me = self.clone();
         crate::conc::Task::spawn_thread(move || me.accept()).wait().await
+    }
+}
+
+
+// ---------------------------------------------------------------- WebSockets (RFC 6455)
+
+/// Shares one TLS connection between a reader and a writer.
+struct ArcTls(Arc<TlsStream>);
+impl Read for ArcTls { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read_some(b) } }
+impl Write for ArcTls {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.write_all_bytes(b)?; Ok(b.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn ws_accept(key: &str) -> String {
+    use crate::stdcrypto::Digest;
+    let h = crate::stdcrypto::Sha1::hash(format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key).as_bytes());
+    crate::NBase64::encodeBytes(&h).as_str().to_string()
+}
+
+struct WsInner {
+    r: Mutex<Box<dyn Read + Send>>,
+    w: Mutex<Box<dyn Write + Send>>,
+    client: bool,
+    closed: AtomicBool,
+    max: AtomicUsize,
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Clone)]
+pub struct NWebSocket(Arc<WsInner>);
+impl PartialEq for NWebSocket { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+impl Show for NWebSocket { fn show(&self) -> String { format!("WebSocket({})", if self.isOpen() { "open" } else { "closed" }) } }
+
+#[derive(Clone, PartialEq)]
+pub struct NWebSocketMessage { text: bool, data: Vec<u8> }
+impl Show for NWebSocketMessage {
+    fn show(&self) -> String {
+        if self.text { format!("WebSocketMessage({:?})", String::from_utf8_lossy(&self.data)) } else { format!("WebSocketMessage({} bytes)", self.data.len()) }
+    }
+}
+impl NWebSocketMessage {
+    pub fn isText(&self) -> bool { self.text }
+    pub fn text(&self) -> Str { s(String::from_utf8_lossy(&self.data)) }
+    pub fn bytes(&self) -> Vec<u8> { self.data.clone() }
+}
+
+fn ws_err(m: &str) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string()) }
+
+impl NWebSocket {
+    fn new(r: Box<dyn Read + Send>, w: Box<dyn Write + Send>, client: bool, on_close: Option<Box<dyn FnOnce() + Send>>) -> NWebSocket {
+        NWebSocket(Arc::new(WsInner { r: Mutex::new(r), w: Mutex::new(w), client, closed: AtomicBool::new(false),
+                                      max: AtomicUsize::new(16 << 20), on_close: Mutex::new(on_close) }))
+    }
+
+    /// Connect to ws://host[:port]/path or wss://... (TLS).
+    pub fn connect(url: Str, options: Option<NTlsOptions>, headers: Option<NMap<Str, Str>>) -> Result<NWebSocket, Str> {
+        let u = url.as_str();
+        let (rest, tls) = if let Some(r) = u.strip_prefix("ws://") { (r, false) }
+            else if let Some(r) = u.strip_prefix("wss://") { (r, true) }
+            else { return Err(s(format!("'{}' is not a ws:// or wss:// URL", u))) };
+        let p = parse_url(&format!("{}://{}", if tls { "https" } else { "http" }, rest))?;
+        let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
+        let sock = TcpStream::connect_timeout(&resolve(&p.host, p.port as i64)?, timeout)
+            .map_err(|e| s(format!("can't connect to {}:{}: {}", p.host, p.port, e)))?;
+        let _ = sock.set_nodelay(true);
+        let key = crate::NBase64::encodeBytes(&crate::stdcrypto::random_bytes(16)).as_str().to_string();
+        let default_port = if tls { 443 } else { 80 };
+        let host_hdr = if p.port == default_port { p.host.clone() } else { format!("{}:{}", p.host, p.port) };
+        let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nova\r\n", p.target, host_hdr, key);
+        if let Some(h) = &headers {
+            for (k, v) in h.keys.iter().zip(h.vals.iter()) { req += &format!("{}: {}\r\n", k.as_str(), v.as_str().replace(['\r', '\n'], " ")); }
+        }
+        req += "\r\n";
+        let (mut r, mut w, closer): (BufReader<Box<dyn Read + Send>>, Box<dyn Write + Send>, Box<dyn FnOnce() + Send>) = if tls {
+            let mut opts = options.map(|o| o.0).unwrap_or_else(|| CLIENT_TLS.lock().unwrap().clone());
+            opts.alpn = vec!["http/1.1".into()];
+            let t = Arc::new(TlsStream::connect(sock, &p.host, &opts, timeout).map_err(|e| s(format!("{}: {}", p.host, e)))?);
+            let t2 = t.clone();
+            (BufReader::new(Box::new(ArcTls(t.clone()))), Box::new(ArcTls(t)), Box::new(move || t2.close()))
+        } else {
+            let w = sock.try_clone().map_err(e2s)?;
+            let c = sock.try_clone().map_err(e2s)?;
+            (BufReader::new(Box::new(sock)), Box::new(w), Box::new(move || { let _ = c.shutdown(Shutdown::Both); }))
+        };
+        w.write_all(req.as_bytes()).and_then(|_| w.flush()).map_err(e2s)?;
+        let mut status = String::new();
+        r.read_line(&mut status).map_err(|e| s(format!("no response from {}: {}", p.host, e)))?;
+        let hdrs = read_headers(&mut r).map_err(|(_, m)| s(m))?;
+        if status.split_whitespace().nth(1) != Some("101") {
+            return Err(s(format!("{} refused the WebSocket connection: {}", p.host, status.trim())));
+        }
+        if find(&hdrs, "sec-websocket-accept").map(|a| a.trim().to_string()) != Some(ws_accept(&key)) {
+            return Err(s("the server's WebSocket handshake is wrong (Sec-WebSocket-Accept)"));
+        }
+        Ok(NWebSocket::new(Box::new(r), w, true, Some(closer)))
+    }
+
+    pub fn isOpen(&self) -> bool { !self.0.closed.load(Ordering::Relaxed) }
+    pub fn setMaxMessageSize(&self, bytes: i64) { self.0.max.store(bytes.max(1) as usize, Ordering::Relaxed) }
+
+    fn write_frame(&self, op: u8, data: &[u8]) -> std::io::Result<()> {
+        let mut f = Vec::with_capacity(data.len() + 14);
+        f.push(0x80 | op);
+        let m = if self.0.client { 0x80 } else { 0 };
+        match data.len() {
+            n if n < 126 => f.push(m | n as u8),
+            n if n < 65536 => { f.push(m | 126); f.extend_from_slice(&(n as u16).to_be_bytes()); }
+            n => { f.push(m | 127); f.extend_from_slice(&(n as u64).to_be_bytes()); }
+        }
+        if self.0.client {
+            let key = crate::stdcrypto::random_bytes(4);
+            f.extend_from_slice(&key);
+            f.extend(data.iter().enumerate().map(|(i, b)| b ^ key[i & 3]));
+        } else {
+            f.extend_from_slice(data);
+        }
+        let mut w = self.0.w.lock().unwrap();
+        w.write_all(&f)?;
+        w.flush()
+    }
+
+    fn read_frame(&self, r: &mut Box<dyn Read + Send>) -> std::io::Result<(bool, u8, Vec<u8>)> {
+        let mut h = [0u8; 2];
+        r.read_exact(&mut h)?;
+        let fin = h[0] & 0x80 != 0;
+        if h[0] & 0x70 != 0 { return Err(ws_err("WebSocket frame uses an extension that wasn't negotiated")); }
+        let op = h[0] & 0x0f;
+        let masked = h[1] & 0x80 != 0;
+        if masked == self.0.client { return Err(ws_err(if self.0.client { "the server masked a frame" } else { "the client sent an unmasked frame" })); }
+        let mut len = (h[1] & 0x7f) as u64;
+        if len == 126 { let mut b = [0u8; 2]; r.read_exact(&mut b)?; len = u16::from_be_bytes(b) as u64; }
+        else if len == 127 { let mut b = [0u8; 8]; r.read_exact(&mut b)?; len = u64::from_be_bytes(b); }
+        if len > self.0.max.load(Ordering::Relaxed) as u64 { return Err(ws_err("WebSocket message is too big")); }
+        let mut key = [0u8; 4];
+        if masked { r.read_exact(&mut key)?; }
+        let mut data = vec![0u8; len as usize];
+        r.read_exact(&mut data)?;
+        if masked { for (i, b) in data.iter_mut().enumerate() { *b ^= key[i & 3]; } }
+        Ok((fin, op, data))
+    }
+
+    /// The next message, or null once the connection is closed.
+    pub fn receive(&self) -> Option<NWebSocketMessage> {
+        if !self.isOpen() { return None; }
+        let mut r = self.0.r.lock().unwrap();
+        let mut msg: Option<(bool, Vec<u8>)> = None;
+        loop {
+            let (fin, op, data) = match self.read_frame(&mut r) {
+                Ok(f) => f,
+                Err(e) => {
+                    let code = if e.kind() == std::io::ErrorKind::InvalidData { 1002 } else { 1006 };
+                    drop(r);
+                    if code == 1002 { self.close(1002, s(e.to_string())); } else { self.finish(); }
+                    return None;
+                }
+            };
+            match op {
+                0x8 => {
+                    drop(r);
+                    if self.isOpen() {
+                        let code = if data.len() >= 2 { data[..2].to_vec() } else { vec![] };
+                        let _ = self.write_frame(0x8, &code);
+                    }
+                    self.finish();
+                    return None;
+                }
+                0x9 => { let _ = self.write_frame(0xA, &data); }
+                0xA => {}
+                0x1 | 0x2 => {
+                    if msg.is_some() { drop(r); self.close(1002, s("a new message started inside another")); return None; }
+                    msg = Some((op == 0x1, data));
+                }
+                0x0 => match msg.as_mut() {
+                    Some(m) => {
+                        if m.1.len() + data.len() > self.0.max.load(Ordering::Relaxed) { drop(r); self.close(1009, s("message too big")); return None; }
+                        m.1.extend_from_slice(&data);
+                    }
+                    None => { drop(r); self.close(1002, s("a continuation frame with no message")); return None; }
+                },
+                _ => { drop(r); self.close(1002, s("unknown WebSocket frame type")); return None; }
+            }
+            if fin && op != 0x9 && op != 0xA {
+                if let Some((text, data)) = msg.take() {
+                    if text && std::str::from_utf8(&data).is_err() { drop(r); self.close(1007, s("text message isn't UTF-8")); return None; }
+                    return Some(NWebSocketMessage { text, data });
+                }
+            }
+        }
+    }
+
+    pub fn receiveText(&self) -> Option<Str> {
+        loop {
+            let m = self.receive()?;
+            if m.text { return Some(m.text()); }
+        }
+    }
+
+    pub fn send(&self, text: Str) -> Result<(), Str> {
+        if !self.isOpen() { return Err(s("the WebSocket is closed")); }
+        self.write_frame(0x1, text.as_str().as_bytes()).map_err(e2s)
+    }
+    pub fn sendBytes(&self, bytes: &Vec<u8>) -> Result<(), Str> {
+        if !self.isOpen() { return Err(s("the WebSocket is closed")); }
+        self.write_frame(0x2, bytes).map_err(e2s)
+    }
+    pub fn ping(&self) -> Result<(), Str> { self.write_frame(0x9, b"nova").map_err(e2s) }
+
+    fn finish(&self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+        if let Some(f) = self.0.on_close.lock().unwrap().take() { f(); }
+    }
+
+    pub fn close(&self, code: i64, reason: Str) {
+        if self.0.closed.swap(true, Ordering::Relaxed) { return; }
+        let mut p = (code.clamp(1000, 4999) as u16).to_be_bytes().to_vec();
+        p.extend_from_slice(&reason.as_str().as_bytes()[..reason.as_str().len().min(123)]);
+        let _ = self.write_frame(0x8, &p);
+        if let Some(f) = self.0.on_close.lock().unwrap().take() { f(); }
     }
 }
