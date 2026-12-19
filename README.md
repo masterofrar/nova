@@ -1338,3 +1338,7 @@ Standard library limits:
   plain classes, enums, lists, maps and sets can.
 - `Sqlite` needs the SQLite library on the machine that builds the program (`libsqlite3-dev`
   on Linux; macOS has it built in).
+
+## License
+
+Nova is released under the [MIT License](LICENSE).
