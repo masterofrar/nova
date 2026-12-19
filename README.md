@@ -1,5 +1,7 @@
 # Nova
 
+[![CI](https://github.com/masterofrar/nova/actions/workflows/ci.yml/badge.svg)](https://github.com/masterofrar/nova/actions/workflows/ci.yml)
+
 Nova is a systems programming language with Kotlin-style syntax, Rust-style memory
 safety and native speed. Programs compile ahead of time into small, standalone
 native executables, with no garbage collector and no runtime to install.

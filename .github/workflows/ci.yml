@@ -104,7 +104,7 @@ jobs:
           python tools/exe_arch.py hello-windows-arm64.exe --expect ARM64
           python nova build tests/run/platform_simd.nv --target windows-arm64 --release
           python tools/exe_arch.py platform_simd-windows-arm64.exe --expect ARM64
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: hello-windows-arm64
           path: hello-windows-arm64.exe

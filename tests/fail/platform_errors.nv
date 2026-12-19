@@ -4,7 +4,7 @@
 // expect: unknown architecture 'Sparc'
 // expect: `actual fun cfg` doesn't match its `expect fun`: expected (String): Int, found (Int): Int
 expect fun home(): String
-@arch(RiscV64) actual fun home(): String = "C:\\"
+@platform(Windows) @arch(RiscV64) actual fun home(): String = "C:\\"  // no such target
 actual fun tmp(): String = "/tmp"
 @platform(Solaris) fun old() {}
 @arch(Sparc) fun older() {}
