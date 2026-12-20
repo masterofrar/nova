@@ -210,6 +210,17 @@ def main():
         else:
             failed.append("packages")
             print("  FAIL  packages\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
+    # the docs website builds, and every link inside it leads somewhere (tools/gen_site.py)
+    if not TARGET and (flt == "" or flt in "docs/site"):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "tools", "gen_site.py"), os.path.join(tmp, "site")],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 0:
+            passed += 1
+            print("  ok    docs/site (the website builds with no broken links)")
+        else:
+            failed.append("docs/site")
+            print("  FAIL  docs/site\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
     # `nova new`: a new program runs and its tests pass; so do a new library's
     if not TARGET and (flt == "" or flt in "project/new"):
         with tempfile.TemporaryDirectory() as tmp:

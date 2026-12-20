@@ -22,8 +22,9 @@ fun main() {
 }
 ```
 
-**Status: prototype, Stages 1 to 6 done (language, safety, concurrency, compile time, standard
-library, platforms).** The standard library covers HTTPS and HTTP/2, WebSockets, TLS servers,
+**Status: version 1.0. All seven stages are done: language, safety, concurrency, compile time,
+standard library, platforms and tools.** The full documentation is on the website,
+<https://masterofrar.github.io/nova/>, with an API reference for every standard library type. The standard library covers HTTPS and HTTP/2, WebSockets, TLS servers,
 cryptography, compression and zip archives, and time zones. Programs can span many files (modules), and the language closes the main
 gaps with Kotlin, Rust, C++ and C#: closures that share variables, pattern matching, delegation,
 slices and borrowing classes, variance (also for interfaces and open classes), associated
@@ -36,7 +37,8 @@ features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, 
 context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
 regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, SQLite and a test
 runner. One source file builds for Linux, Windows and macOS on x86-64 and ARM64
-(see [Platforms and CPUs](#platforms-and-cpus)). More tooling comes next (see the roadmap below).
+(see [Platforms and CPUs](#platforms-and-cpus)). The tools include a project generator, a formatter, a
+package manager and a language server for any editor.
 
 ## Requirements
 
@@ -143,7 +145,7 @@ Nova comes with a language server, `nova lsp`, so editors get errors as you type
 go to definition (across files), completion (also after a dot), signature help, find references,
 rename, an outline and formatting.
 
-**VS Code:** install `editors/nova-lang-0.9.0.vsix` (Extensions view → `...` menu →
+**VS Code:** install `editors/nova-lang-1.0.0.vsix` (Extensions view → `...` menu →
 **Install from VSIX...**), then open the Nova folder or your project with **File → Open Folder**.
 It adds Run (▶ / Ctrl+F5), Build, Test, New Project and Format Document. See
 `editors/vscode/README.md`; rebuild the file with `python3 tools/package_vscode.py`.
@@ -1482,10 +1484,12 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 5. Standard library | fs, path, os, process, Cli, time and time zones, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex (with look-around), hashing, Base64/Hex, crypto (AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, HKDF, PBKDF2, passwords, secure random), gzip/zlib/zip, logging, ThreadPool, Once, TCP, UDP, DNS, TLS, HTTP/1.1 and HTTP/2 client, HTTPS server, WebSockets, SQLite, `nova test` / `nova bench` | **done** |
 | 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
-| 7. Tools | VS Code extension (errors, hover, go to definition, outline, standard-library completion, snippets, run/build/test) | **started** |
-| | `nova new/fmt`, a package manager, a language server for other IDEs | planned |
+| 7. Tools | `nova new`, `nova fmt`, packages from Git (`nova add/update/remove`, `nova.lock`), a language server for any editor (`nova lsp`), the VS Code extension, the documentation website | **done** |
 
-### Known limits of the prototype
+After 1.0: HTTP/3, P-384 and P-521 keys, encrypted PEM keys and zip entries, a debugger
+integration, and a central package index.
+
+### Known limits
 
 - `async` tasks share a pool of worker threads (one per CPU) and give their thread back while
   they wait. Waiting inside a lambda, in `select`, in `Shared.lock()` or in file and HTTP calls
