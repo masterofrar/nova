@@ -1223,7 +1223,7 @@ pub mod apple {
 
     /// Check a certificate chain (leaf first) for a host name with the system's trust settings.
     pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
-        let mut certs = Vec::new();
+        let mut certs: Vec<P> = Vec::new();
         for der in chain {
             let d = unsafe { CFDataCreate(std::ptr::null_mut(), der.as_ptr(), der.len() as isize) };
             let c = unsafe { SecCertificateCreateWithData(std::ptr::null_mut(), d) };
@@ -1244,7 +1244,7 @@ pub mod apple {
     }
 
     fn evaluate(trust: P, opts: &ClientOptions) -> Result<(), String> {
-        let mut anchors = Vec::new();
+        let mut anchors: Vec<P> = Vec::new();
         for pem in &opts.roots_pem {
             for der in pem_blocks(pem, "CERTIFICATE") {
                 let d = unsafe { CFDataCreate(std::ptr::null_mut(), der.as_ptr(), der.len() as isize) };
