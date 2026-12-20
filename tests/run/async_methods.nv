@@ -1,0 +1,60 @@
+// async methods: each call runs on Nova's executor with a copy of the object
+
+class Counter(val name: String, val hits: AtomicInt) {
+    async fun hit(times: Int): Int {
+        for (i in 0 until times) hits.incrementAndGet()
+        return hits.get()
+    }
+}
+
+class Weather(val city: String, val base: Int) {
+    async fun temperature(hour: Int): Int = base + hour / 2
+
+    async fun report(hours: ref List<Int>): String {
+        var parts = mutableListOf<String>()
+        for (h in hours) parts.add(temperature(h).await.toString())
+        return "$city: ${parts.joinToString(", ")}"
+    }
+}
+
+open class Source(val label: String) {
+    open async fun fetch(n: Int): String = "$label #$n"
+}
+
+class Mirror(label: String, val region: String) : Source(label) {
+    override async fun fetch(n: Int): String = "$label #$n from $region"
+}
+
+interface Loader {
+    async fun load(key: String): Int
+
+    async fun loadTwice(key: String): Int = load(key).await * 2
+}
+
+class Table(val rows: Map<String, Int>) : Loader {
+    override async fun load(key: String): Int = rows[key] ?: -1
+}
+
+async fun total(xs: ref List<Int>): Int = xs.sum()
+
+fun main() {
+    val c = Counter("c", AtomicInt(0))
+    val tasks = (1..4).map { c.hit(10) }
+    tasks.awaitAll()
+    println("${c.name} ${c.hits.get()}")
+
+    val w = Weather("Baghdad", 30)
+    println(w.temperature(10).await)
+    val hours = listOf(0, 6, 12)
+    println(w.report(ref hours).await)
+    println(hours)                      // the caller's list is untouched
+
+    val sources: List<Source> = listOf(Source("main"), Mirror("backup", "eu"))
+    for (s in sources) println(s.fetch(7).await)
+
+    val t: Loader = Table(mapOf("a" to 1, "b" to 2))
+    println("${t.load("b").await} ${t.loadTwice("a").await} ${t.load("z").await}")
+
+    val nums = listOf(1, 2, 3, 4)
+    println(total(ref nums).await)
+}

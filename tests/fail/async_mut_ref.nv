@@ -1,0 +1,7 @@
+// expect: it can't change 'xs' through `mut ref`
+async fun fill(xs: mut ref MutableList<Int>): Int {
+    xs.add(1)
+    return xs.size
+}
+
+fun main() {}

@@ -1,0 +1,6 @@
+// expect: a stored function works on its own copy of the object, so it can't change its properties
+class Clicker(var clicks: Int) {
+    fun handler(): () -> Unit = { clicks += 1 }
+}
+
+fun main() {}

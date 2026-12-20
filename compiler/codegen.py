@@ -361,7 +361,11 @@ class Gen:
     def gparams(self, info, bounds=True):
         """`<T: bounds, U: bounds>` for a generic class, or ''. A class holding borrows gets `<'a>`."""
         if getattr(info, "view", False):
-            return "<'a>"
+            if not info.tparams:
+                return "<'a>"
+            if bounds:
+                return "<'a, " + ", ".join(self.gp_decl(tv) for tv in info.tparams) + ">"
+            return "<'a, " + ", ".join(tv.name for tv in info.tparams) + ">"
         if not info.tparams:
             return ""
         if bounds:
@@ -405,6 +409,8 @@ class Gen:
         if subst:
             ret = self.c.subst(ret, subst)
         r = "" if ret in (UNIT, None, ERROR) else f" -> {self.rty(ret, 'ret')}"
+        if "async" in m.modifiers and m.owner is not None:
+            r = f" -> Task<{self.rty(ret) if ret not in (UNIT, None, ERROR) else '()'}>"    # async method
         g = f"<{generic}>" if generic else ""
         return g, ", ".join(params), r
 
@@ -451,6 +457,7 @@ class Gen:
             code = re.sub(r"&(?!')", "&'a ", code)
             for c in self.c.classes.values():
                 if getattr(c, "view", False):
+                    code = re.sub(rf"\b{re.escape(c.name)}<(?!')", f"{c.name}<'a, ", code)
                     code = re.sub(rf"\b{re.escape(c.name)}\b(?!<)", f"{c.name}<'a>", code)
         return code
 
@@ -1054,14 +1061,21 @@ class Gen:
         if "async" in f.modifiers and f.name != "main":
             # async fun: a Rust future on Nova's executor; waiting inside it gives the thread back
             self.emit(self.marker(d.loc))
-            plain = ", ".join(f"{rid(p.name)}: {self.rty(p.ty, 'storage' if not isinstance(p.ty, FnTy) else 'param')}" for p in f.params)
+            def owned(p):
+                t = p.ty.inner if isinstance(p.ty, RefTy) else p.ty
+                return self.rty(t, 'storage' if not isinstance(t, FnTy) else 'param')
+            plain = ", ".join(f"{rid(p.name)}: {owned(p)}" for p in f.params)
+            outer = ", ".join(f"{rid(p.name)}: {self.rty(p.ty) if isinstance(p.ty, RefTy) else owned(p)}" for p in f.params)
             self.emit(f"async fn {name}__body{g}({plain}){r} {{")
+            for p in f.params:
+                if isinstance(p.ty, RefTy):
+                    self.emit(f"    let {rid(p.name)} = &{rid(p.name)};      // the task's own copy")
             ctx = Ctx(ret=f.ret)
             ctx.async_ = True
             self.gen_body(f, ctx, indent=1)
             self.emit("}")
-            args = ", ".join(rid(p.name) for p in f.params)
-            self.emit(f"pub fn {name}{g}({plain}) -> Task<{self.rty(f.ret)}> {{")
+            args = ", ".join(rid(p.name) + (".clone()" if isinstance(p.ty, RefTy) else "") for p in f.params)
+            self.emit(f"pub fn {name}{g}({outer}) -> Task<{self.rty(f.ret)}> {{")
             self.emit(f"    Task::spawn_future({name}__body({args}))")
             self.emit("}")
             return
@@ -1085,6 +1099,8 @@ class Gen:
         self.emit("}")
 
     def gen_body(self, f: FunInfo, ctx, indent):
+        if "async" in f.modifiers and f.owner is not None and not getattr(ctx, "async_wrapped", False):
+            return self.gen_async_method_body(f, ctx, indent)
         saved = self.ctx
         self.ctx = ctx
         self.defer_frames.append({"kind": "fn", "label": None, "items": []})
@@ -1093,6 +1109,24 @@ class Gen:
         finally:
             self.defer_frames.pop()
             self.ctx = saved
+
+    def gen_async_method_body(self, f: FunInfo, ctx, indent):
+        """An async method: a copy of the object (and of each `ref` argument) goes to a task on Nova's
+        executor; the method returns the Task at once."""
+        pad = "    " * indent
+        trait = getattr(ctx, "trait_this", False)
+        self.emit(f"{pad}let __this = " + (f"this.__clone_{f.owner.name}();" if trait else "this.clone();"))
+        refs = [p for p in f.params if isinstance(p.ty, RefTy)]
+        for p in refs:
+            self.emit(f"{pad}let {rid(p.name)} = {rid(p.name)}.clone();")
+        self.emit(f"{pad}Task::spawn_future(async move {{")
+        self.emit(f"{pad}    let this = {'&*__this' if trait else '&__this'};")
+        for p in refs:
+            self.emit(f"{pad}    let {rid(p.name)} = &{rid(p.name)};")
+        ctx.async_ = True
+        ctx.async_wrapped = True
+        self.gen_body(f, ctx, indent + 1)
+        self.emit(f"{pad}}})")
 
     def gen_body_inner(self, f: FunInfo, ctx, indent):
         d = f.decl
@@ -2554,6 +2588,14 @@ class Gen:
                 else:
                     outer.append(f"let __cap_{name} = {name}.clone();")
                     binds.append(f"let {name} = __cap_{name}.clone();")
+        if stored and getattr(e, "uses_this", False):
+            # the stored function keeps its own copy of the object
+            if getattr(self.ctx, "trait_this", False):
+                outer.append(f"let __this_c = this.__clone_{self.ctx.cls.name}();")
+                binds.insert(0, "let this = &*__this_c;")
+            else:
+                outer.append("let __this_c = this.clone();")
+                binds.insert(0, "let this = &__this_c;")
         body = self.block_expr(e.body, ret if ret not in (UNIT, None) else None,
                                extra_bind=" ".join(binds) if binds else None)
         kw = "move " if (move or stored) else ""
@@ -3457,10 +3499,16 @@ class Gen:
                 return f"lmap(&{r}, {self.lam(e, 0, by_ref)})"
             if name == "mapIndexed":
                 return f"lmap_indexed(&{r}, {self.lam(e, 0, [False, True])})"
+            # a list that is thrown away right after (a call's result, `xs.map{}` in a chain): keep its
+            # elements instead of copying them
+            owned = isinstance(e.recv, (A.Call, A.ListLit)) and isinstance(getattr(e.recv, "ty", None), ListTy) \
+                and not isinstance(e.recv.ty, (SliceTy, ArrayTy, SetTy)) and recv_override is None
+            src = r if owned else f"&{r}"
+            o = "_o" if owned else ""
             if name == "filter":
-                return f"lfilter(&{r}, {self.lam(e, 0, by_ref)})"
+                return f"lfilter{o}({src}, {self.lam(e, 0, by_ref)})"
             if name == "filterNot":
-                return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; lfilter(&{r}, |__x| !__f(__x)) }}"
+                return f"{{ let mut __f = {self.lam(e, 0, by_ref)}; lfilter{o}({src}, |__x| !__f(__x)) }}"
             if name == "forEach":
                 return f"lforeach(&{r}, {self.lam(e, 0, by_ref)})"
             if name == "forEachIndexed":
@@ -3497,13 +3545,13 @@ class Gen:
                 code = f"{code}.expect(\"list is empty\")"
                 return f"{code}.clone()" if cheap else code
             if name in ("sorted", "sortedDescending"):
-                return f"lsorted(&{r}, {'true' if name == 'sortedDescending' else 'false'})"
+                return f"lsorted{o}({src}, {'true' if name == 'sortedDescending' else 'false'})"
             if name in ("sortedBy", "sortedByDescending"):
-                return f"lsorted_by(&{r}, {self.lam(e, 0, by_ref)}, {'true' if name == 'sortedByDescending' else 'false'})"
+                return f"lsorted_by{o}({src}, {self.lam(e, 0, by_ref)}, {'true' if name == 'sortedByDescending' else 'false'})"
             if name == "reversed":
-                return f"lreversed(&{r})"
+                return f"lreversed{o}({src})"
             if name == "distinct":
-                return f"ldistinct(&{r})"
+                return f"ldistinct{o}({src})"
             if name in ("toList", "copy"):
                 return f"{r}.to_vec()" if isinstance(bt, (SliceTy, ArrayTy)) and name == "toList" else f"{r}.clone()"
             if name == "view":
@@ -3512,7 +3560,7 @@ class Gen:
                 return f"lview(&{r}, {lo}, {hi})"
             if name in ("take", "drop", "takeLast", "dropLast"):
                 fn = {"take": "ltake", "drop": "ldrop", "takeLast": "ltake_last", "dropLast": "ldrop_last"}[name]
-                return f"{fn}(&{r}, {a(0)})"
+                return f"{fn}{o}({src}, {a(0)})"
             if name == "joinToString":
                 sep = self.place(args[0].value) if args else 'Str::new(", ")'
                 return f"join_to_string(&{r}, ({sep}).as_str())"

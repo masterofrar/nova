@@ -1,0 +1,28 @@
+// A stored function (a lambda kept as a value) that uses `this` keeps its own copy of the object.
+class Greeter(val greeting: String, var count: Int) {
+    fun maker(): (String) -> String = { name -> "$greeting, $name! (${describe()})" }
+    fun describe(): String = "greeter #$count"
+    fun later(): () -> Int = { count * 10 }
+}
+
+open class Shape(val name: String) {
+    open fun area(): Float = 0.0
+    fun printer(): () -> String = { "$name with area ${area()}" }
+}
+
+class Square(val side: Float) : Shape("square") {
+    override fun area(): Float = side * side
+}
+
+fun main() {
+    val g = Greeter("Hello", 1)
+    val f = g.maker()
+    println(f("Ada"))
+    val l = g.later()
+    g.count = 5
+    println(l())
+    println(g.later()())
+    val shapes: List<Shape> = listOf(Shape("blob"), Square(3.0))
+    val ps = shapes.map { it.printer() }
+    for (p in ps) println(p())
+}

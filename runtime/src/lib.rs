@@ -626,6 +626,27 @@ pub fn ltake<T: Clone>(v: &[T], n: i64) -> Vec<T> { v.iter().take(n.max(0) as us
 pub fn ldrop<T: Clone>(v: &[T], n: i64) -> Vec<T> { v.iter().skip(n.max(0) as usize).cloned().collect() }
 pub fn ltake_last<T: Clone>(v: &[T], n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v[k..].to_vec() }
 pub fn ldrop_last<T: Clone>(v: &[T], n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v[..k].to_vec() }
+// The same, for a list that is thrown away right after: its elements are kept, not copied.
+pub fn lfilter_o<T>(v: Vec<T>, mut f: impl FnMut(&T) -> bool) -> Vec<T> { v.into_iter().filter(|x| f(x)).collect() }
+pub fn lsorted_o<T: PartialOrd>(mut v: Vec<T>, desc: bool) -> Vec<T> {
+    v.sort_by(|a, b| { let o = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal); if desc { o.reverse() } else { o } });
+    v
+}
+pub fn lsorted_by_o<T, K: PartialOrd>(v: Vec<T>, mut f: impl FnMut(&T) -> K, desc: bool) -> Vec<T> {
+    let mut keyed: Vec<(K, T)> = v.into_iter().map(|x| (f(&x), x)).collect();
+    keyed.sort_by(|a, b| { let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal); if desc { o.reverse() } else { o } });
+    keyed.into_iter().map(|(_, x)| x).collect()
+}
+pub fn lreversed_o<T>(mut v: Vec<T>) -> Vec<T> { v.reverse(); v }
+pub fn ldistinct_o<T: PartialEq>(v: Vec<T>) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for x in v { if !out.contains(&x) { out.push(x) } }
+    out
+}
+pub fn ltake_o<T>(mut v: Vec<T>, n: i64) -> Vec<T> { v.truncate(n.max(0) as usize); v }
+pub fn ldrop_o<T>(mut v: Vec<T>, n: i64) -> Vec<T> { let k = (n.max(0) as usize).min(v.len()); v.drain(..k); v }
+pub fn ltake_last_o<T>(mut v: Vec<T>, n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v.drain(..k); v }
+pub fn ldrop_last_o<T>(mut v: Vec<T>, n: i64) -> Vec<T> { let k = v.len().saturating_sub(n.max(0) as usize); v.truncate(k); v }
 pub fn lindex_of<T: PartialEq>(v: &[T], x: &T) -> i64 { v.iter().position(|y| y == x).map(|i| i as i64).unwrap_or(-1) }
 pub fn ljoin_map<T>(v: &[T], sep: &str, mut f: impl FnMut(&T) -> Str) -> Str {
     Str::from(v.iter().map(|x| f(x).as_str().to_string()).collect::<Vec<_>>().join(sep))

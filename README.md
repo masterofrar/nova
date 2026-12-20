@@ -445,6 +445,13 @@ var acc = Account(100)
 var t = acc.Teller()
 t.deposit(50)                               // acc.balance == 150
 
+class Tree<T>(val label: String) {
+    val items = mutableListOf<T>()
+    inner class Cursor(var index: Int) {    // inside a generic class: Cursor means Cursor<T>
+        fun current(): T? = if (index < items.size) items[index].copy() else null
+    }
+}
+
 enum class Op {
     PLUS { override fun apply(a: Int, b: Int): Int = a + b },
     TIMES { override fun apply(a: Int, b: Int): Int = a * b };
@@ -804,6 +811,17 @@ fun main() {
 }
 ```
 
+A lambda kept as a value inside a method (returned, stored in a property, passed to a class)
+can use `this`: it keeps its own copy of the object as it was when the lambda was made. It can
+read properties and call non-`mut` methods; changing the object from such a lambda is an error,
+since it would only change the copy.
+
+```kotlin
+class Greeter(val greeting: String) {
+    fun maker(): (String) -> String = { name -> "$greeting, $name!" }
+}
+```
+
 Objects are still values: `val copy = items` makes a copy, even for a shared variable. A
 shared variable can't be used by another thread (`spawn`, `async`, generators); give a thread
 a copy, or use an `AtomicInt` or a `Shared`. Changing a shared list while a loop is reading it
@@ -877,6 +895,25 @@ async fun server(l: TcpListener) {
 ```
 
 The same calls in ordinary (non-async) code, and inside lambdas, block as usual.
+
+Methods can be `async` too, in classes, open classes and interfaces. Each call runs on its own
+task with a copy of the object, so an async method reads the object but doesn't change it (keep
+state that tasks change in a `Shared` or `AtomicInt` property, which the copy shares). A `ref`
+parameter of an async function gives the task its own copy of the argument.
+
+```kotlin
+interface Loader {
+    async fun load(key: String): Int
+    async fun loadTwice(key: String): Int = load(key).await * 2
+}
+
+class Table(val rows: Map<String, Int>) : Loader {
+    override async fun load(key: String): Int = rows[key] ?: -1
+}
+
+val t: Loader = Table(mapOf("a" to 1))
+println(t.loadTwice("a").await)               // 2
+```
 
 ### Flows
 
@@ -1407,24 +1444,27 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
   they wait. Waiting inside a lambda, in `select`, in `Shared.lock()` or in file and HTTP calls
   still holds the thread (the pool adds threads so nothing deadlocks). `spawn { }` always starts
   a real thread.
-- Only top-level functions can be `async`, and they can't take `ref` parameters.
+- Extension functions can't be `async` (methods and top-level functions can).
 - `select` works on channels only.
 
 - Overriding properties that hold objects return a copy.
-- Anonymous objects keep copies of the local values they use, and a lambda stored outside
-  a method can't use `this` (copy the values it needs into local `val`s).
+- Anonymous objects, and lambdas kept as values, hold copies of the objects they use (`this`
+  included), as of when they were made.
 - `out`/`in` adapters convert `T`, `T?`, `List<T>` and `ref T` in method signatures. A method
   that uses T another way (in a lambda type, say) rules the conversion out, and Nova says why.
   `in` on a final class isn't convertible (its data would have to be converted backwards).
 - Const generic parameters are `Int`s used as sizes and values. Arithmetic on them in types
   (`Array<Int, N + 1>`) isn't supported, as in Rust.
-- An inner class of a generic class isn't supported yet.
 - A plain `return` inside a lambda works in `forEach`/`forEachIndexed` statements, where it
   leaves the enclosing function as in Kotlin. In other lambdas the last expression is the result;
   to leave early, write `return@name value`, where `name` is the function the lambda was passed
   to (for example `return@get` inside `server.get("/x") { ... }`).
-- `filter`, `sortedBy` and similar functions return copies of the objects they keep.
-- Error messages for rare cases come from the Rust backend, labelled as such.
+- Objects are values, like Swift structs: `filter`, `sortedBy` and similar functions return a
+  new list with copies of the objects they keep (a list that's thrown away right after, as in
+  `load().filter { }.sortedBy { }`, is reused without copying). To keep the very same objects,
+  change the list in place (`retainAll`, `sortBy`) or hold them through `Shared`/`Rc`.
+- If a program slips past Nova's checker and the Rust backend rejects it, the error points at
+  the Nova line in Nova's words and asks you to report it.
 
 Platform limits:
 

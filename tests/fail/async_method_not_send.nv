@@ -1,0 +1,8 @@
+// expect: can't cross threads
+class Node(val value: Int)
+
+class Cache(val node: Rc<Node>) {
+    async fun read(): Int = node.value
+}
+
+fun main() {}

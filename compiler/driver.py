@@ -243,23 +243,80 @@ FRIENDLY = [
      "pass it with `ref {0}` to lend it instead, or make a copy with `.copy()`"),
     (r"borrow of moved value: `(\w+)`", "'{0}' was moved and can't be used again",
      "pass it with `ref {0}` to lend it instead, or make a copy with `.copy()`"),
+    (r"cannot move out of `(\w+)` because it is borrowed", "'{0}' is lent out, so it can't be moved here",
+     "use `{0}.copy()`, or finish using the borrow first"),
     (r"cannot move out of", "this value is borrowed and can't be moved out",
      "make an owned copy with `.copy()`"),
     (r"cannot borrow `(\*?\w+)` as mutable more than once", "'{0}' is already lent as `mut ref`", None),
+    (r"cannot borrow `(\*?[\w.]+)` as mutable, as it is not declared as mutable",
+     "'{0}' can't be changed here", "declare it with `var`, or take it as `mut ref`"),
+    (r"cannot borrow `(\*?[\w.]+)` as mutable, as it is behind a `&` reference",
+     "'{0}' is borrowed read-only here, so it can't be changed", "take it as `mut ref`, or use a `mut fun`"),
     (r"cannot borrow .* as mutable because it is also borrowed as immutable",
      "a value can't be changed while it is lent out", None),
+    (r"cannot borrow .* as immutable because it is also borrowed as mutable",
+     "a value can't be read while it is lent out as `mut ref`", None),
     (r"cannot assign to .* because it is borrowed", "a value can't be changed while it is lent out", None),
-    (r"does not live long enough", "a borrowed value doesn't live long enough", None),
+    (r"cannot assign twice to immutable variable `(\w+)`", "'{0}' is a `val`, so it can't be changed",
+     "declare it with `var`"),
+    (r"cannot assign to `(\*?[\w.]+)`, which is behind a `&` reference",
+     "'{0}' is borrowed read-only here, so it can't be changed", "take it as `mut ref`, or use a `mut fun`"),
+    (r"does not live long enough", "a borrowed value doesn't live long enough",
+     "make an owned copy with `.copy()`, or keep the original alive longer"),
+    (r"temporary value dropped while borrowed", "a temporary value is borrowed after it's gone",
+     "store it in a `val` first"),
+    (r"borrowed data escapes", "a borrowed value escapes the function that borrowed it",
+     "return or store an owned copy with `.copy()`"),
+    (r"lifetime may not live long enough", "a borrowed value doesn't live long enough",
+     "return or store an owned copy with `.copy()`"),
+    (r"may outlive borrowed value `(\w+)`", "a function or thread may outlive '{0}', which it borrows",
+     "give it its own copy: `val {0}2 = {0}.copy()`, then use {0}2"),
+    (r"`(.+)` cannot be sent between threads safely", "a {0} can't be sent to another thread",
+     "use Shared instead of Rc in values that cross threads"),
+    (r"`(.+)` cannot be shared between threads safely", "a {0} can't be shared between threads",
+     "use Shared or an atomic type for values several threads use"),
+    (r"the trait bound `(.+): (?:Clone|std::clone::Clone)` is not satisfied", "a {0} can't be copied", None),
+    (r"the trait bound `(.+): (?:PartialEq|std::cmp::PartialEq)` is not satisfied", "{0} values can't be compared with ==",
+     "make it a `data class`, or declare `equals`"),
+    (r"the trait bound `(.+): (?:Show|nova_rt::Show)` is not satisfied", "a {0} can't be shown as text",
+     "declare `toString()`, or make it a `data class`"),
+    (r"binary operation `(.+)` cannot be applied to type `(.+)`", "'{0}' doesn't work on {1}",
+     "declare `operator fun` for it in the class"),
+    (r"mismatched types", "the types don't match here", None),
+    (r"no method named `(\w+)` found", "'{0}' isn't available on this value here", None),
+    (r"cannot find value `(\w+)` in this scope", "'{0}' isn't known here", None),
 ]
+
+# Rust type names in messages, in Nova's words
+_RUST_TYPES = [
+    (r"\bnova_rt::", ""), (r"\bstd::(?:\w+::)*", ""), (r"\balloc::(?:\w+::)*", ""), (r"\bcore::(?:\w+::)*", ""),
+    (r"\bi64\b", "Int"), (r"\bf64\b", "Float"), (r"\bbool\b", "Bool"), (r"\bchar\b", "Char"),
+    (r"\bi32\b", "Int32"), (r"\bi16\b", "Int16"), (r"\bi8\b", "Int8"), (r"\bu8\b", "UInt8"),
+    (r"\bu16\b", "UInt16"), (r"\bu32\b", "UInt32"), (r"\bu64\b", "UInt64"), (r"\bf32\b", "Float32"),
+    (r"\bStr\b", "String"), (r"\bNStrBuf\b", "StringBuilder"), (r"\bNAny\b", "Any"),
+    (r"\bVec<", "List<"), (r"\bNMap<", "Map<"), (r"\bNSet<", "Set<"), (r"\(\)", "Unit"),
+    (r"&'?\w* ?mut ", "mut ref "), (r"&'?\w* ?", "ref "), (r"\bBox<dyn (\w+)(?: \+ [\w']+)*>", r"\1"),
+    (r"\bNFn<dyn Fn\((.*?)\)(?: -> (\w+))?(?: \+ \w+)*>", r"(\1) -> \2"), (r"__", "."),
+    (r"<'\w+>", ""), (r"'\w+, ", ""),
+]
+
+
+def nova_words(text):
+    """Rewrite Rust type names in a backend message the way Nova writes them."""
+    for pat, rep in _RUST_TYPES:
+        text = re.sub(pat, rep, text)
+    for _ in range(4):                      # Option<T> -> T?, innermost first
+        text = re.sub(r"\bOption<([^<>]*(?:<[^<>]*>[^<>]*)*)>", r"\1?", text)
+    return text.replace("() -> ", "() -> ").replace("-> )", "-> Unit)")
 
 
 def friendly(msg):
     for pat, text, hint in FRIENDLY:
         m = re.search(pat, msg)
         if m:
-            g = m.groups()
+            g = [nova_words(x) for x in m.groups()]
             return text.format(*g), (hint.format(*g) if hint else None)
-    return msg, None
+    return nova_words(msg), None
 
 
 def find_cargo():
@@ -346,9 +403,9 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
                 continue
             seen.add(key)
             err = NovaError(text, loc, hint)
-            if text == m["message"]:
-                err.notes.append((None, "this error comes from the Rust backend, which means the Nova compiler "
-                                        "missed it; please report it (run with NOVA_DEBUG=1 for details)"))
+            err.notes.append((None, "the Nova checker should have caught this before the Rust backend did; "
+                                    "please report it at https://github.com/masterofrar/nova/issues "
+                                    "(NOVA_DEBUG=1 shows the backend's own message)"))
             if os.environ.get("NOVA_DEBUG"):
                 err.notes.append((None, "rustc: " + m.get("rendered", "")))
             errors.append(err)

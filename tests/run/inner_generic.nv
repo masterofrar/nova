@@ -1,0 +1,46 @@
+// An inner class of a generic class, and a generic class that borrows
+
+class Tree<T>(val label: String) {
+    val items = mutableListOf<T>()
+
+    mut fun add(x: T) { items.add(x) }
+
+    inner class Cursor(var index: Int) {
+        fun current(): T? = if (index < items.size) items[index].copy() else null
+        fun describe(): String = "$label[$index]"
+        mut fun next(): Bool {
+            index += 1
+            return index < items.size
+        }
+    }
+
+    inner class Tagged<K>(val key: K) {
+        fun show(): String = "$key -> ${items.size} items in $label"
+    }
+
+    fun cursor(): Cursor = Cursor(0)
+}
+
+class Window<T>(val items: ref List<T>, val start: Int, val size: Int) {
+    fun get(i: Int): T = items[start + i].copy()
+    fun all(): List<T> = (0 until size).map { get(it) }
+}
+
+fun main() {
+    var t = Tree<String>("words")
+    t.add("alpha")
+    t.add("beta")
+    var c = t.cursor()
+    println("${c.describe()} = ${c.current()}")
+    c.next()
+    println("${c.describe()} = ${c.current()}")
+    println(c.next())
+    val n = Tree<Int>("numbers")
+    val d = n.Cursor(3)
+    println("${d.describe()} ${d.current()}")
+    println(t.Tagged(42).show())
+
+    val xs = listOf(10, 20, 30, 40, 50)
+    val w = Window(ref xs, 1, 3)
+    println("${w.get(0)} ${w.all()}")
+}

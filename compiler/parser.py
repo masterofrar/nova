@@ -229,6 +229,10 @@ class Parser:
                 if nxt.kind == "KEYWORD" and (nxt.value in MODIFIERS or nxt.value in ("fun", "class", "val", "var", "interface", "enum")):
                     mods.add(self.next().value)
                     continue
+                if nxt.kind == "IDENT" and nxt.value in ("async", "operator", "infix", "consume", "inner", "unsafe",
+                                                          "const", "lateinit", "value"):
+                    mods.add(self.next().value)       # `open async fun`, `override operator fun`
+                    continue
             break
         return mods
 

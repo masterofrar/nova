@@ -600,8 +600,6 @@ class Checker:
                 why = "be open or abstract, or extend another class"
             elif info.interfaces or info.is_interface:
                 why = "implement an interface"
-            elif info.tparams:
-                why = "be generic"
             elif getattr(info, "reflect", False) or "Json" in getattr(info, "derives", ()):
                 why = "be @Reflect or @derive(Json)"
             elif "object" in info.modifiers or "object_value" in info.modifiers:
@@ -1106,14 +1104,27 @@ class Checker:
                 od = getattr(d, "outer_decl", None)
                 if od is None:
                     self.err("`inner` goes on a class declared inside another class", d.loc)
-                elif od.type_params:
-                    self.err("an inner class of a generic class isn't supported yet", d.loc)
                 elif not getattr(d, "inner_done", False):
                     d.inner_done = True
                     # the inner object borrows its outer object (it sees it live, and can't outlive it);
                     # an inner class that changes the outer object borrows it with `mut ref`
                     d.inner_mut = self.inner_changes_outer(d, od)
-                    p0 = A.Param("__outer", A.TypeRef(d.loc, od.name, [], False, "mut" if d.inner_mut else "ref"),
+                    outer_args = []
+                    if od.type_params:
+                        # a generic outer class: the inner class takes the outer's type parameters too,
+                        # and a bare `Inner` inside either class means Inner<T, ...>
+                        own = {tp[0] for tp in d.type_params}
+                        clash = [tp[0] for tp in od.type_params if tp[0] in own]
+                        if clash:
+                            self.err(f"inner class {d.short} reuses the outer class's type parameter name "
+                                     f"'{clash[0]}'; give it another name", d.loc)
+                        d.type_params = [tuple(tp) for tp in od.type_params] + list(d.type_params)
+                        outer_args = [A.TypeRef(d.loc, tp[0]) for tp in od.type_params]
+                        names = {d.short, d.name, f"{od.name}.{d.short}"}
+                        for n in list(self.ast_nodes(od.members)) + list(self.ast_nodes([d.params, d.members])):
+                            if isinstance(n, A.TypeRef) and n.name in names and not n.args:
+                                n.args = [A.TypeRef(n.loc, tp[0]) for tp in od.type_params]
+                    p0 = A.Param("__outer", A.TypeRef(d.loc, od.name, outer_args, False, "mut" if d.inner_mut else "ref"),
                                  None, d.loc, prop="val", visibility="private")
                     d.params.insert(0, p0)
                     d.inner_of = od.name
@@ -1470,12 +1481,21 @@ class Checker:
         f.display = d.name
         d.info = f
         if "async" in mods:
-            if owner is not None or d.receiver is not None:
-                self.err("only top-level functions can be `async` in this version", d.loc)
+            if d.receiver is not None:
+                self.err("an extension function can't be `async` in this version; make it a method or a "
+                         "top-level function", d.loc)
+            if owner is not None and "mut" in mods:
+                self.err(f"an async method runs on a copy of the object, so it can't change it; remove `mut` "
+                         f"(keep state that tasks change in a Shared or AtomicInt property)", d.loc)
             for p in params:
-                if isinstance(p.ty, RefTy):
-                    self.err(f"an async function runs on another thread, so it can't borrow '{p.name}'; "
-                             "take an owned value or a Shared", d.loc)
+                if isinstance(p.ty, RefTy) and p.ty.mut:
+                    self.err(f"an async function runs on another thread, so it can't change '{p.name}' through "
+                             "`mut ref`; return the new value, or pass a Shared", d.loc)
+                elif isinstance(p.ty, RefTy) and self.not_send(p.ty.inner):
+                    self.err(f"an async function runs on another thread, so '{p.name}' can't be a {p.ty}: "
+                             f"{self.not_send(p.ty.inner)}", d.loc, hint="use Shared instead of Rc across threads")
+                elif isinstance(p.ty, RefTy):
+                    pass        # the task gets its own copy of the value
                 elif self.not_send(p.ty):
                     self.err(f"an async function runs on another thread, so '{p.name}' can't be a {p.ty}: "
                              f"{self.not_send(p.ty)}", d.loc, hint="use Shared instead of Rc across threads")
@@ -2239,6 +2259,13 @@ class Checker:
             self.check_fun_body(info.deinit)
 
     def check_fun_body(self, f: FunInfo):
+        if "async" in f.modifiers and f.owner is not None and not getattr(f, "_async_send_checked", False):
+            f._async_send_checked = True
+            why = self.not_send(f.owner.self_ty())
+            if why:
+                self.err(f"'{f.name}' is async, so a copy of the {f.owner.name} runs on another thread, but a "
+                         f"{f.owner.name} can't cross threads: {why}", f.decl.loc,
+                         hint="use Shared instead of Rc in its properties")
         if f.decl is not None and not getattr(f, "_borrow_ret_checked", False):
             f._borrow_ret_checked = True
             self.check_borrow_return(f, f.decl)
@@ -4933,6 +4960,14 @@ class Checker:
                 t = t.obj
             return getattr(t, "var", None) if isinstance(t, A.Name) else None
 
+        def root_is_this(t):
+            while isinstance(t, (A.Member, A.Index)):
+                t = t.obj
+            return isinstance(t, A.This) or (isinstance(t, A.Name) and getattr(t, "kind", None) in ("field", "this_prop"))
+
+        uses_this = []
+        COPY = "a stored function works on its own copy of the object"
+
         def visit(n):
             if isinstance(n, A.Name) and getattr(n, "kind", None) == "var":
                 v = n.var
@@ -4946,11 +4981,21 @@ class Checker:
                 elif v not in caps:
                     caps.append(v)
             elif isinstance(n, A.This) or (isinstance(n, A.Name) and getattr(n, "kind", None) in ("field", "this_prop")):
-                probs.append(("a stored function can't use `this`; copy the values it needs into local `val`s first",
-                              n.loc, None))
-            elif isinstance(n, A.Call) and getattr(n, "kind", None) == "method" and isinstance(getattr(n, "recv", None), A.This):
-                probs.append(("a stored function can't call methods of `this`; copy the values it needs into local `val`s first",
-                              n.loc, None))
+                uses_this.append(n)
+            elif isinstance(n, A.Call) and getattr(n, "kind", None) == "method" and \
+                    (getattr(n, "recv", None) is None or isinstance(getattr(n, "recv", None), A.This)):
+                m = getattr(n, "fun", None)
+                if m is not None and (m.is_mut or getattr(m, "is_consume", False)):
+                    probs.append((f"{COPY}, so it can't call '{m.name}', which changes the object", n.loc,
+                                  "keep state that a callback changes in a Shared or AtomicInt property"))
+                else:
+                    uses_this.append(n)
+            elif isinstance(n, A.Assign) and root_is_this(n.target):
+                probs.append((f"{COPY}, so it can't change its properties", n.loc,
+                              "keep state that a callback changes in a Shared or AtomicInt property"))
+            elif isinstance(n, A.Call) and getattr(getattr(n, "recv", None), "nova_write", False) and root_is_this(n.recv):
+                probs.append((f"{COPY}, so it can't change its properties", n.loc,
+                              "keep state that a callback changes in a Shared or AtomicInt property"))
             elif isinstance(n, A.Assign):
                 v = root_var(n.target)
                 if v is not None and v not in inside and v in outer and v.kind != "global" and not dry:
@@ -4960,8 +5005,23 @@ class Checker:
                 if v is not None and v not in inside and v in outer and v.kind != "global" and not dry:
                     self.share_var(v, n.loc, probs)
         self.walk(lam.body, visit)
+        if uses_this and not probs:
+            cls = getattr(self.ctx, "cls", None)
+            where = uses_this[0].loc
+            if cls is None or getattr(self.ctx, "in_ctor", False) or (self.ctx.fun is not None and self.ctx.fun.name == "<init>"):
+                probs.append(("a stored function can't use `this` while the object is being built; copy the "
+                              "values it needs into local `val`s first", where, None))
+            elif self.holds_borrow(cls.self_ty()):
+                probs.append((f"a {cls.name} borrows other values, so a stored function can't keep a copy of it",
+                              where, "copy the values it needs into local `val`s first"))
+            else:
+                why = self.not_send(cls.self_ty())
+                if why:
+                    probs.append((f"{COPY}, and functions can be called from any thread, but a {cls.name} "
+                                  f"can't cross threads: {why}", where, "use Shared instead of Rc in its properties"))
         if dry:
             return probs
+        lam.uses_this = bool(uses_this) and not probs
         # a captured variable that changes anywhere is shared, so both sides see the same value
         mutated = self.mutated_vars()
         for v in caps:
@@ -5756,7 +5816,8 @@ class Checker:
             self._native_call = saved_native
         e.resolved = self.resolve_args(e.args, m.params, subst)
         e.subst = subst
-        return self.subst(self.fun_ret(m, e.loc), subst)
+        r = self.subst(self.fun_ret(m, e.loc), subst)
+        return ConcTy("Task", r) if "async" in m.modifiers else r
 
     def native_info(self, d):
         for name, args in getattr(d, "annotations", []):
