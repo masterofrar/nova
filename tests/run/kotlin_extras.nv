@@ -35,26 +35,32 @@ class Money(val cents: Int, val note: String) {
 open class Base {
     open var level: Int = 1
 }
+
 class Child : Base() {
     override var level: Int = 5
         set(value) { field = value * 10 }
 }
+
 abstract class Shape {
     abstract var name: String
 }
+
 class Square : Shape() {
     override var name: String = "square"
 }
+
 fun show(b: ref Base): Int = b.level
 
 fun firstNeg(xs: List<Int>): Int {
     xs.forEach { if (it < 0) return it }
     return 0
 }
+
 fun findKey(m: Map<String, Int>, v: Int): String? {
     m.forEach { k, x -> if (x == v) return k }
     return null
 }
+
 fun positions(xs: List<String>): String {
     var out = ""
     xs.forEachIndexed { i, s ->

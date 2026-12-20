@@ -4,6 +4,7 @@ class Account(var balance: Int) {
         mut fun deposit(n: Int) { balance += n }
     }
 }
+
 fun main() {
     var acc = Account(1)
     var t = acc.Teller()

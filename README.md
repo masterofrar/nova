@@ -68,6 +68,39 @@ python3 tests/run_tests.py            # run the compiler's own test suite
 
 On Windows, run the compiler as `python nova run hello.nv`.
 
+## Projects and formatting
+
+`nova new` starts a project: a folder with a `nova.toml`, a `main.nv`, a module and a test file.
+Inside the folder, commands need no file name.
+
+```sh
+nova new hello            # a program (nova new mylib --lib for a library)
+cd hello
+nova run                  # Hello, world!
+nova run Alice            # arguments go to the program: Hello, Alice!
+nova test                 # runs the @Test functions in every *_test.nv file
+nova build --release      # writes build/hello
+nova fmt                  # formats every .nv file in the project
+nova fmt --check          # lists files that need formatting (for CI); changes nothing
+```
+
+`nova.toml` names the project and its entry file:
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+main = "main.nv"          # a library has no main
+
+[dependencies]
+```
+
+`nova fmt` puts code in one standard layout: 4-space indentation, spaces around operators and
+after commas, `{ }` spacing, one blank line between top-level declarations, no trailing
+spaces. It keeps your comments, line breaks and string contents. Before writing a file it
+checks that the compiler would read the result exactly as before, so formatting can never
+change what a program does. Editors can pipe unsaved text through `nova fmt --stdin`.
+
 ## VS Code
 
 The `editors/nova-lang-0.9.0.vsix` file adds Nova support to VS Code. It gives you:

@@ -3,5 +3,6 @@ interface Container {
     type Item
     fun get(i: Int): Item
 }
+
 fun show(c: ref Container) {}
 fun main() {}

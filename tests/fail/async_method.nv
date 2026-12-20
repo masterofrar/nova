@@ -2,4 +2,5 @@
 class Api {
     async fun load(): Int = 1
 }
+
 fun main() {}

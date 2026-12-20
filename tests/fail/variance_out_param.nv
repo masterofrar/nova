@@ -2,4 +2,5 @@
 class Box<out T>(val item: T) {
     fun replace(x: T): Box<T> = Box(x)
 }
+
 fun main() { }

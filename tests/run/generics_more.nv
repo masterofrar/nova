@@ -3,6 +3,7 @@ class Circle(val r: Float) : Shape("circle") { override fun area(): Float = 3.0 
 class Bag<out T>(val items: List<T>, val best: T?) {
     fun count(): Int = items.size
 }
+
 fun names(shapes: ref List<Shape>): String = shapes.joinToString(",") { it.name }
 fun sumBag(b: Bag<Shape>): Float = b.items.sumOf { it.area() }
 fun varianceDemo() {

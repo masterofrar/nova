@@ -6,6 +6,7 @@ async fun fib(n: Int): Int {
     val b = fib(n - 2)
     return a.await + b.await
 }
+
 fun slowFib(n: Int): Int = if (n < 2) n else slowFib(n - 1) + slowFib(n - 2)
 
 fun main() {

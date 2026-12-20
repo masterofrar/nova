@@ -4,6 +4,7 @@ class Account(var balance: Int) {
         fun show(): String = "$balance"
     }
 }
+
 fun main() {
     var acc = Account(1)
     val v = acc.Viewer()

@@ -17,5 +17,3 @@ class Flow<T> {
 }
 
 @native("flow_of") fun <T> flowOf(vararg items: T): Flow<T>
-
-

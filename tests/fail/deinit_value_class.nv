@@ -2,4 +2,5 @@
 value class Id(val v: Int) {
     deinit { println("x") }
 }
+
 fun main() { println(Id(1)) }

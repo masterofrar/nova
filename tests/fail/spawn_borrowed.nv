@@ -4,4 +4,5 @@ fun run(j: ref Job) {
     val t = spawn { println(j.id) }
     t.join()
 }
+
 fun main() {}

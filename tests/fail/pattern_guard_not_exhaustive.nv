@@ -6,4 +6,5 @@ fun f(s: ref Shape): String = when (s) {
     is Circle(r) -> "c"
     is Rect(w, h) if w == h -> "square"
 }
+
 fun main() { println(f(ref Circle(1.0))) }

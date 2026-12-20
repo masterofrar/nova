@@ -4,17 +4,20 @@ class TreeNode(val name: String) {
     var parent: Weak<TreeNode> = Weak<TreeNode>()
     deinit { println("free $name") }
 }
+
 fun addChild(parent: Rc<TreeNode>, name: String): Rc<TreeNode> {
     val child = Rc(TreeNode(name))
     child.update { it.parent = parent.weak() }
     parent.update { it.children.add(child) }
     return child
 }
+
 fun path(node: Rc<TreeNode>): String {
     val up = node.read { it.parent.get() }
     val me = node.read { it.name }
     return if (up == null) me else path(up) + "/" + me
 }
+
 fun main() {
     val root = Rc(TreeNode("root"))
     val docs = addChild(root, "docs")

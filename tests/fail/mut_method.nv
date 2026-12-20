@@ -3,4 +3,5 @@ class Counter {
     var n = 0
     fun inc() { n += 1 }
 }
+
 fun main() {}

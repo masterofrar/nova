@@ -4,4 +4,5 @@ fun f(c: Color): Int = when (c) {
     Color.Red -> 1
     Color.Green -> 2
 }
+
 fun main() {}

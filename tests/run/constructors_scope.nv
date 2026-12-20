@@ -8,6 +8,7 @@ class Temp(val celsius: Float) {
     }
     override fun toString(): String = "$celsius°C ($label)"
 }
+
 fun main() {
     println(Temp(100.0))
     println(Temp(212))
@@ -22,6 +23,7 @@ class Config {
     var tags: List<String> = []
     fun url(): String = "http://$host:$port"
 }
+
 data class C(var n: Int)
 fun scopeDemo() {
     val cfg = Config().apply {
@@ -50,6 +52,7 @@ val List<Int>.total: Int get() {
     for (v in this) t += v
     return t
 }
+
 fun extDemo() {
     println(Point(3.0, 4.0).length)
     println("hey".shouty)

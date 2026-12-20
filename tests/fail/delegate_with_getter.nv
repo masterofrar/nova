@@ -3,4 +3,5 @@ class C {
     val x: Int by lazy { 1 }
         get() = 2
 }
+
 fun main() { }

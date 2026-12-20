@@ -7,6 +7,7 @@ class C {
     mut fun prune() { xs.removeIf { it > limit } }
     mut fun tally() { xs.forEach { count += it } }
 }
+
 class Builder {
     var parts: List<String> = []
     consume fun with(p: String): Builder {
@@ -15,6 +16,7 @@ class Builder {
     }
     consume fun build(): String = parts.joinToString(" ")
 }
+
 fun check(ps: mut ref List<P>): Int {
     val a = ps[0]
     if (a.n > 5) {
@@ -23,6 +25,7 @@ fun check(ps: mut ref List<P>): Int {
     }
     return a.n
 }
+
 fun main() {
     var n = 0
     val inc = { n += 1 }

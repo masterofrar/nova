@@ -32,9 +32,11 @@ class ProductRepo : MemoryRepo<Product>("products") {
 open class Box<T>(val value: T) {
     open fun describe(): String = "Box($value)"
 }
+
 class NamedBox<T>(val name: String, value: T) : Box<T>(value) {
     override fun describe(): String = "$name: " + super.describe()
 }
+
 class IntBox(v: Int) : Box<Int>(v) {
     fun doubled(): Int = value * 2
 }

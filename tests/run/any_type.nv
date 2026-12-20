@@ -13,6 +13,7 @@ fun describe(x: Any): String = when (x) {
     is List<Int> -> "ints ${x.sum()}"
     else -> "something else: $x"
 }
+
 fun main() {
     val things: List<Any> = [42, "hello", Point(1, 2), Color.Green, Dog("rex"), Animal("cat"), [1, 2, 3], 2.5, true]
     for (t in things) println(describe(t))

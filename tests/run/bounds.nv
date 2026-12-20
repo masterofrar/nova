@@ -4,6 +4,7 @@ interface Named { fun name(): String }
 data class City(val title: String) : Named {
     override fun name(): String = title
 }
+
 class Person(val first: String, val last: String) : Named {
     override fun name(): String = "$first $last"
 }

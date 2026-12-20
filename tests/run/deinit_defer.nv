@@ -4,6 +4,7 @@ class Resource(val name: String) {
     fun use(): String = "using $name"
     deinit { println("close $name") }
 }
+
 open class Base(val id: Int) { deinit { println("base deinit $id") } }
 class Derived(id: Int) : Base(id) { deinit { println("derived deinit $id") } }
 
@@ -14,12 +15,14 @@ fun work(fail: Bool): Result<Int, String> {
     if (fail) return Err("failed")
     return Ok(42)
 }
+
 fun step(x: Int): Result<Int, String> = if (x > 2) Err("too big") else Ok(x)
 fun chain(x: Int): Result<Int, String> {
     defer { println("chain done for $x") }
     val a = step(x)?
     return Ok(a * 10)
 }
+
 fun main() {
     println(work(false))
     println(work(true))

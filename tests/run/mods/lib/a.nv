@@ -4,6 +4,7 @@ class Node(val name: String) {
     class Meta(val tag: String)
     fun pair(): Pair<String, Int> = Pair(name, helperB())
 }
+
 fun helperA(): Int = 1
 fun shared(): String = "from a"
 private fun secret(): Int = 42

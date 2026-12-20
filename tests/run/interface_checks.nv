@@ -7,9 +7,11 @@ class Duck(name: String) : Animal(name), Swimmer, Flyer {
     override fun swim(): String = "$name paddles"
     override fun fly(): String = "$name flaps"
 }
+
 class Fish(name: String) : Animal(name), Swimmer {
     override fun swim(): String = "$name darts"
 }
+
 class Dog(name: String) : Animal(name)
 
 fun abilities(a: ref Animal): String {

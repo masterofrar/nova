@@ -1,11 +1,13 @@
 class Res(val name: String) {
     deinit { println("closing $name") }
 }
+
 fun risky(n: Int): Int {
     val r = Res("file$n")
     if (n > 2) panic("n is too big: $n")
     return n * 10
 }
+
 fun main() {
     println(catchPanic { risky(1) })
     val bad = catchPanic { risky(5) }
@@ -19,6 +21,7 @@ fun main() {
     println("still running, count=$count")
     deferDemo()
 }
+
 fun work(steps: mut ref MutableList<String>, fail: Boolean) {
     var done = 0
     defer { steps.add("cleanup after $done") }
@@ -26,6 +29,7 @@ fun work(steps: mut ref MutableList<String>, fail: Boolean) {
     if (fail) panic("broken")
     done = 2
 }
+
 fun deferDemo() {
     var log = mutableListOf<String>()
     work(mut ref log, false)

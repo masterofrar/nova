@@ -7,6 +7,7 @@ class Box(val v: Int) {
     context(name: String)
     fun show(): String = name
 }
+
 fun main() {
     println(greet())
     context("a", "b") { println(greet()) }

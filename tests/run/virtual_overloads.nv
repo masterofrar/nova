@@ -23,6 +23,7 @@ interface Printer {
     fun print(s: String): String
     fun print(n: Int): String
 }
+
 class Console : Printer {
     override fun print(s: String): String = "str:$s"
     override fun print(n: Int): String = "int:$n"

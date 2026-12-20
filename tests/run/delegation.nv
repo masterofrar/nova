@@ -2,10 +2,12 @@ interface Printer {
     fun print(text: String): String
     fun name(): String
 }
+
 class Plain : Printer {
     override fun print(text: String): String = "plain: $text"
     override fun name(): String = "plain"
 }
+
 class Loud(val inner: Printer) : Printer by inner {
     override fun name(): String = "loud " + inner.name()
 }

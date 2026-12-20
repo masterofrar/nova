@@ -1,0 +1,31 @@
+// spacing the parser cares about stays as written
+fun first(xs: List<Int>): Int? = if (xs.isEmpty()) null else xs[0]
+interface Sink<in T> { fun put(x: T) }
+fun sign(v: Float): Float { return if (v < 0.0) -1.0 else 1.0 }
+fun pattern(xs: List<Int>): String = when (xs) {
+    [] -> "empty"
+    [1, ..rest] -> "one then $rest"
+    [a, b, ..] -> "$a $b"
+    else -> "other"
+}
+
+fun main() {
+    val m = mapOf("a" to 1, "b" to 2)
+    val n: Int? = m["a"]
+    println(n!! + 1)        // aligned
+    println(first(listOf(3, 4)))   // comments
+    var i = 0
+    while (i < 3) { i++ }
+    val ok = i >= 3 && !(i == 4)
+    println("$i $ok ${-i} ${sign(-2.5)} ${pattern(listOf(1, 2, 3))}")
+    val big =
+        1 +
+        2
+    println(big)
+    outer@ for (a in 0 until 2) { for (b in 0 until 2) { if (b == 1) continue@outer; print("$a$b ") } }
+    println()
+    /* a block
+       comment */
+    val f = { x: Int -> x * 2 }
+    println(f(21))
+}

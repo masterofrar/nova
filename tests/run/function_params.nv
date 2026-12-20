@@ -2,9 +2,11 @@
 open class Widget(val name: String) {
     open fun render(draw: (String) -> Unit) { draw(name) }
 }
+
 class Label(name: String, val text: String) : Widget(name) {
     override fun render(draw: (String) -> Unit) { draw("$name:$text") }
 }
+
 fun <T> applyAll(xs: List<T>, f: (T) -> T): List<T> = xs.map(f)
 class Pipeline {
     var steps: List<(Int) -> Int> = []
@@ -15,10 +17,12 @@ class Pipeline {
         return v
     }
 }
+
 fun makeCounter(): () -> Int {
     val c = AtomicInt(0)
     return { c.add(1) }
 }
+
 fun main() {
     val ws: List<Widget> = [Widget("a"), Label("b", "hi")]
     val show: (String) -> Unit = { s -> println("<$s>") }

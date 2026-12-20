@@ -3,4 +3,5 @@ fun f(): Int {
     defer { return 1 }
     return 2
 }
+
 fun main() { println(f()) }

@@ -3,6 +3,7 @@ fun total(xs: Slice<Int>): Int {
     for (x in xs) t += x
     return t
 }
+
 fun middle(xs: ref List<Int>): Slice<Int> = xs.view(1, xs.size - 1)
 
 fun main() {

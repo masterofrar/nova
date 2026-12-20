@@ -33,12 +33,14 @@ fun Table(t: TypeDecl): String {
     for (a in t.annotations) if (a.startsWith("Table(")) return a.substring(7, a.length - 2)
     return snake(t.name) + "s"
 }
+
 @macro fun sqlType(k: String): String = when (k) {
     "Int" -> "INTEGER"
     "Float" -> "REAL"
     "Bool" -> "BOOLEAN"
     else -> "TEXT"
 }
+
 const fun snake(s: String): String {
     var out = ""
     for (c in s) {

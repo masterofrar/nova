@@ -2,4 +2,5 @@
 class Worker(val id: Int) {
     fun start(): Thread<Int> = spawn { id * 2 }
 }
+
 fun main() {}

@@ -15,6 +15,7 @@ open class Shape {
         fun unit(): Square = Square(1.0)
     }
 }
+
 class Square(val side: Float) : Shape()
 
 class IdGen {

@@ -2,10 +2,12 @@
 data class Handle(val id: Int, val tag: String) {
     deinit { println("free $id") }
 }
+
 class Pool {
     var items: List<Handle> = []
     mut fun add(h: Handle) { items.add(h) }
 }
+
 fun main() {
     val a = Handle(1, "a")
     val b = a.copy(id = 2)

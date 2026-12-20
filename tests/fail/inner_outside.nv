@@ -2,4 +2,5 @@
 class Outer(val base: Int) {
     inner class Adder(val n: Int) { fun total(): Int = base + n }
 }
+
 fun main() { println(Outer.Adder(1).total()) }

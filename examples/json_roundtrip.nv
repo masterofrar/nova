@@ -60,7 +60,7 @@ fun main() {
                       "created_at": "2026-12-01T08:00:00+03:00"}"""
     val other = Json.decodeText<Order>(incoming)!!
     println("${other.number}: ${other.customer.name}, email=${other.customer.email}, status=${other.status}, " +
-            "created ${other.createdAt}, total ${other.total()}")
+        "created ${other.createdAt}, total ${other.total()}")
 
     // 5. lists of orders and plain values round-trip too
     val batch = [order, other]

@@ -6,7 +6,6 @@ open class Box2<out T>(val item: T) {
     var count = 0
 }
 
-
 fun main() {
     val c = Box2(Cat("a"))
     val b: Box2<Animal> = c

@@ -60,7 +60,6 @@ fun more() {
     println(list.size)
 }
 
-
 open class Holder<out T>(val item: T, val label: String) {
     open fun get(): T = item.copy()
     open fun describe(): String = "holder $label"
@@ -91,7 +90,6 @@ fun openClasses() {
     val j: Judge<Cat> = CatJudge()
     println(j.judge(Cat("kit")))
 }
-
 
 interface Source2<out T> { fun get(): T }
 interface Named { fun title(): String }

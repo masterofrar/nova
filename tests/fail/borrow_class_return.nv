@@ -4,4 +4,5 @@ fun make(): Cursor {
     val s = "abc"
     return Cursor(ref s)
 }
+
 fun main() { println(make().pos) }

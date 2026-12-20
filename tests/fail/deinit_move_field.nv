@@ -2,6 +2,7 @@
 class Conn(val log: List<String>) {
     deinit { println("bye") }
 }
+
 fun main() {
     val c = Conn(["a"])
     val l = c.log

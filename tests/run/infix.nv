@@ -2,11 +2,13 @@
 data class Vec2(val x: Float, val y: Float) {
     infix fun dot(o: Vec2): Float = x * o.x + y * o.y
 }
+
 infix fun Int.pow2(e: Int): Int {
     var r = 1
     repeat(e) { r *= this }
     return r
 }
+
 fun main() {
     println(Vec2(1.0, 2.0) dot Vec2(3.0, 4.0))
     println(2 pow2 10)
@@ -14,6 +16,7 @@ fun main() {
     println(m)
     softKeywords()
 }
+
 fun walk(from: Int, step: Int): Int = from + step
 fun softKeywords() {
     val step = 3
@@ -21,4 +24,3 @@ fun softKeywords() {
     for (i in 0..10 step step) print("$i ")
     println()
 }
-

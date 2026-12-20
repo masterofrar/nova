@@ -4,4 +4,5 @@ enum class Op {
     TIMES;
     abstract fun apply(a: Int, b: Int): Int
 }
+
 fun main() { println(Op.PLUS.apply(1, 2)) }

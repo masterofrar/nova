@@ -146,6 +146,58 @@ def main():
         else:
             failed.append("unit/" + fn)
             print(f"  FAIL  unit/{fn}\n{r.stdout}{r.stderr}")
+    # `nova fmt`: tests/fmt/X.nv formats to X.expected, which is already formatted;
+    # and the repo's own code is formatted
+    fmtdir = os.path.join(HERE, "fmt")
+    for fn in sorted(os.listdir(fmtdir)) if os.path.isdir(fmtdir) and not TARGET else []:
+        if not fn.endswith(".nv") or (flt and flt not in "fmt/" + fn):
+            continue
+        src = read(os.path.join(fmtdir, fn))
+        want = read(os.path.join(fmtdir, fn[:-3] + ".expected"))
+        r1 = subprocess.run([sys.executable, NOVA, "fmt", "--stdin", fn], input=src, capture_output=True,
+                            text=True, encoding="utf-8")
+        r2 = subprocess.run([sys.executable, NOVA, "fmt", "--stdin", fn], input=want, capture_output=True,
+                            text=True, encoding="utf-8")
+        if r1.returncode == 0 and r1.stdout == want and r2.stdout == want:
+            passed += 1
+            print(f"  ok    fmt/{fn}")
+        else:
+            failed.append("fmt/" + fn)
+            print(f"  FAIL  fmt/{fn}\n{r1.stderr}")
+            print("    --- got ---\n" + "\n".join("    " + l for l in r1.stdout.splitlines()))
+    if not TARGET and (flt == "" or flt in "fmt/repo"):
+        top = os.path.dirname(HERE)
+        r = subprocess.run([sys.executable, NOVA, "fmt", "--check"] +
+                           [os.path.join(top, d) for d in ("examples", "stdlib", "benchmarks")] +
+                           [os.path.join(HERE, d) for d in ("run", "unit", "panic", "fail")],
+                           capture_output=True, text=True, encoding="utf-8")
+        if r.returncode == 0:
+            passed += 1
+            print("  ok    fmt/repo (the repo's own code is formatted)")
+        else:
+            failed.append("fmt/repo")
+            print(f"  FAIL  fmt/repo: run `nova fmt` on these:\n{r.stdout}{r.stderr}")
+    # `nova new`: a new program runs and its tests pass; so do a new library's
+    if not TARGET and (flt == "" or flt in "project/new"):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps = [(["new", "demo"], tmp, None), (["run"], "demo", "Hello, world!\n"),
+                     (["run", "Nova"], "demo", "Hello, Nova!\n"), (["test"], "demo", None),
+                     (["check"], "demo", None), (["new", "kit", "--lib"], tmp, None), (["test"], "kit", None)]
+            ok, log = True, ""
+            for args, where, want in steps:
+                cwd = where if os.path.isabs(where) else os.path.join(tmp, where)
+                r = subprocess.run([sys.executable, NOVA] + args, cwd=cwd, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace")
+                log += f"$ nova {' '.join(args)}\n{r.stdout}{r.stderr}"
+                if r.returncode != 0 or (want is not None and r.stdout != want):
+                    ok = False
+                    break
+            if ok:
+                passed += 1
+                print("  ok    project/new (nova new, run, test, check)")
+            else:
+                failed.append("project/new")
+                print("  FAIL  project/new\n" + "\n".join("    " + l for l in log.splitlines()))
     total = passed + len(failed)
     print(f"\n{passed}/{total} passed" + (f" ({len(skipped)} skipped)" if skipped else ""))
     return 1 if failed else 0

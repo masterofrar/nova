@@ -2,4 +2,5 @@
 class Money(val cents: Int) {
     override fun equals(other: Any?): Bool = other is Money && other.cents == cents
 }
+
 fun main() { println(Money(1) == Money(1)) }

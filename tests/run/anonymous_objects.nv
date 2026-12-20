@@ -5,9 +5,11 @@ abstract class Shape(val name: String) {
     abstract fun area(): Float
     fun describe(): String = "$name: ${area()}"
 }
+
 fun makeGreeter(prefix: String): Greeter = object : Greeter {
     override fun greet(n: String): String = "$prefix, $n!"
 }
+
 fun main() {
     val g = makeGreeter("Hello")
     println(g.greet("Nova"))

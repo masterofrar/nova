@@ -12,6 +12,7 @@ from .parser import parse
 from .modules import load as load_modules
 from .checker import Checker
 from .codegen import generate
+from .project import find_project
 from . import targets as T
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +23,7 @@ VERSION = "0.9.0"
 USAGE = """Nova {v} - a simple, safe systems language
 
 usage:
+  nova new <name> [--lib]          start a project in a new folder (a program, or a library)
   nova run <file.nv> [args...]     compile and run
   nova build <file.nv> [-o out] [--release | --small]
                                    compile to a native executable (--small: optimized for size)
@@ -34,8 +36,13 @@ usage:
                                    check for errors without building (--json: for editors)
   nova expand <file.nv>            print the code that @macro functions generated
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
+  nova fmt [files or folders] [--check]
+                                   format .nv files (--check: only list the ones that need it)
   nova targets                     list the CPU / OS targets and what this machine can build
   nova version
+
+  Inside a project (a folder with nova.toml), run, build, test and check need no file name:
+  `nova run`, `nova build --release`, `nova test`.
 
   --target <name>  with run, build, test, bench, check or emit-rust: build for another OS or CPU, e.g.
                    linux-arm64, windows-arm64, macos-arm64, linux-x64, windows-x64, macos-x64,
@@ -397,6 +404,106 @@ def checker_fname(f):
     return getattr(f, "rust_name", None) or rid(f.name)
 
 
+def new_command(argv):
+    from .project import new_project
+    lib = "--lib" in argv
+    names = [a for a in argv if not a.startswith("--")]
+    if len(names) != 1:
+        print("usage: nova new <name> [--lib]", file=sys.stderr)
+        return 2
+    try:
+        root = new_project(names[0], lib=lib)
+    except NovaError as ex:
+        print(f"error: {ex.message}", file=sys.stderr)
+        return 1
+    print(f"created {'library' if lib else 'program'} '{names[0]}' in {os.path.relpath(root)}{os.sep}")
+    print(f"  cd {names[0]}")
+    print("  nova test" if lib else "  nova run")
+    return 0
+
+
+def fmt_command(argv):
+    from .formatter import format_source, nv_files
+    check = "--check" in argv
+    paths = [a for a in argv if not a.startswith("--")]
+    if "--stdin" in argv:           # editors: unsaved text on stdin, formatted text on stdout
+        src = sys.stdin.read()
+        name = paths[0] if paths else "<stdin>"
+        register_source(name, src)
+        try:
+            sys.stdout.write(format_source(src, name))
+        except NovaError as ex:
+            print(format_error(ex), file=sys.stderr)
+            return 1
+        return 0
+    if not paths:
+        proj = find_project()
+        paths = [proj.root if proj else "."]
+    changed, broken, total = [], 0, 0
+    for f in nv_files(paths):
+        total += 1
+        with open(f, encoding="utf-8", newline="") as fh:
+            src = fh.read()
+        register_source(f, src)
+        try:
+            out = format_source(src, f)
+        except NovaError as ex:
+            print(format_error(ex), file=sys.stderr)
+            broken += 1
+            continue
+        if out != src:
+            changed.append(f)
+            if not check:
+                with open(f, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(out)
+    for f in changed:
+        print(("needs formatting: " if check else "formatted ") + os.path.relpath(f))
+    if broken:
+        print(f"nova fmt: {broken} file{'s' if broken != 1 else ''} not formatted because of errors", file=sys.stderr)
+    if not changed and not broken:
+        print(f"{total} file{'s' if total != 1 else ''} already formatted")
+    return 1 if broken or (check and changed) else 0
+
+
+def project_command(cmd, proj, argv, tgt, explicit_target):
+    """`nova run` / `nova build` / `nova test` / `nova check` inside a project folder."""
+    target_args = ["--target", tgt.name] if explicit_target and tgt != T.UNIVERSAL else (
+        ["--target", "macos-universal"] if tgt == T.UNIVERSAL else [])
+    try:
+        if cmd == "test":
+            files = proj.test_files()
+            if not files:
+                print("no test files: name them *_test.nv and mark tests with @Test")
+                return 1
+            worst = 0
+            for f in files:
+                if len(files) > 1:
+                    print(f"-- {os.path.relpath(f)}")
+                worst = max(worst, main(["test", f] + argv + target_args))
+            return worst
+        if cmd == "check":
+            files = [proj.main_file()] if proj.main else [os.path.join(proj.root, "lib.nv")]
+            files = [f for f in files + proj.test_files() if f and os.path.isfile(f)]
+            for f in files:
+                front_end(f, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt,
+                          mode="test" if f.endswith("_test.nv") else ("module" if not proj.main else None))
+            print(f"ok: no errors in {len(files)} file{'s' if len(files) != 1 else ''}")
+            return 0
+        main_file = proj.main_file()
+        if main_file is None:
+            print(f"error: '{proj.name}' is a library (nova.toml has no main = ...), so there is nothing to "
+                  f"{cmd}; use `nova test`", file=sys.stderr)
+            return 1
+        extra = list(argv)
+        if cmd == "build" and "-o" not in extra and "--lib" not in extra:
+            extra += ["-o", os.path.join(proj.root, "build", proj.name)]
+            os.makedirs(os.path.join(proj.root, "build"), exist_ok=True)
+        return main([cmd, main_file] + extra + target_args)
+    except NovaError as ex:
+        print(f"error: {ex.message}", file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -409,7 +516,16 @@ def main(argv=None):
     if cmd == "targets":
         print(T.describe_all())
         return 0
+    if cmd == "new":
+        return new_command(argv)
+    if cmd == "fmt":
+        return fmt_command(argv)
     tgt, explicit_target = take_target(argv)
+    if cmd in ("run", "build", "test", "bench", "check", "expand", "emit-rust") and \
+            not (argv and (argv[0].endswith(".nv") or os.path.isfile(argv[0]))):
+        proj = find_project()
+        if proj is not None:
+            return project_command(cmd, proj, argv, tgt, explicit_target)
     if tgt == T.UNIVERSAL and cmd != "build":
         target_error(T.TargetError("macos-universal is only for `nova build`", hint="use macos-arm64 or macos-x64 to run or test"))
     if not argv:
