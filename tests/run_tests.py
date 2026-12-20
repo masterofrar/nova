@@ -61,6 +61,8 @@ def main():
         stdin_path = path[:-3] + ".in"
         stdin = read(stdin_path) if os.path.exists(stdin_path) else None
         p = run([NOVA, "run", path], stdin)
+        if (p.returncode != 0 or p.stdout != want) and os.sep + "net" + os.sep in path:
+            p = run([NOVA, "run", path], stdin)        # internet tests: outside sites can blip, try once more
         if p.returncode == 0 and p.stdout == want:
             passed += 1
             print(f"  ok    {name}")
