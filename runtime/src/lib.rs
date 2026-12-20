@@ -26,6 +26,7 @@ pub mod stdpk;
 pub use stdpk::{NRsaPrivateKey, NRsaPublicKey, NEcdsaPrivateKey, NEcdsaPublicKey, NPkcs12};
 pub mod stdcompress;
 pub mod stdtls;
+pub mod stdtls13;
 pub mod stdh2;
 pub mod stdtz;
 pub use stdtz::*;

@@ -12,6 +12,25 @@ use crate::conc::reactor::{self, Raw};
 
 pub enum Io<T> { Done(T), WantRead, WantWrite }
 
+/// Use Nova's TLS 1.3 client? On macOS yes (NOVA_TLS13=0 turns it off); elsewhere only when
+/// NOVA_TLS13=1 asks for it (for testing the engine).
+fn use_tls13() -> bool {
+    match std::env::var("NOVA_TLS13").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cfg!(target_os = "macos"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify13(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> { apple::verify_chain(chain, host, opts) }
+
+#[cfg(not(target_os = "macos"))]
+fn verify13(_chain: &[Vec<u8>], _host: &str, _opts: &ClientOptions) -> Result<(), String> {
+    Err("NOVA_TLS13=1 is for testing: outside macOS this client can't check certificates, so only \
+         acceptInvalidCertificates connections work with it".into())
+}
+
 pub trait Engine: Send {
     fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String>;   // Done(0): the peer closed
     fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String>;
@@ -64,6 +83,26 @@ impl TlsStream {
     pub fn connect(sock: TcpStream, host: &str, opts: &ClientOptions, timeout: Duration) -> Result<TlsStream, String> {
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
+        let mut sock = sock;
+        if use_tls13() {
+            // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
+            match crate::stdtls13::client(&sock, host, opts, verify13) {
+                Ok(engine) => {
+                    let _ = sock.set_read_timeout(None);
+                    let _ = sock.set_write_timeout(None);
+                    return Self::finish(sock, engine);
+                }
+                Err(e) if e == crate::stdtls13::FALLBACK => {
+                    // the server speaks only TLS 1.2 (or no algorithm fits): reconnect and use the system's TLS
+                    let addr = sock.peer_addr().map_err(|e| e.to_string())?;
+                    sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("can't reconnect to {}: {}", addr, e))?;
+                    let _ = sock.set_nodelay(true);
+                    let _ = sock.set_read_timeout(Some(timeout));
+                    let _ = sock.set_write_timeout(Some(timeout));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let engine = backend::client(&sock, host, opts)?;
         let _ = sock.set_read_timeout(None);
         let _ = sock.set_write_timeout(None);
@@ -1103,6 +1142,7 @@ pub mod apple {
         fn SecTrustSetPolicies(t: P, policy: CP) -> i32;
         fn SecPolicyCreateSSL(server: u8, host: CP) -> P;
         fn SecTrustEvaluateWithError(t: P, err: *mut P) -> u8;
+        fn SecTrustCreateWithCertificates(certs: CP, policies: CP, trust: *mut P) -> i32;
     }
 
     const UTF8: u32 = 0x0800_0100;
@@ -1179,6 +1219,59 @@ pub mod apple {
 
     fn cf_array(items: &[P]) -> P {
         unsafe { CFArrayCreate(std::ptr::null_mut(), items.as_ptr() as *const CP, items.len() as isize, &kCFTypeArrayCallBacks) }
+    }
+
+    /// Check a certificate chain (leaf first) for a host name with the system's trust settings.
+    pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
+        let mut certs = Vec::new();
+        for der in chain {
+            let d = unsafe { CFDataCreate(std::ptr::null_mut(), der.as_ptr(), der.len() as isize) };
+            let c = unsafe { SecCertificateCreateWithData(std::ptr::null_mut(), d) };
+            unsafe { CFRelease(d) };
+            if c.is_null() { for c in certs { unsafe { CFRelease(c) } } return Err("the server's certificate is damaged".into()); }
+            certs.push(c);
+        }
+        let arr = cf_array(&certs);
+        let h = cfstr(host);
+        let policy = unsafe { SecPolicyCreateSSL(1, h) };
+        let mut trust: P = std::ptr::null_mut();
+        let st = unsafe { SecTrustCreateWithCertificates(arr, policy, &mut trust) };
+        unsafe { CFRelease(arr); CFRelease(h); CFRelease(policy); for c in certs { CFRelease(c) } }
+        if st != 0 || trust.is_null() { return Err(format!("can't check the server's certificate ({})", st)); }
+        let r = evaluate(trust, opts);
+        unsafe { CFRelease(trust) };
+        r
+    }
+
+    fn evaluate(trust: P, opts: &ClientOptions) -> Result<(), String> {
+        let mut anchors = Vec::new();
+        for pem in &opts.roots_pem {
+            for der in pem_blocks(pem, "CERTIFICATE") {
+                let d = unsafe { CFDataCreate(std::ptr::null_mut(), der.as_ptr(), der.len() as isize) };
+                let c = unsafe { SecCertificateCreateWithData(std::ptr::null_mut(), d) };
+                unsafe { CFRelease(d) };
+                if !c.is_null() { anchors.push(c); }
+            }
+        }
+        let mut err: P = std::ptr::null_mut();
+        let ok = unsafe {
+            if !anchors.is_empty() || opts.only_these_roots {
+                let arr = cf_array(&anchors);
+                SecTrustSetAnchorCertificates(trust, arr);
+                SecTrustSetAnchorCertificatesOnly(trust, opts.only_these_roots as u8);
+                CFRelease(arr);
+            }
+            SecTrustEvaluateWithError(trust, &mut err)
+        };
+        for c in anchors { unsafe { CFRelease(c) } }
+        if ok != 0 { return Ok(()); }
+        let msg = if !err.is_null() {
+            let d = unsafe { CFErrorCopyDescription(err) };
+            let m = cfstring_to(d);
+            unsafe { CFRelease(d); CFRelease(err) };
+            m
+        } else { String::new() };
+        Err(format!("the server's certificate isn't trusted: {}", msg))
     }
 
     fn check_trust(ctx: P, host: &str, opts: &ClientOptions) -> Result<(), String> {

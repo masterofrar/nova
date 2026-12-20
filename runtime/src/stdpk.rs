@@ -114,11 +114,13 @@ pub struct RsaPub { pub n: Big, pub e: Big }
 #[derive(Clone)]
 pub struct RsaPriv { pub n: Big, pub e: Big, pub d: Big, pub p: Big, pub q: Big, pub dp: Big, pub dq: Big, pub qinv: Big }
 
-fn mgf1(seed: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + 32);
+fn mgf1(seed: &[u8], len: usize) -> Vec<u8> { mgf1_with::<Sha256>(seed, len) }
+
+fn mgf1_with<D: Digest>(seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 64);
     let mut c = 0u32;
     while out.len() < len {
-        let mut h = Sha256::new();
+        let mut h = D::new();
         h.update(seed);
         h.update(&c.to_be_bytes());
         out.extend_from_slice(&h.finish());
@@ -141,7 +143,11 @@ impl RsaPub {
         em == pkcs1_encode(&Sha256::hash(msg), k).unwrap_or_default()
     }
 
-    pub fn verify_pss(&self, msg: &[u8], sig: &[u8]) -> bool {
+    pub fn verify_pss(&self, msg: &[u8], sig: &[u8]) -> bool { self.verify_pss_with::<Sha256>(msg, sig) }
+
+    /// RSASSA-PSS with the hash D (TLS 1.3 servers may use SHA-384 or SHA-512); any salt length.
+    pub fn verify_pss_with<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> bool {
+        let hl = D::OUT;
         let k = self.size();
         if sig.len() != k { return false; }
         let sv = Big::from_be(sig);
@@ -149,19 +155,19 @@ impl RsaPub {
         let em_bits = self.n.bits() - 1;
         let em_len = (em_bits + 7) / 8;
         let em = self.raw(&sv).to_be(em_len);
-        if em.len() != em_len || em[em_len - 1] != 0xbc || em_len < 32 + 2 { return false; }
-        let (masked, h) = (&em[..em_len - 33], &em[em_len - 33..em_len - 1]);
+        if em.len() != em_len || em[em_len - 1] != 0xbc || em_len < hl + 2 { return false; }
+        let (masked, h) = (&em[..em_len - hl - 1], &em[em_len - hl - 1..em_len - 1]);
         let top = 8 * em_len - em_bits;
         if top > 0 && masked[0] >> (8 - top) != 0 { return false; }
-        let mut db: Vec<u8> = masked.iter().zip(mgf1(h, masked.len())).map(|(a, b)| a ^ b).collect();
+        let mut db: Vec<u8> = masked.iter().zip(mgf1_with::<D>(h, masked.len())).map(|(a, b)| a ^ b).collect();
         if top > 0 { db[0] &= 0xff >> top; }
         // any salt length: zeros, then 0x01, then the salt
         let one = match db.iter().position(|&b| b != 0) { Some(i) if db[i] == 1 => i, _ => return false };
         let salt = &db[one + 1..];
         let mut m2 = vec![0u8; 8];
-        m2.extend_from_slice(&Sha256::hash(msg));
+        m2.extend_from_slice(&D::hash(msg));
         m2.extend_from_slice(salt);
-        crate::stdcrypto::ct_eq(&Sha256::hash(&m2), h)
+        crate::stdcrypto::ct_eq(&D::hash(&m2), h)
     }
 
     pub fn encrypt_oaep(&self, msg: &[u8]) -> R<Vec<u8>> {
@@ -625,16 +631,7 @@ pub fn parse_public(pem: &str) -> R<AnyPub> {
     match label.as_str() {
         "RSA PUBLIC KEY" => Ok(AnyPub::Rsa(RsaPub::from_der(&der)?)),
         "PUBLIC KEY" => parse_spki(&der),
-        "CERTIFICATE" => {
-            // tbsCertificate -> subjectPublicKeyInfo (the 7th field, after an optional [0] version)
-            let mut cert = Der::new(&der).seq()?;
-            let mut tbs = cert.seq()?;
-            if tbs.peek_tag() == Some(0xa0) { tbs.any()?; }
-            for _ in 0..5 { tbs.any()?; }
-            let (tag, content) = tbs.any()?;
-            if tag != 0x30 { return Err("the certificate is damaged".into()); }
-            parse_spki(&der::tlv(0x30, content))
-        }
+        "CERTIFICATE" => parse_spki(&spki_of_cert(&der)?),
         "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" => Ok(match parse_private(pem)? {
             AnyPriv::Rsa(k) => AnyPub::Rsa(k.public()),
             AnyPriv::Ec(k) => AnyPub::Ec(k.pub_),
@@ -642,6 +639,19 @@ pub fn parse_public(pem: &str) -> R<AnyPub> {
         other => Err(format!("expected a public key, found PEM '{}'", other)),
     }
 }
+
+/// A certificate's SubjectPublicKeyInfo (tbsCertificate's 7th field, after an optional [0] version).
+pub fn spki_of_cert(cert_der: &[u8]) -> R<Vec<u8>> {
+    let mut cert = Der::new(cert_der).seq()?;
+    let mut tbs = cert.seq()?;
+    if tbs.peek_tag() == Some(0xa0) { tbs.any()?; }
+    for _ in 0..5 { tbs.any()?; }
+    let (tag, content) = tbs.any()?;
+    if tag != 0x30 { return Err("the certificate is damaged".into()); }
+    Ok(der::tlv(0x30, content))
+}
+
+pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 
 pub fn parse_spki(der: &[u8]) -> R<AnyPub> {
     let mut d = Der::new(der).seq()?;
