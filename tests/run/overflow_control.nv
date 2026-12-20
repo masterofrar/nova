@@ -1,0 +1,28 @@
+// Overflow control: Int arithmetic stops the program on overflow, except in @unchecked functions
+// and through the wrapping/checked/saturating methods.
+@unchecked
+fun hash(s: String): Int {
+    var h = 1469598103934665603
+    for (c in s) {
+        h = h * 1099511628211
+        h += c.code()
+    }
+    return h
+}
+
+@unchecked
+fun fib(n: Int): Int = if (n < 2) n else fib(n - 1) + fib(n - 2)
+
+fun main() {
+    println(hash("hello"))
+    println(fib(30))
+    val big = 9223372036854775807
+    println(big.wrappingAdd(1))
+    println(big.checkedAdd(1))
+    println(big.checkedSub(1))
+    println(big.saturatingAdd(5))
+    println((-big).saturatingSub(10))
+    val b: UInt8 = 250
+    println(b.wrappingAdd(10))
+    println(b.saturatingAdd(10))
+}

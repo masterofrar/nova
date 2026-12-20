@@ -1,0 +1,37 @@
+// RSA and ECDSA (P-256): signatures, encryption, key exchange, PEM keys
+
+fun main() {
+    val msg = "sample".toBytes()
+
+    // ECDSA with the RFC 6979 test key: the signature is deterministic
+    val keyBytes = Hex.decode("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")!!
+    val ec = EcdsaPrivateKey.fromBytes(ref keyBytes)!!
+    val raw = ec.signRaw(ref msg)
+    println(Hex.encode(ref raw).uppercase())
+    val pub = ec.publicKey()
+    println("${pub.verifyRaw(ref msg, ref raw)} ${pub.verify(ref msg, ref ec.sign(ref msg))} ${pub.verifyRaw(ref "other".toBytes(), ref raw)}")
+    val back = EcdsaPublicKey.fromPem(pub.toPem())!!
+    println("${back.verifyRaw(ref msg, ref raw)} ${EcdsaPrivateKey.fromPem(ec.toPem())!!.publicKey().toPem() == pub.toPem()}")
+
+    // ECDH: both sides get the same secret
+    val a = EcdsaPrivateKey.generate()
+    val b = EcdsaPrivateKey.generate()
+    println(a.sharedSecret(ref b.publicKey()) == b.sharedSecret(ref a.publicKey()))
+
+    // RSA
+    val rsa = RsaPrivateKey.generate(2048)
+    val rpub = rsa.publicKey()
+    val sig = rsa.signPkcs1(ref msg)
+    val pss = rsa.signPss(ref msg)
+    println("${rsa.bits} ${sig.size} ${rpub.verifyPkcs1(ref msg, ref sig)} ${rpub.verifyPss(ref msg, ref pss)} ${rpub.verifyPkcs1(ref "x".toBytes(), ref sig)}")
+    val secret = "meet at noon".toBytes()
+    val enc = rpub.encrypt(ref secret)!!
+    println(Utf8.decode(ref rsa.decrypt(ref enc)!!)!!)
+    val again = RsaPrivateKey.fromPem(rsa.toPem())!!
+    println("${again.publicKey().verifyPss(ref msg, ref again.signPss(ref msg))} ${RsaPublicKey.fromPem(rpub.toPem())!!.bits}")
+
+    // wrong key types and damaged input say so
+    println(RsaPrivateKey.fromPem(ec.toPem()).isErr())
+    println(EcdsaPublicKey.fromPem("not pem").isErr())
+    println(rsa.decrypt(ref secret).isErr())
+}

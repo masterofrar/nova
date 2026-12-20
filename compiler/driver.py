@@ -213,6 +213,9 @@ debug = false
 opt-level = 0
 overflow-checks = true
 
+[profile.dev.package.nova_rt]
+opt-level = 2          # the runtime (crypto, compression, collections) is fast even in `nova run`
+
 [profile.release]
 opt-level = 3
 overflow-checks = true

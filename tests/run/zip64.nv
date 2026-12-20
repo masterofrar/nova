@@ -1,0 +1,18 @@
+// Zip64: archives with more than 65535 entries (or over 4 GB) use Zip64 records; zip64 = true forces them
+
+fun main() {
+    var zip = ZipWriter.create(zip64 = true)
+    zip.addText("hello.txt", "hello zip64")
+    zip.addText("dir/data.csv", "a,b\n" + "1,2\n".repeat(1000))
+    val bytes = zip.finish()
+    val back = ZipArchive.open(ref bytes)!!
+    println(back.names())
+    println(back.readText("hello.txt")!!)
+    println(back.size("dir/data.csv"))
+
+    var many = ZipWriter.create(level = 0)
+    for (i in 0 until 70000) many.addText("f$i", "x$i")
+    val mb = many.finish()
+    val m = ZipArchive.open(ref mb)!!
+    println("${m.names().size} ${m.readText("f0")!!} ${m.readText("f69999")!!}")
+}

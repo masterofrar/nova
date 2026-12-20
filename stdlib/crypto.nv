@@ -82,3 +82,60 @@ object Ed25519 {
     fun sign(secretKey: ref List<UInt8>, message: ref List<UInt8>): List<UInt8>
     fun verify(publicKey: ref List<UInt8>, message: ref List<UInt8>, signature: ref List<UInt8>): Bool
 }
+
+// ---------------------------------------------------------------- public-key cryptography
+
+// An RSA private key (2048 to 8192 bits). Signatures and encryption use SHA-256.
+@native("NRsaPrivateKey")
+class RsaPrivateKey {
+    val bits: Int
+    fun publicKey(): RsaPublicKey
+    fun signPkcs1(message: ref List<UInt8>): List<UInt8>       // RSASSA-PKCS1-v1_5 (JWT "RS256")
+    fun signPss(message: ref List<UInt8>): List<UInt8>         // RSASSA-PSS (JWT "PS256")
+    fun decrypt(encrypted: ref List<UInt8>): Result<List<UInt8>, String>    // RSA-OAEP
+    fun toPem(): String                                        // PKCS#8 "PRIVATE KEY"
+    companion {
+        fun generate(bits: Int = 2048): RsaPrivateKey
+        fun fromPem(pem: String): Result<RsaPrivateKey, String>     // PKCS#8 or PKCS#1
+    }
+}
+
+@native("NRsaPublicKey")
+class RsaPublicKey {
+    val bits: Int
+    fun verifyPkcs1(message: ref List<UInt8>, signature: ref List<UInt8>): Bool
+    fun verifyPss(message: ref List<UInt8>, signature: ref List<UInt8>): Bool
+    fun encrypt(plaintext: ref List<UInt8>): Result<List<UInt8>, String>   // RSA-OAEP
+    fun toPem(): String                                        // "PUBLIC KEY" (SubjectPublicKeyInfo)
+    companion {
+        fun fromPem(pem: String): Result<RsaPublicKey, String>      // public key, PKCS#1, or a certificate
+    }
+}
+
+// An ECDSA / ECDH key on the NIST P-256 curve. Signatures use SHA-256 and deterministic nonces (RFC 6979).
+@native("NEcdsaPrivateKey")
+class EcdsaPrivateKey {
+    fun publicKey(): EcdsaPublicKey
+    fun sign(message: ref List<UInt8>): List<UInt8>            // DER, as OpenSSL writes it
+    fun signRaw(message: ref List<UInt8>): List<UInt8>         // r and s, 64 bytes (JWT "ES256", WebCrypto)
+    fun sharedSecret(peer: ref EcdsaPublicKey): List<UInt8>    // ECDH
+    fun toBytes(): List<UInt8>
+    fun toPem(): String                                        // PKCS#8 "PRIVATE KEY"
+    companion {
+        fun generate(): EcdsaPrivateKey
+        fun fromPem(pem: String): Result<EcdsaPrivateKey, String>   // PKCS#8 or "EC PRIVATE KEY"
+        fun fromBytes(bytes: ref List<UInt8>): Result<EcdsaPrivateKey, String>
+    }
+}
+
+@native("NEcdsaPublicKey")
+class EcdsaPublicKey {
+    fun verify(message: ref List<UInt8>, signature: ref List<UInt8>): Bool
+    fun verifyRaw(message: ref List<UInt8>, signature: ref List<UInt8>): Bool
+    fun toBytes(): List<UInt8>                                 // 65 bytes: 04, x, y
+    fun toPem(): String
+    companion {
+        fun fromPem(pem: String): Result<EcdsaPublicKey, String>    // public key or a certificate
+        fun fromBytes(bytes: ref List<UInt8>): Result<EcdsaPublicKey, String>
+    }
+}

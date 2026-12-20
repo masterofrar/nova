@@ -90,7 +90,7 @@ fn b64url(b: &[u8]) -> String {
     out
 }
 
-fn b64_std(b: &[u8]) -> String {
+pub fn b64_std(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in b.chunks(3) {
@@ -102,7 +102,7 @@ fn b64_std(b: &[u8]) -> String {
     out
 }
 
-fn b64_decode_any(t: &str) -> Option<Vec<u8>> {
+pub fn b64_decode_any(t: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
     for ch in t.bytes() {

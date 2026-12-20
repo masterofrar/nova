@@ -27,7 +27,7 @@ class ZipWriter {
     mut fun addText(name: String, text: String)
     fun finish(): List<UInt8>
     companion {
-        fun create(level: Int = 6): ZipWriter
+        fun create(level: Int = 6, zip64: Bool = false): ZipWriter
     }
 }
 

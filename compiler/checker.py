@@ -55,6 +55,8 @@ class FunCtx:
         self.unsafe = fun is not None and "unsafe" in getattr(fun, "modifiers", set())
 
 
+OVERFLOW_OPS = {f"{k}{op}" for k in ("wrapping", "checked", "saturating") for op in ("Add", "Sub", "Mul")}
+
 BUILTIN_FUNS = {"println", "print", "readLine", "catchPanic", "Array", "flow", "emit", "Ok", "Err", "maxOf", "minOf", "abs", "sqrt",
                 "addressOf", "nullPtr", "sizeOf", "alignOf", "asm",
                 "listOf", "mutableListOf", "emptyList", "panic", "assert", "TODO", "repeat",
@@ -6904,6 +6906,11 @@ class Checker:
             e.builtin = "num_conv"
             e.conv_to = target
             return target
+        if name in OVERFLOW_OPS and (bt is INT or bt in CINTS):
+            # explicit overflow behaviour: wrapping (two's complement), checked (null), saturating
+            if want(1):
+                arg(0, bt)
+            return nullable(bt) if name.startswith("checked") else bt
         if bt in (INT, FLOAT, CHAR):
             if name in ("toFloat", "toDouble"):
                 want(0)

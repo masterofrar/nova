@@ -93,6 +93,9 @@ ASYNC_IO = {"NTcpConnection": ("readLine", "read", "write", "writeLine", "writeB
 ASYNC_STATIC = {("NTcpConnection", "connect")}
 
 
+WRAP_OPS = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
+
+
 class Ctx:
     """Code generation context for one function body."""
 
@@ -1099,6 +1102,8 @@ class Gen:
         self.emit("}")
 
     def gen_body(self, f: FunInfo, ctx, indent):
+        if f.decl is not None and any(a[0] == "unchecked" for a in getattr(f.decl, "annotations", []) or []):
+            ctx.unchecked = True
         if "async" in f.modifiers and f.owner is not None and not getattr(ctx, "async_wrapped", False):
             return self.gen_async_method_body(f, ctx, indent)
         saved = self.ctx
@@ -1540,8 +1545,12 @@ class Gen:
                     val = self.coerce(self.gen(s.value), s.value.ty, tgt.ty)
                     self.emit(f"{pad}{{ let __i = {idx}; let __v = {val}; ({obj}).set_at(__i, __v); }}")
                 else:
+                    if op[0] in WRAP_OPS and getattr(self.ctx, "unchecked", False) and self.is_int(tgt.ty):
+                        combine = f"({obj}).get_at(__i).clone().{WRAP_OPS[op[0]]}(__v)"
+                    else:
+                        combine = f"({obj}).get_at(__i).clone() {op[0]} __v"
                     self.emit(f"{pad}{{ let __i = {idx}; let __v = {self.gen(s.value)}; "
-                              f"let __n = ({obj}).get_at(__i).clone() {op[0]} __v; ({obj}).set_at(__i, __n); }}")
+                              f"let __n = {combine}; ({obj}).set_at(__i, __n); }}")
             else:
                 if op == "=":
                     val = self.coerce(self.gen(s.value), s.value.ty, tgt.ty)
@@ -1609,6 +1618,9 @@ class Gen:
             self.emit(f"{pad}{{ let __v = Str::from(format!(\"{{}}{{}}\", show(&{cur}), show(&({v})))); {lhs} = __v; }}")
         else:
             val = self.coerce(self.gen(s.value), s.value.ty, tt)
+            if op[:1] in WRAP_OPS and op.endswith("=") and getattr(self.ctx, "unchecked", False) and self.is_int(tt):
+                self.emit(f"{pad}{{ let __v = {val}; {lhs} = ({lhs}).{WRAP_OPS[op[:1]]}(__v); }}")
+                return
             self.emit(f"{pad}{lhs} {op} {val};")
 
     # ------------------------------------------------------------ coercion
@@ -2010,6 +2022,8 @@ class Gen:
         if getattr(e, "op_method", None) is not None:
             return self.op_call(e)
         o = self.gen(e.operand)
+        if e.op == "-" and getattr(self.ctx, "unchecked", False) and self.is_int(e.ty):
+            return f"({o}).wrapping_neg()"
         return f"({e.op}{o})"
 
     def cmp_operand(self, x):
@@ -2095,7 +2109,13 @@ class Gen:
             return f"({self.cmp_operand(e.left)} {op} {self.cmp_operand(e.right)})"
         l = self.gen(e.left)
         r = self.gen(e.right)
+        if op in WRAP_OPS and getattr(self.ctx, "unchecked", False) and self.is_int(e.ty):
+            return f"({l}).{WRAP_OPS[op]}({r})"         # @unchecked: wraps around instead of stopping
         return f"({l} {op} {r})"
+
+    def is_int(self, t):
+        t = strip_ref(t)
+        return t is INT or t in CINTS
 
     def native_range(self, e):
         """A for loop over a step-1 range uses Rust's own range, which the optimizer turns into a plain
@@ -3375,6 +3395,8 @@ class Gen:
             return f"{r}.ordinal()"
         if name == "name" and isinstance(bt, EnumTy):
             return f"{r}.name()"
+        if name[:-3] in ("wrapping", "checked", "saturating") and name[-3:] in ("Add", "Sub", "Mul") and self.is_int(bt):
+            return f"({r}).{name[:-3]}_{name[-3:].lower()}({a(0)})"
         if bt in (INT, FLOAT, CHAR):
             if name in ("toFloat", "toDouble"):
                 return f"({r} as f64)"

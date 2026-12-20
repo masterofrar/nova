@@ -508,33 +508,43 @@ fn dos_time() -> (u16, u16) {
 }
 
 #[derive(Clone)]
-pub struct NZipWriter { data: Vec<u8>, entries: Vec<ZipEntry>, level: u32 }
+pub struct NZipWriter { data: Vec<u8>, entries: Vec<ZipEntry>, level: u32, force64: bool }
 impl crate::Show for NZipWriter { fn show(&self) -> String { format!("ZipWriter({} files)", self.entries.len()) } }
 
+const MAX32: usize = 0xffff_ffff;
+
 impl NZipWriter {
-    pub fn create(level: i64) -> NZipWriter { NZipWriter { data: Vec::new(), entries: Vec::new(), level: level.clamp(0, 9) as u32 } }
+    pub fn create(level: i64, zip64: bool) -> NZipWriter {
+        NZipWriter { data: Vec::new(), entries: Vec::new(), level: level.clamp(0, 9) as u32, force64: zip64 }
+    }
     pub fn add(&mut self, name: Str, bytes: &Vec<u8>) {
         let name = name.as_str().replace('\\', "/");
         if name.len() > 65535 { panic!("zip entry name too long"); }
-        if self.data.len() as u64 + bytes.len() as u64 > u32::MAX as u64 { panic!("zip archives over 4 GB (Zip64) aren't supported"); }
         let crc = crc32(bytes);
         let packed = if self.level == 0 { None } else { Some(deflate(bytes, self.level)) };
         let (method, body) = match packed { Some(p) if p.len() < bytes.len() => (8u16, p), _ => (0u16, bytes.clone()) };
         let mtime = dos_time();
+        let big = self.force64 || body.len() >= MAX32 || bytes.len() >= MAX32;      // Zip64 sizes
         let e = ZipEntry { name: name.clone(), method, crc, csize: body.len(), usize_: bytes.len(), offset: self.data.len(), mtime };
         let d = &mut self.data;
         d.extend_from_slice(&0x04034b50u32.to_le_bytes());
-        d.extend_from_slice(&20u16.to_le_bytes());
+        d.extend_from_slice(&(if big { 45u16 } else { 20u16 }).to_le_bytes());
         d.extend_from_slice(&0x0800u16.to_le_bytes());         // names are UTF-8
         d.extend_from_slice(&method.to_le_bytes());
         d.extend_from_slice(&mtime.0.to_le_bytes());
         d.extend_from_slice(&mtime.1.to_le_bytes());
         d.extend_from_slice(&crc.to_le_bytes());
-        d.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        d.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        d.extend_from_slice(&(if big { MAX32 as u32 } else { body.len() as u32 }).to_le_bytes());
+        d.extend_from_slice(&(if big { MAX32 as u32 } else { bytes.len() as u32 }).to_le_bytes());
         d.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&(if big { 20u16 } else { 0u16 }).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
+        if big {
+            d.extend_from_slice(&1u16.to_le_bytes());           // Zip64 extra: both sizes
+            d.extend_from_slice(&16u16.to_le_bytes());
+            d.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            d.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        }
         d.extend_from_slice(&body);
         self.entries.push(e);
     }
@@ -543,29 +553,59 @@ impl NZipWriter {
         let mut d = self.data.clone();
         let cd_start = d.len();
         for e in &self.entries {
+            let (bu, bc, bo) = (self.force64 || e.usize_ >= MAX32, self.force64 || e.csize >= MAX32, self.force64 || e.offset >= MAX32);
+            let mut extra = Vec::new();
+            if bu { extra.extend_from_slice(&(e.usize_ as u64).to_le_bytes()); }
+            if bc { extra.extend_from_slice(&(e.csize as u64).to_le_bytes()); }
+            if bo { extra.extend_from_slice(&(e.offset as u64).to_le_bytes()); }
             d.extend_from_slice(&0x02014b50u32.to_le_bytes());
-            d.extend_from_slice(&0x031eu16.to_le_bytes());       // made by: Unix, 3.0
-            d.extend_from_slice(&20u16.to_le_bytes());
+            d.extend_from_slice(&0x032du16.to_le_bytes());       // made by: Unix, 4.5
+            d.extend_from_slice(&(if extra.is_empty() { 20u16 } else { 45u16 }).to_le_bytes());
             d.extend_from_slice(&0x0800u16.to_le_bytes());
             d.extend_from_slice(&e.method.to_le_bytes());
             d.extend_from_slice(&e.mtime.0.to_le_bytes());
             d.extend_from_slice(&e.mtime.1.to_le_bytes());
             d.extend_from_slice(&e.crc.to_le_bytes());
-            d.extend_from_slice(&(e.csize as u32).to_le_bytes());
-            d.extend_from_slice(&(e.usize_ as u32).to_le_bytes());
+            d.extend_from_slice(&(if bc { MAX32 as u32 } else { e.csize as u32 }).to_le_bytes());
+            d.extend_from_slice(&(if bu { MAX32 as u32 } else { e.usize_ as u32 }).to_le_bytes());
             d.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            d.extend_from_slice(&[0u8; 8]);                      // extra, comment, disk, internal attrs
+            d.extend_from_slice(&(if extra.is_empty() { 0u16 } else { extra.len() as u16 + 4 }).to_le_bytes());
+            d.extend_from_slice(&[0u8; 6]);                      // comment, disk, internal attrs
             d.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
-            d.extend_from_slice(&(e.offset as u32).to_le_bytes());
+            d.extend_from_slice(&(if bo { MAX32 as u32 } else { e.offset as u32 }).to_le_bytes());
             d.extend_from_slice(e.name.as_bytes());
+            if !extra.is_empty() {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                d.extend_from_slice(&extra);
+            }
         }
         let cd_len = d.len() - cd_start;
+        let n = self.entries.len();
+        let big = self.force64 || n >= 0xffff || cd_len >= MAX32 || cd_start >= MAX32;
+        if big {
+            let z64 = d.len();
+            d.extend_from_slice(&0x06064b50u32.to_le_bytes());   // Zip64 end of central directory
+            d.extend_from_slice(&44u64.to_le_bytes());
+            d.extend_from_slice(&0x032du16.to_le_bytes());
+            d.extend_from_slice(&45u16.to_le_bytes());
+            d.extend_from_slice(&[0u8; 8]);                      // this disk, directory's disk
+            d.extend_from_slice(&(n as u64).to_le_bytes());
+            d.extend_from_slice(&(n as u64).to_le_bytes());
+            d.extend_from_slice(&(cd_len as u64).to_le_bytes());
+            d.extend_from_slice(&(cd_start as u64).to_le_bytes());
+            d.extend_from_slice(&0x07064b50u32.to_le_bytes());   // its locator
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(z64 as u64).to_le_bytes());
+            d.extend_from_slice(&1u32.to_le_bytes());
+        }
         d.extend_from_slice(&0x06054b50u32.to_le_bytes());
         d.extend_from_slice(&[0u8; 4]);
-        d.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-        d.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-        d.extend_from_slice(&(cd_len as u32).to_le_bytes());
-        d.extend_from_slice(&(cd_start as u32).to_le_bytes());
+        let n16 = if big { 0xffffu16 } else { n as u16 };
+        d.extend_from_slice(&n16.to_le_bytes());
+        d.extend_from_slice(&n16.to_le_bytes());
+        d.extend_from_slice(&(if big { MAX32 as u32 } else { cd_len as u32 }).to_le_bytes());
+        d.extend_from_slice(&(if big { MAX32 as u32 } else { cd_start as u32 }).to_le_bytes());
         d.extend_from_slice(&0u16.to_le_bytes());
         d
     }
@@ -579,14 +619,24 @@ impl NZipArchive {
     pub fn open(bytes: &Vec<u8>) -> Result<NZipArchive, Str> { Self::parse(bytes.clone()).map_err(s) }
 
     fn parse(data: Vec<u8>) -> R<NZipArchive> {
-        let le16 = |p: usize| -> R<usize> { data.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or("the zip archive is damaged".into()) };
-        let le32 = |p: usize| -> R<usize> { data.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or("the zip archive is damaged".into()) };
+        let damaged = || -> String { "the zip archive is damaged".into() };
+        let le16 = |p: usize| -> R<usize> { data.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(damaged) };
+        let le32 = |p: usize| -> R<usize> { data.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(damaged) };
+        let le64 = |p: usize| -> R<usize> { data.get(p..p + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(damaged) };
         let min = data.len().saturating_sub(65535 + 22);
         let eocd = (min..data.len().saturating_sub(21)).rev().find(|&p| data[p..p + 4] == [0x50, 0x4b, 0x05, 0x06])
             .ok_or("this isn't a zip archive (no end-of-directory record)")?;
-        let count = le16(eocd + 10)?;
+        let mut count = le16(eocd + 10)?;
         let mut p = le32(eocd + 16)?;
-        if count == 0xffff || p == 0xffffffff { return Err("zip archives over 4 GB (Zip64) aren't supported".into()); }
+        if count == 0xffff || p == MAX32 || le32(eocd + 12)? == MAX32 {
+            // Zip64: the real numbers are in the Zip64 end record, found through its locator
+            let loc = eocd.checked_sub(20).filter(|&l| le32(l).ok() == Some(0x07064b50))
+                .ok_or("the zip archive's Zip64 directory is missing")?;
+            let z = le64(loc + 8)?;
+            if le32(z)? != 0x06064b50 { return Err("the zip archive's Zip64 directory is damaged".into()); }
+            count = le64(z + 32)?;
+            p = le64(z + 48)?;
+        }
         let mut entries = Vec::new();
         for _ in 0..count {
             if le32(p)? != 0x02014b50 { return Err("the zip archive's directory is damaged".into()); }
@@ -594,12 +644,25 @@ impl NZipArchive {
             let method = le16(p + 10)? as u16;
             let (mt, md) = (le16(p + 12)? as u16, le16(p + 14)? as u16);
             let crc = le32(p + 16)? as u32;
-            let (csize, usize_) = (le32(p + 20)?, le32(p + 24)?);
+            let (mut csize, mut usize_) = (le32(p + 20)?, le32(p + 24)?);
             let (nlen, xlen, clen) = (le16(p + 28)?, le16(p + 30)?, le16(p + 32)?);
-            let offset = le32(p + 42)?;
-            let raw = data.get(p + 46..p + 46 + nlen).ok_or("the zip archive is damaged")?;
+            let mut offset = le32(p + 42)?;
+            let raw = data.get(p + 46..p + 46 + nlen).ok_or_else(damaged)?;
             let name = if flags & 0x800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { raw.iter().map(|&b| b as char).collect() };
             if flags & 1 != 0 { return Err(format!("'{}' is encrypted: encrypted zip entries aren't supported", name)); }
+            // Zip64 extra field: the 8-byte values of the fields that hold 0xffffffff, in order
+            let mut x = p + 46 + nlen;
+            let xend = x + xlen;
+            while x + 4 <= xend {
+                let (id, len) = (le16(x)?, le16(x + 2)?);
+                if id == 1 {
+                    let mut q = x + 4;
+                    if usize_ == MAX32 { usize_ = le64(q)?; q += 8; }
+                    if csize == MAX32 { csize = le64(q)?; q += 8; }
+                    if offset == MAX32 { offset = le64(q)?; }
+                }
+                x += 4 + len;
+            }
             entries.push(ZipEntry { name, method, crc, csize, usize_, offset, mtime: (mt, md) });
             p += 46 + nlen + xlen + clen;
         }
@@ -733,7 +796,7 @@ mod tests {
 
     #[test]
     fn zip() {
-        let mut w = NZipWriter::create(6);
+        let mut w = NZipWriter::create(6, false);
         w.addText(Str::from("readme.txt".to_string()), Str::from("hello zip ".repeat(100)));
         w.add(Str::from("data/bin.dat".to_string()), &vec![1, 2, 3]);
         let z = w.finish();
