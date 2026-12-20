@@ -430,3 +430,228 @@ mod tests {
         assert_eq!(d.decode(&enc).unwrap()[1].1.len(), 300);
     }
 }
+
+// ---------------------------------------------------------------- server
+
+/// A request as the HTTP/2 server hands it to the application.
+pub struct H2Request { pub method: String, pub path: String, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
+/// The application's answer.
+pub struct H2Response { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
+
+struct Windows { conn: i64, streams: std::collections::HashMap<u32, i64>, initial: i64, max_frame: usize, closed: bool }
+
+struct Out<W: Write> { w: std::sync::Mutex<W>, win: std::sync::Mutex<Windows>, cv: std::sync::Condvar }
+
+impl<W: Write> Out<W> {
+    fn send(&self, f: &[u8]) -> bool {
+        let mut w = self.w.lock().unwrap();
+        w.write_all(f).and_then(|_| w.flush()).is_ok()
+    }
+
+    /// Send a response on a stream, waiting for flow-control credit as needed.
+    fn respond(&self, id: u32, resp: H2Response, head_only: bool) {
+        let mut hs: Vec<(String, String)> = vec![(":status".into(), resp.status.to_string())];
+        for (n, v) in resp.headers {
+            let n = n.to_ascii_lowercase();
+            if matches!(n.as_str(), "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "proxy-connection" | "content-length") { continue; }
+            hs.push((n, v));
+        }
+        hs.push(("content-length".into(), resp.body.len().to_string()));
+        let block = encode_headers(&hs);
+        let max = self.win.lock().unwrap().max_frame;
+        let end_now = resp.body.is_empty() || head_only;
+        // HEADERS (+ CONTINUATION) go out together, so no other stream's frames come between them
+        {
+            let mut w = self.w.lock().unwrap();
+            let chunks: Vec<&[u8]> = if block.is_empty() { vec![&block[..]] } else { block.chunks(max).collect() };
+            for (i, c) in chunks.iter().enumerate() {
+                let last = i + 1 == chunks.len();
+                let (kind, mut flags) = if i == 0 { (1u8, 0u8) } else { (9u8, 0u8) };
+                if last { flags |= 0x4; }
+                if i == 0 && end_now { flags |= 0x1; }
+                if w.write_all(&frame(kind, flags, id, c)).is_err() { return; }
+            }
+            let _ = w.flush();
+        }
+        if end_now { self.forget(id); return; }
+        let mut sent = 0;
+        let body = resp.body;
+        while sent < body.len() {
+            // take as much credit as the connection and the stream allow
+            let n = {
+                let mut win = self.win.lock().unwrap();
+                loop {
+                    if win.closed || !win.streams.contains_key(&id) { return; }
+                    let sw = win.streams[&id];
+                    let avail = win.conn.min(sw).min(win.max_frame as i64);
+                    if avail > 0 {
+                        let n = (avail as usize).min(body.len() - sent);
+                        win.conn -= n as i64;
+                        *win.streams.get_mut(&id).unwrap() -= n as i64;
+                        break n;
+                    }
+                    win = self.cv.wait_timeout(win, std::time::Duration::from_secs(30)).unwrap().0;
+                }
+            };
+            let last = sent + n == body.len();
+            if !self.send(&frame(0, if last { 0x1 } else { 0 }, id, &body[sent..sent + n])) { return; }
+            sent += n;
+        }
+        self.forget(id);
+    }
+
+    fn forget(&self, id: u32) { self.win.lock().unwrap().streams.remove(&id); }
+}
+
+struct Pending { headers: Vec<(String, String)>, block: Vec<u8>, body: Vec<u8>, headers_done: bool, end: bool }
+
+/// Serve one HTTP/2 connection (after the TLS handshake chose "h2"). Each request runs `handle` on
+/// its own thread; responses respect the client's flow control. Returns when the connection ends.
+pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize,
+                                                  handle: std::sync::Arc<dyn Fn(H2Request) -> H2Response + Send + Sync>) {
+    let mut preface = [0u8; 24];
+    if r.read_exact(&mut preface).is_err() || &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return; }
+    let out = std::sync::Arc::new(Out {
+        w: std::sync::Mutex::new(w),
+        win: std::sync::Mutex::new(Windows { conn: 65535, streams: Default::default(), initial: 65535, max_frame: 16384, closed: false }),
+        cv: std::sync::Condvar::new(),
+    });
+    // our settings: 100 streams at once, a 1 MB window per stream; and a bigger connection window
+    let mut settings = Vec::new();
+    for (id, v) in [(3u16, 100u32), (4, 1 << 20)] { settings.extend_from_slice(&id.to_be_bytes()); settings.extend_from_slice(&v.to_be_bytes()); }
+    if !out.send(&frame(4, 0, 0, &settings)) { return; }
+    out.send(&frame(8, 0, 0, &((1u32 << 24) - 65535).to_be_bytes()));
+    let mut dec = Decoder::default();
+    let mut streams: std::collections::HashMap<u32, Pending> = Default::default();
+    let mut last_id = 0u32;
+    let mut continuing: Option<u32> = None;
+    let goaway = |out: &Out<W>, last: u32, code: u32| {
+        let mut p = last.to_be_bytes().to_vec();
+        p.extend_from_slice(&code.to_be_bytes());
+        out.send(&frame(7, 0, 0, &p));
+        out.win.lock().unwrap().closed = true;
+        out.cv.notify_all();
+    };
+    loop {
+        let Ok((kind, flags, id, payload)) = read_frame(&mut r, 1 << 24) else { break };
+        if let Some(c) = continuing {
+            if kind != 9 || id != c { goaway(&out, last_id, 1); break; }       // CONTINUATION must follow
+        }
+        match kind {
+            0 => {                                                      // DATA
+                let Some(st) = streams.get_mut(&id) else {
+                    out.send(&frame(3, 0, id, &5u32.to_be_bytes()));    // RST_STREAM: STREAM_CLOSED
+                    continue;
+                };
+                let mut d = &payload[..];
+                if flags & 0x8 != 0 && !d.is_empty() { let pad = d[0] as usize; d = &d[1..d.len().saturating_sub(pad).max(1)]; }
+                st.body.extend_from_slice(d);
+                if st.body.len() > max_body {
+                    out.send(&frame(3, 0, id, &11u32.to_be_bytes()));   // ENHANCE_YOUR_CALM
+                    streams.remove(&id);
+                    continue;
+                }
+                if !payload.is_empty() {                                // give the credit back at once
+                    let n = (payload.len() as u32).to_be_bytes();
+                    out.send(&frame(8, 0, 0, &n));
+                    if flags & 0x1 == 0 { out.send(&frame(8, 0, id, &n)); }
+                }
+                if flags & 0x1 != 0 { st.end = true; }
+            }
+            1 | 9 => {                                                  // HEADERS / CONTINUATION
+                if id == 0 || id % 2 == 0 { goaway(&out, last_id, 1); break; }
+                if kind == 1 {
+                    if id <= last_id && !streams.contains_key(&id) { goaway(&out, last_id, 1); break; }
+                    last_id = last_id.max(id);
+                    let mut p = &payload[..];
+                    let mut pad = 0usize;
+                    if flags & 0x8 != 0 && !p.is_empty() { pad = p[0] as usize; p = &p[1..]; }
+                    if flags & 0x20 != 0 && p.len() >= 5 { p = &p[5..]; }                 // PRIORITY fields
+                    let p = &p[..p.len().saturating_sub(pad)];
+                    let st = streams.entry(id).or_insert(Pending { headers: vec![], block: vec![], body: vec![], headers_done: false, end: false });
+                    if st.headers_done { st.end = st.end || flags & 0x1 != 0; continue; } // trailers: ignored
+                    st.block.extend_from_slice(p);
+                    if flags & 0x1 != 0 { st.end = true; }
+                } else if let Some(st) = streams.get_mut(&id) {
+                    st.block.extend_from_slice(&payload);
+                }
+                if flags & 0x4 != 0 {
+                    continuing = None;
+                    if let Some(st) = streams.get_mut(&id) {
+                        match dec.decode(&std::mem::take(&mut st.block)) {
+                            Ok(h) => { st.headers = h; st.headers_done = true; }
+                            Err(_) => { goaway(&out, last_id, 9); break; }            // COMPRESSION_ERROR
+                        }
+                        let mut win = out.win.lock().unwrap();
+                        let initial = win.initial;
+                        win.streams.insert(id, initial);
+                    }
+                } else {
+                    continuing = Some(id);
+                }
+            }
+            3 => { streams.remove(&id); out.forget(id); out.cv.notify_all(); }     // RST_STREAM
+            4 => {                                                                   // SETTINGS
+                if flags & 0x1 != 0 { continue; }
+                let mut win = out.win.lock().unwrap();
+                for c in payload.chunks_exact(6) {
+                    let (k, v) = (u16::from_be_bytes([c[0], c[1]]), u32::from_be_bytes([c[2], c[3], c[4], c[5]]));
+                    match k {
+                        4 => {                                  // INITIAL_WINDOW_SIZE: adjust open streams
+                            let delta = v as i64 - win.initial;
+                            win.initial = v as i64;
+                            for w in win.streams.values_mut() { *w += delta; }
+                        }
+                        5 => win.max_frame = (v as usize).clamp(16384, (1 << 24) - 1),
+                        _ => {}
+                    }
+                }
+                drop(win);
+                out.cv.notify_all();
+                out.send(&frame(4, 0x1, 0, &[]));
+            }
+            6 => { if flags & 0x1 == 0 { out.send(&frame(6, 0x1, 0, &payload)); } }      // PING
+            7 => break,                                                               // GOAWAY
+            8 => {                                                                    // WINDOW_UPDATE
+                if payload.len() == 4 {
+                    let inc = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff) as i64;
+                    let mut win = out.win.lock().unwrap();
+                    if id == 0 { win.conn += inc; } else if let Some(w) = win.streams.get_mut(&id) { *w += inc; }
+                    drop(win);
+                    out.cv.notify_all();
+                }
+            }
+            _ => {}                                                                   // PRIORITY, unknown
+        }
+        // requests that are complete: run them
+        let ready: Vec<u32> = streams.iter().filter(|(_, s)| s.headers_done && s.end).map(|(k, _)| *k).collect();
+        for sid in ready {
+            let st = streams.remove(&sid).unwrap();
+            let mut req = H2Request { method: String::new(), path: "/".into(), headers: vec![], body: st.body };
+            let mut authority = None;
+            for (n, v) in st.headers {
+                match n.as_str() {
+                    ":method" => req.method = v,
+                    ":path" => req.path = v,
+                    ":authority" => authority = Some(v),
+                    ":scheme" => {}
+                    _ => req.headers.push((n, v)),
+                }
+            }
+            if let Some(a) = authority {
+                if !req.headers.iter().any(|(n, _)| n == "host") { req.headers.push(("host".into(), a)); }
+            }
+            let out2 = out.clone();
+            let h = handle.clone();
+            let head = req.method == "HEAD";
+            let _ = std::thread::Builder::new().name("nova-h2-stream".into()).spawn(move || {
+                let resp = h(req);
+                out2.respond(sid, resp, head);
+            });
+        }
+    }
+    let mut win = out.win.lock().unwrap();
+    win.closed = true;
+    drop(win);
+    out.cv.notify_all();
+}

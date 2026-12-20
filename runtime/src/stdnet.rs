@@ -425,6 +425,7 @@ struct Server {
     max_body: AtomicUsize,
     log: AtomicBool,
     gzip: AtomicBool,
+    h2: AtomicBool,
 }
 
 /// An HTTP/1.1 server with routing (`/users/:id`, `/files/*rest`), keep-alive and JSON helpers.
@@ -452,7 +453,7 @@ impl NHttpServer {
         NHttpServer(Arc::new(Server {
             routes: Mutex::new(vec![]), running: AtomicBool::new(false), port: AtomicI64::new(0),
             accept: Mutex::new(None), active: AtomicUsize::new(0), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
-            gzip: AtomicBool::new(false),
+            gzip: AtomicBool::new(false), h2: AtomicBool::new(true),
         }))
     }
     pub fn route(&self, method: Str, path: Str, handler: Handler) -> NHttpServer {
@@ -490,6 +491,41 @@ impl NHttpServer {
     pub fn setLogging(&self, on: bool) { self.0.log.store(on, Ordering::Relaxed) }
     /// gzip text responses over 1 KB for clients that accept it.
     pub fn setCompression(&self, on: bool) { self.0.gzip.store(on, Ordering::Relaxed) }
+    /// Offer HTTP/2 to HTTPS clients (on by default; browsers and curl use it when offered).
+    pub fn setHttp2(&self, on: bool) { self.0.h2.store(on, Ordering::Relaxed) }
+
+    /// After the handler: gzip and the access log, the same for HTTP/1.1 and HTTP/2.
+    fn finish(&self, mut resp: NHttpResponse, method: &str, path: &str, started: std::time::Instant, gzip_ok: bool) -> NHttpResponse {
+        if gzip_ok && resp.0.body.len() > 1024 && find(&resp.0.headers, "content-encoding").is_none()
+            && find(&resp.0.headers, "content-type").is_some_and(|t| ["text/", "json", "javascript", "xml", "svg"].iter().any(|k| t.contains(k))) {
+            let mut r2 = (*resp.0).clone();
+            r2.body = crate::stdcompress::gzip_compress(&r2.body, 6);
+            r2.headers.push(("Content-Encoding".into(), "gzip".into()));
+            r2.headers.push(("Vary".into(), "Accept-Encoding".into()));
+            resp = NHttpResponse(Arc::new(r2));
+        }
+        if self.0.log.load(Ordering::Relaxed) {
+            crate::NLogger::new(s("http")).info(s(format!("{} {} -> {} ({} µs)", method, path, resp.0.status, started.elapsed().as_micros())));
+        }
+        resp
+    }
+
+    fn serve_h2(&self, t: Arc<TlsStream>, remote: String) {
+        t.set_timeout(Some(std::time::Duration::from_secs(120)));
+        let me = self.clone();
+        let handler: Arc<dyn Fn(crate::stdh2::H2Request) -> crate::stdh2::H2Response + Send + Sync> = Arc::new(move |r| {
+            let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
+            let started = std::time::Instant::now();
+            let gzip_ok = me.0.gzip.load(Ordering::Relaxed)
+                && find(&r.headers, "accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+            let method = r.method.to_ascii_uppercase();
+            let req = Req { method: method.clone(), path: path.clone(), query, headers: r.headers, body: r.body, params: vec![], remote: remote.clone() };
+            let resp = me.finish(me.dispatch(req), &method, &path, started, gzip_ok);
+            crate::stdh2::H2Response { status: resp.0.status as u16, headers: resp.0.headers.clone(), body: resp.0.body.clone() }
+        });
+        crate::stdh2::serve(ArcTls(t.clone()), ArcTls(t.clone()), self.0.max_body.load(Ordering::Relaxed), handler);
+        t.close();
+    }
     pub fn port(&self) -> i64 { self.0.port.load(Ordering::Relaxed) }
     pub fn isRunning(&self) -> bool { self.0.running.load(Ordering::Relaxed) }
 
@@ -547,6 +583,7 @@ impl NHttpServer {
                 let Ok(t) = TlsStream::accept(st, &ctx, std::time::Duration::from_secs(15)) else { return };
                 t.set_timeout(Some(std::time::Duration::from_secs(15)));
                 let t = Arc::new(t);
+                if t.alpn().as_deref() == Some("h2") { return self.serve_h2(t, remote); }
                 let t2 = t.clone();
                 let upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send> = Box::new(move || {
                     t2.set_timeout(None);
@@ -604,18 +641,7 @@ impl NHttpServer {
             }
             let head = req.method == "HEAD";
             let (m, p) = (req.method.clone(), req.path.clone());
-            let mut resp = self.dispatch(req);
-            if gzip_ok && resp.0.body.len() > 1024 && find(&resp.0.headers, "content-encoding").is_none()
-                && find(&resp.0.headers, "content-type").is_some_and(|t| ["text/", "json", "javascript", "xml", "svg"].iter().any(|k| t.contains(k))) {
-                let mut r2 = (*resp.0).clone();
-                r2.body = crate::stdcompress::gzip_compress(&r2.body, 6);
-                r2.headers.push(("Content-Encoding".into(), "gzip".into()));
-                r2.headers.push(("Vary".into(), "Accept-Encoding".into()));
-                resp = NHttpResponse(Arc::new(r2));
-            }
-            if self.0.log.load(Ordering::Relaxed) {
-                crate::NLogger::new(s("http")).info(s(format!("{} {} -> {} ({} µs)", m, p, resp.0.status, started.elapsed().as_micros())));
-            }
+            let resp = self.finish(self.dispatch(req), &m, &p, started, gzip_ok);
             if resp.write_to(&mut w, head, keep && self.isRunning()).is_err() || !keep { return; }
         }
     }
@@ -625,7 +651,8 @@ impl NHttpServer {
 
     /// Serve HTTPS with this certificate.
     pub fn startTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<i64, Str> {
-        let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &["http/1.1".to_string()]).map_err(s)?;
+        let alpn: Vec<String> = if self.0.h2.load(Ordering::Relaxed) { vec!["h2".into(), "http/1.1".into()] } else { vec!["http/1.1".into()] };
+        let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
         self.start_with(port, host, Some(Arc::new(ctx)))
     }
     pub fn listenTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<(), Str> {

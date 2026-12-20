@@ -121,6 +121,12 @@ fun main() {
     val big = Http.get("https://localhost:$wport/big")!!
     println("${big.body.length} ${big.header("Content-Encoding")}")
     println(Http.get("https://localhost:$wport/missing")!!.status)
+    // HTTP/2 between Nova's client and server
+    Http.setHttp2(true)
+    val h2 = Http.get("https://localhost:$wport/hello/h2")!!
+    val h2big = Http.get("https://localhost:$wport/big")!!
+    println("${h2.status} ${h2.header("x-nova-http-version")} ${h2.body} ${h2big.body.length}")
+    Http.setHttp2(false)
     web.stop()
 
     // WebSockets over TLS (wss://)

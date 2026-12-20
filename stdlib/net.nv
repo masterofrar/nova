@@ -147,6 +147,7 @@ class HttpServer() {
     fun setMaxBodySize(bytes: Int)
     fun setLogging(on: Bool)
     fun setCompression(on: Bool)
+    fun setHttp2(on: Bool)
     fun isRunning(): Bool
     fun start(port: Int = 0, host: String = "127.0.0.1"): Result<Int, String>
     fun listen(port: Int = 8080, host: String = "0.0.0.0"): Result<Unit, String>
