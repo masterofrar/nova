@@ -785,7 +785,10 @@ println(nodes[nodes[a].next!!].name)       // b
 
 - C number types: `Int8`, `Int16`, `Int32`, `UInt8` … `UInt64`, `Float32`, with
   `toInt32()`, `toInt()` and friends. `Int` is 64-bit, `Float` is a C `double`.
-- Every build checks for number overflow and stops with an error instead of wrapping.
+- Every build checks for number overflow and stops with an error instead of wrapping. Where
+  wrapping is what you want (hashes, random generators, hot loops), say so: `a.wrappingAdd(b)`,
+  `a.checkedMul(b)` (null on overflow), `a.saturatingSub(b)`, or mark a whole function
+  `@unchecked` to make its `+ - *` on integers wrap.
 - `@export fun` plus `nova build lib.nv --lib` makes a C library (shared and static) and a
   header `lib.h`. See `examples/clib`.
 
@@ -1228,12 +1231,12 @@ with `!!`.
 | Templates | `Template`, and the `sql`, `html` and `url` tags; `Database.run`/`select` take a `sql"..."` query |
 | Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, look-ahead and look-behind of any length, flags), `"\\d+".toRegex()`, `Utf8`, `"text".toBytes()` |
 | Hashing and encoding | `Hash` (SHA-1/256/384/512, HMAC, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
-| Cryptography | `SecureRandom` (the OS's generator: bytes, numbers, tokens, UUIDs), `Crypto` (encrypt/decrypt with a key, HKDF, PBKDF2, HMAC), `Password` (hash and verify), `AesGcm`, `ChaCha20Poly1305`, `X25519` (key agreement), `Ed25519` (signatures) |
-| Compression | `Gzip`, `Zlib`, `Deflate` (levels 0-9; decompression limits against "zip bombs"), `ZipWriter` and `ZipArchive` |
+| Cryptography | `SecureRandom` (the OS's generator: bytes, numbers, tokens, UUIDs), `Crypto` (encrypt/decrypt with a key, HKDF, PBKDF2, HMAC), `Password` (hash and verify), `AesGcm`, `ChaCha20Poly1305`, `X25519` (key agreement), `Ed25519` (signatures), `RsaPrivateKey` / `RsaPublicKey` (PKCS#1 v1.5 and PSS signatures, OAEP encryption), `EcdsaPrivateKey` / `EcdsaPublicKey` (P-256 signatures and ECDH), PEM/DER keys that OpenSSL reads, `Pkcs12` (.pfx files) |
+| Compression | `Gzip`, `Zlib`, `Deflate` (levels 0-9; decompression limits against "zip bombs"), `ZipWriter` and `ZipArchive` (Zip64 for big archives) |
 | Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
 | Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
 | Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup`, `TlsListener` / `TlsConnection` (TLS 1.2 and 1.3 with the OS's TLS and certificate store, ALPN), `WebSocket` (`ws://` and `wss://`) |
-| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`), `Http` client (http and https, HTTP/2 when the server offers it, gzip, get/post/put/delete, JSON, redirects, timeouts) |
+| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`, HTTP/2 for HTTPS clients), `Http` client (http and https, HTTP/2 when the server offers it, gzip, get/post/put/delete, JSON, redirects, timeouts) |
 | Databases | the `Database` interface and `Sqlite` (parameters with `?`, rows as `Json`); it links the system SQLite library only when a program uses it |
 | Testing | `@Test` and `@Bench` functions, `assertEq`, `assertNotEq`, `assertTrue`, `assertClose`, `assertFails` |
 
@@ -1298,6 +1301,14 @@ val me = Ed25519.generate()
 val msg = "pay 10 to bob".toBytes()
 val sig = Ed25519.sign(ref me.secretKey, ref msg)
 Ed25519.verify(ref me.publicKey, ref msg, ref sig)           // true
+
+// signatures and encryption with public keys (keys in PEM that OpenSSL reads too)
+val key = EcdsaPrivateKey.generate()                     // or RsaPrivateKey.generate(2048)
+val signed = key.sign(ref msg)
+println(key.publicKey().verify(ref msg, ref signed))     // true
+Fs.writeText("key.pem", key.toPem())!!
+val rsa = RsaPrivateKey.fromPem(Fs.readText("rsa.pem")!!)!!
+val secret = rsa.publicKey().encrypt(ref "meet at noon".toBytes())!!     // RSA-OAEP
 ```
 
 The algorithms are Nova's own Rust code, checked against the official RFC and NIST test vectors
@@ -1428,7 +1439,7 @@ instead (about 5–10% slower). Time in seconds, best of 3 runs, on x86-64 Linux
 
 - **Number-heavy code and objects run as fast as Rust.**
 - **Recursive integer code is slower because Nova checks every addition for overflow** (Rust's
-  release builds don't). Without those checks `fib` takes 0.12 s.
+  release builds don't). With `@unchecked` on the function, `fib` takes 0.08 s.
 - **Map-heavy code is about 1.5× Rust.** Nova strings are shared and immutable, which costs a
   copy when one is built.
 
@@ -1526,14 +1537,14 @@ Reflection and compile-time limits:
 
 Standard library limits:
 
-- The HTTP client speaks HTTP/2 over TLS; the server speaks HTTP/1.1 (with keep-alive, gzip and
-  WebSockets). There's no HTTP/3.
+- HTTP/2 works over TLS (client and server); plain `http://` stays HTTP/1.1. WebSockets use
+  HTTP/1.1 connections. There's no HTTP/3.
 - The HTTP server uses one thread per open connection (up to 1024 at once). That's fine for
   services and tools, not for tens of thousands of idle connections.
-- On macOS, TLS clients use the Security framework (TLS 1.2), and TLS servers need OpenSSL 3
-  from Homebrew. On Windows, a TLS server's certificate must be PKCS#12 (`.pfx`).
-- Crypto has no RSA or ECDSA (P-256) keys yet; X25519 and Ed25519 cover key agreement and
-  signatures. Zip archives over 4 GB (Zip64) and encrypted zip entries aren't supported.
+- On macOS, TLS clients use Nova's own TLS 1.3 client, with the system checking certificates
+  (and Apple's TLS for servers that only speak TLS 1.2); TLS servers need OpenSSL 3 from Homebrew.
+- Public keys: RSA (2048 to 8192 bits) and the P-256 curve, with SHA-256. P-384, P-521 and
+  encrypted PEM keys aren't supported. Encrypted zip entries aren't supported.
 - Time zone abbreviations come from the OS: on Windows they're ICU's (often `GMT+3`) rather than
   the database's (`+03`).
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
