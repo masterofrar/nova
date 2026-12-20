@@ -401,6 +401,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             if m.get("level") != "error":
                 continue
             spans = [s for s in m.get("spans", []) if s.get("is_primary")]
+            if spans and not spans[0]["file_name"].endswith("main.rs") and "nova_rt" in json.dumps(msg.get("target", {})):
+                # a bug in Nova's runtime itself: show the backend's message as it is
+                errors.append(NovaError("internal error in Nova's runtime library; please report it at "
+                                        "https://github.com/masterofrar/nova/issues", None,
+                                        notes=[(None, m.get("rendered", m["message"]))]))
+                continue
             loc = None
             if spans and spans[0]["file_name"].endswith("main.rs"):
                 mapped = map_line(rust_lines, spans[0]["line_start"])

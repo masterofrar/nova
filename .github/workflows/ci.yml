@@ -44,13 +44,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Targets this machine can build
         run: python nova targets
+      - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
+        working-directory: runtime
+        run: cargo test --release --lib
       - name: Test suite (with the internet tests)
         run: python tests/run_tests.py
         env:
           NOVA_NET_TESTS: "1"
-      - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
-        working-directory: runtime
-        run: cargo test --release --lib
       - name: Release build is native code for ${{ matrix.arch }}
         shell: bash
         run: |
