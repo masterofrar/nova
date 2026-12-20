@@ -200,6 +200,16 @@ def main():
         else:
             failed.append("vscode")
             print("  FAIL  vscode\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # packages: nova add / update / remove / deps with local git repositories (needs git)
+    if shutil.which("git") and not TARGET and (flt == "" or flt in "packages"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "packages_test.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.returncode == 0:
+            passed += 1
+            print("  ok    packages (add, versions, two majors, local folders, offline, update, remove)")
+        else:
+            failed.append("packages")
+            print("  FAIL  packages\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
     # `nova new`: a new program runs and its tests pass; so do a new library's
     if not TARGET and (flt == "" or flt in "project/new"):
         with tempfile.TemporaryDirectory() as tmp:

@@ -950,6 +950,8 @@ def _version():
 
 def main():
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
+    from . import packages
+    packages.ALLOW_FETCH = False          # never download while someone types; `nova install` does
     code = Server(sys.stdin.buffer, sys.stdout.buffer).serve()
     sys.stdout.flush()
     sys.stderr.flush()

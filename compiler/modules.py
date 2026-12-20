@@ -18,6 +18,7 @@ name) gets a unique internal name, `Name_m_geo_shapes`; each file then has a tab
 mapping the names it can see to internal names, which the checker consults.
 """
 import os
+import re
 
 from . import ast as A
 from .diagnostics import NovaError, NovaErrors, register_source
@@ -89,6 +90,35 @@ def find_root(path, imports):
     return d
 
 
+def resolve_import(m, parts, root_dir, top):
+    """Where `import parts...` in module m points: (path, module name, file label, rest, package)."""
+    pkg = getattr(m, "pkg", None)
+    in_dep = pkg is not None and pkg is not top
+    base = pkg.root if in_dep else root_dir
+    clean = [p for p in parts if p != "*"]
+    if pkg is not None and parts[0] in pkg.deps:
+        dep = pkg.deps[parts[0]]
+        rest = clean[1:]
+        if rest:
+            r = resolve_path(dep.root, rest)
+            if r is not None:
+                mparts, rr = r
+                return (os.path.join(dep.root, *mparts) + ".nv", f"{dep.label}.{'.'.join(mparts)}",
+                        f"{dep.label}/{'/'.join(mparts)}.nv", rr, dep)
+        lib = os.path.join(dep.root, "lib.nv")
+        if os.path.isfile(lib):
+            return lib, dep.label, f"{dep.label}/lib.nv", rest, dep
+        return None
+    r = resolve_path(base, parts)
+    if r is None:
+        return None
+    mparts, rest = r
+    if in_dep:
+        return (os.path.join(base, *mparts) + ".nv", f"{pkg.label}.{'.'.join(mparts)}",
+                f"{pkg.label}/{'/'.join(mparts)}.nv", rest, pkg)
+    return os.path.join(base, *mparts) + ".nv", ".".join(mparts), "/".join(mparts) + ".nv", rest, pkg
+
+
 def resolve_path(root, parts):
     """Longest prefix of `parts` that names a file: (module parts, rest) or None."""
     parts = [p for p in parts if p != "*"] if parts[-1] == "*" else parts
@@ -142,7 +172,17 @@ def load(path, src=None, parse_root=None):
     rel = os.path.relpath(path, root_dir).replace(os.sep, "/")
     root_name = os.path.splitext(rel)[0].replace("/", ".")
     errors = []
+    top = None
+    if os.path.isfile(os.path.join(root_dir, "nova.toml")):
+        from . import packages
+        try:
+            top = packages.graph_for(root_dir)       # the project's packages (downloads them if needed)
+        except NovaError as e:
+            if e.loc is None:
+                e.loc = user_imports[0].loc
+            raise NovaErrors([e])
     root = Module("", base, path, head, root=True)
+    root.pkg = top
     by_path = {path: root}
     mm = ModuleMap()
     mm.modules[root_name] = root
@@ -155,20 +195,22 @@ def load(path, src=None, parse_root=None):
             if imp.path[0] in STD_ROOTS:
                 imp.target = None
                 continue
-            r = resolve_path(root_dir, imp.path)
+            r = resolve_import(m, imp.path, root_dir, top)
             if r is None:
                 want = "/".join(p for p in imp.path if p != "*")
-                errors.append(NovaError(f"can't find the module in `import {'.'.join(imp.path)}`", imp.loc,
-                                        hint=f"modules are files under {root_dir}: expected {want}.nv or a parent "
-                                             f"of it, like {'/'.join(imp.path[:-1]) or want}.nv"))
+                pkg = getattr(m, "pkg", None)
+                if pkg is not None and imp.path[0] in pkg.deps:
+                    hint = f"the package '{imp.path[0]}' has no lib.nv or {want.split('/', 1)[-1]}.nv"
+                else:
+                    hint = (f"modules are files under {pkg.root if pkg is not None and pkg is not top else root_dir}: "
+                            f"expected {want}.nv or a parent of it, like {'/'.join(imp.path[:-1]) or want}.nv; "
+                            f"for a package, run `nova add <github.com/user/repo>`")
+                errors.append(NovaError(f"can't find the module in `import {'.'.join(imp.path)}`", imp.loc, hint=hint))
                 imp.target = None
                 continue
-            mparts, rest = r
-            mpath = os.path.join(root_dir, *mparts) + ".nv"
+            mpath, name, file, rest, mpkg = r
             mod = by_path.get(os.path.abspath(mpath))
             if mod is None:
-                name = ".".join(mparts)
-                file = "/".join(mparts) + ".nv"
                 try:
                     prog, _ = parse_file(mpath, file)
                 except NovaError as e:
@@ -180,6 +222,7 @@ def load(path, src=None, parse_root=None):
                     imp.target = None
                     continue
                 mod = Module(name, file, os.path.abspath(mpath), prog)
+                mod.pkg = mpkg
                 by_path[mod.path] = mod
                 mm.modules[name] = mod
                 order.append(mod)
@@ -207,7 +250,7 @@ def load(path, src=None, parse_root=None):
         for short in m.decls:
             count[short] = count.get(short, 0) + 1
     for m in order[1:]:
-        tag = m.name.replace(".", "_")
+        tag = re.sub(r"\W", "_", m.name)
         for short, ds in m.decls.items():
             internal = short
             if short in taken or count[short] > 1 or short in ALWAYS_LOCAL:

@@ -68,7 +68,7 @@ python3 tests/run_tests.py            # run the compiler's own test suite
 
 On Windows, run the compiler as `python nova run hello.nv`.
 
-## Projects and formatting
+## Projects, packages and formatting
 
 `nova new` starts a project: a folder with a `nova.toml`, a `main.nv`, a module and a test file.
 Inside the folder, commands need no file name.
@@ -94,6 +94,42 @@ main = "main.nv"          # a library has no main
 
 [dependencies]
 ```
+
+### Packages
+
+Packages are Nova libraries fetched with git, the way Go modules work: any GitHub (or other git)
+repository with a `lib.nv` and version tags like `v1.2.0` is a package, and there is no
+registry server.
+
+```sh
+nova add github.com/someone/nova-json        # the newest version; nova add ...@1.2 for 1.2.x
+nova add ../my-utils --path                   # a folder on this computer
+nova deps                                     # the project's packages, and theirs
+nova update                                   # newest allowed versions (nova update json: just one)
+nova remove json
+```
+
+```toml
+[dependencies]
+json  = { git = "github.com/someone/nova-json", version = "1.2.0" }   # 1.2.0 up to, not including, 2.0.0
+edge  = { git = "github.com/someone/edge", branch = "main" }
+utils = { path = "../my-utils" }
+```
+
+```kotlin
+import json.*                   // the package's lib.nv
+import json.util.escape         // the package's util.nv (or util/escape.nv)
+```
+
+Versions follow Cargo's rules: `1.2.0` accepts newer compatible versions (below 2.0.0), `0.3`
+accepts 0.3.x, and `=1.2.0` only that one. Two packages may need different major versions of a
+third; both are used. `nova.lock` records the exact commit of every package, so every build
+uses the same code (commit it with your project); `nova run`/`build` download what's missing,
+and everything is cached in `~/.cache/nova/packages`, so builds work offline after that. To
+publish a package, push a repository with `nova.toml` (made by `nova new mylib --lib`) and
+`lib.nv`, and tag a version: `git tag v1.0.0 && git push --tags`.
+
+### Formatting
 
 `nova fmt` puts code in one standard layout: 4-space indentation, spaces around operators and
 after commas, `{ }` spacing, one blank line between top-level declarations, no trailing
