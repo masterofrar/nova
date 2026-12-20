@@ -657,6 +657,115 @@ pub fn parse_spki(der: &[u8]) -> R<AnyPub> {
     Err("this public key type isn't supported (RSA and P-256 are)".into())
 }
 
+// ---------------------------------------------------------------- PKCS#12
+
+const OID_DATA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+const OID_CERT_BAG: &[u8] = &[0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03];
+const OID_SHROUDED_KEY_BAG: &[u8] = &[0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02];
+const OID_X509: &[u8] = &[0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01];
+const OID_LOCAL_KEY_ID: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x15];
+const OID_PBES2: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d];
+const OID_PBKDF2: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
+const OID_HMAC_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09];
+const OID_AES256_CBC: &[u8] = &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
+const OID_SHA256: &[u8] = &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
+fn aes256_cbc(key: &[u8], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    let aes = crate::stdcrypto::Aes::new(key).expect("AES-256 key");
+    let pad = 16 - plain.len() % 16;
+    let mut data = plain.to_vec();
+    data.extend(std::iter::repeat(pad as u8).take(pad));
+    let mut prev = *iv;
+    for chunk in data.chunks_mut(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 { block[i] = chunk[i] ^ prev[i]; }
+        aes.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+        prev = block;
+    }
+    data
+}
+
+/// RFC 7292 appendix B: the key-derivation function PKCS#12 uses for its integrity MAC.
+fn pkcs12_kdf(password: &str, salt: &[u8], id: u8, iterations: usize, n: usize) -> Vec<u8> {
+    let (u, v) = (32usize, 64usize);
+    let mut pw: Vec<u8> = password.encode_utf16().flat_map(|c| c.to_be_bytes()).collect();
+    pw.extend_from_slice(&[0, 0]);
+    let fill = |x: &[u8]| -> Vec<u8> { if x.is_empty() { vec![] } else { (0..v * ((x.len() + v - 1) / v)).map(|i| x[i % x.len()]).collect() } };
+    let mut i_buf = fill(salt);
+    i_buf.extend(fill(&pw));
+    let mut out = Vec::new();
+    while out.len() < n {
+        let mut h = Sha256::new();
+        h.update(&vec![id; v]);
+        h.update(&i_buf);
+        let mut a = h.finish();
+        for _ in 1..iterations { a = Sha256::hash(&a); }
+        let b: Vec<u8> = (0..v).map(|k| a[k % u]).collect();
+        for block in i_buf.chunks_mut(v) {
+            let mut carry = 1u16;
+            for k in (0..v).rev() {
+                let s = block[k] as u16 + b[k] as u16 + carry;
+                block[k] = s as u8;
+                carry = s >> 8;
+            }
+        }
+        out.extend_from_slice(&a);
+    }
+    out.truncate(n);
+    out
+}
+
+fn content_info_data(content: &[u8]) -> Vec<u8> {
+    der::seq(&[OID_DATA.to_vec(), der::tlv(0xa0, &der::octets(content))])
+}
+
+/// A PKCS#12 (.pfx/.p12) archive holding a certificate chain and its private key, encrypted with
+/// AES-256-CBC (key from PBKDF2-HMAC-SHA256) and protected by an HMAC-SHA256 integrity check.
+pub fn pkcs12_from_pem(chain_pem: &str, key_pem: &str, password: &str) -> R<Vec<u8>> {
+    let certs = crate::stdtls::pem_blocks(chain_pem, "CERTIFICATE");
+    if certs.is_empty() { return Err("the certificate PEM has no -----BEGIN CERTIFICATE----- block".into()); }
+    let pkcs8 = match parse_private(key_pem)? { AnyPriv::Rsa(k) => k.to_pkcs8(), AnyPriv::Ec(k) => k.to_pkcs8() };
+    let key_id = Sha256::hash(&certs[0])[..20].to_vec();
+    let attrs = der::tlv(0x31, &der::seq(&[OID_LOCAL_KEY_ID.to_vec(), der::tlv(0x31, &der::octets(&key_id))]));
+    // the certificates, the first one marked as belonging to the key
+    let mut bags = Vec::new();
+    for (i, c) in certs.iter().enumerate() {
+        let cert_bag = der::seq(&[OID_X509.to_vec(), der::tlv(0xa0, &der::octets(c))]);
+        let mut bag = vec![OID_CERT_BAG.to_vec(), der::tlv(0xa0, &cert_bag)];
+        if i == 0 { bag.push(attrs.clone()); }
+        bags.push(der::seq(&bag));
+    }
+    let cert_contents = der::seq(&bags);
+    // the key, encrypted
+    let salt = random_bytes(16);
+    let iv: [u8; 16] = random_bytes(16).try_into().unwrap();
+    let iterations = 2048u32;
+    let k = crate::stdcrypto::pbkdf2::<Sha256>(password.as_bytes(), &salt, iterations, 32);
+    let params = der::seq(&[
+        der::seq(&[OID_PBKDF2.to_vec(), der::seq(&[der::octets(&salt), der::int(&Big::from_u64(iterations as u64)),
+                                                    der::seq(&[OID_HMAC_SHA256.to_vec(), der::null()])])]),
+        der::seq(&[OID_AES256_CBC.to_vec(), der::octets(&iv)]),
+    ]);
+    let epki = der::seq(&[der::seq(&[OID_PBES2.to_vec(), params]), der::octets(&aes256_cbc(&k, &iv, &pkcs8))]);
+    let key_contents = der::seq(&[der::seq(&[OID_SHROUDED_KEY_BAG.to_vec(), der::tlv(0xa0, &epki), attrs])]);
+    let auth_safe = der::seq(&[content_info_data(&cert_contents), content_info_data(&key_contents)]);
+    // integrity: HMAC-SHA256 over the contents, keyed by the PKCS#12 KDF
+    let mac_salt = random_bytes(16);
+    let mac_key = pkcs12_kdf(password, &mac_salt, 3, iterations as usize, 32);
+    let mac = Hmac::<Sha256>::mac(&mac_key, &auth_safe);
+    let mac_data = der::seq(&[der::seq(&[der::seq(&[OID_SHA256.to_vec(), der::null()]), der::octets(&mac)]),
+                              der::octets(&mac_salt), der::int(&Big::from_u64(iterations as u64))]);
+    Ok(der::seq(&[der::small(3), content_info_data(&auth_safe), mac_data]))
+}
+
+pub struct NPkcs12;
+impl NPkcs12 {
+    pub fn fromPem(certificates: Str, privateKey: Str, password: Str) -> Result<Vec<u8>, Str> {
+        pkcs12_from_pem(certificates.as_str(), privateKey.as_str(), password.as_str()).map_err(s)
+    }
+}
+
 // ---------------------------------------------------------------- Nova API
 
 #[derive(Clone)]

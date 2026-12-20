@@ -896,8 +896,11 @@ pub mod schannel {
     pub fn server_ctx(cert: &ServerCert, alpn: &[String]) -> Result<ServerCtx, String> {
         let (data, password) = match cert {
             ServerCert::Pkcs12 { data, password } => (data.clone(), password.clone()),
-            ServerCert::Pem { .. } => return Err("on Windows, a TLS server needs its certificate as PKCS#12 (.pfx): use TlsCertificate.fromPkcs12 \
-                                                 (make one with: openssl pkcs12 -export -in cert.pem -inkey key.pem -out cert.pfx)".into()),
+            ServerCert::Pem { chain, key } => {
+                // SChannel imports PKCS#12: wrap the PEM certificate and key in one, in memory
+                let pw = crate::stdcrypto::random_bytes(16).iter().map(|b| format!("{:02x}", b)).collect::<String>();
+                (crate::stdpk::pkcs12_from_pem(chain, key, &pw)?, pw)
+            }
         };
         let blob = CryptBlob { cb: data.len() as u32, pb: data.as_ptr() };
         let pw = wide(&password);

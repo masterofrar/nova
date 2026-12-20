@@ -139,3 +139,10 @@ class EcdsaPublicKey {
         fun fromBytes(bytes: ref List<UInt8>): Result<EcdsaPublicKey, String>
     }
 }
+
+// PKCS#12 (.pfx / .p12): a certificate chain and its private key in one password-protected file,
+// as Windows and Java keystores import them.
+@native("NPkcs12")
+object Pkcs12 {
+    fun fromPem(certificates: String, privateKey: String, password: String): Result<List<UInt8>, String>
+}

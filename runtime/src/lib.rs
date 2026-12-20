@@ -23,7 +23,7 @@ pub use stdcrypto::*;
 pub mod stdcurve;
 pub mod stdbig;
 pub mod stdpk;
-pub use stdpk::{NRsaPrivateKey, NRsaPublicKey, NEcdsaPrivateKey, NEcdsaPublicKey};
+pub use stdpk::{NRsaPrivateKey, NRsaPublicKey, NEcdsaPrivateKey, NEcdsaPublicKey, NPkcs12};
 pub mod stdcompress;
 pub mod stdtls;
 pub mod stdh2;

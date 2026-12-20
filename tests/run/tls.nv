@@ -78,6 +78,21 @@ fun main() {
     client.close()
     println(server.join())
 
+    // a server whose certificate comes as PEM text (on Windows it's converted to PKCS#12 for SChannel)
+    val pemCert = TlsCertificate.fromPem(CHAIN, KEY)!!
+    val lp = TlsListener.bind("127.0.0.1", 0, pemCert)!!
+    val sp = spawn {
+        val c = lp.accept()!!
+        val line = c.readLine() ?: ""
+        c.writeLine("pem: $line")!!
+        c.close()
+    }
+    val cp = TlsConnection.connect("localhost", lp.localPort, TlsOptions.create().trust(CERT))!!
+    cp.writeLine("ok")!!
+    println(cp.readLine())
+    cp.close()
+    sp.join()
+
     // a client that doesn't trust the certificate is refused
     val l2 = TlsListener.bind("127.0.0.1", 0, cert)!!
     val s2 = spawn { l2.accept() }
