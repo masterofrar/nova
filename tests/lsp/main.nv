@@ -1,0 +1,8 @@
+import shapes.*
+
+fun main() {
+    val p = Point(3, 4)
+    val total = p.dist2() + 1
+    println(total)
+    println(undefinedName)
+}

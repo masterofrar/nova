@@ -1,0 +1,7 @@
+// used by main.nv (the language server test)
+
+class Point(val x: Int, val y: Int) {
+    fun dist2(): Int = x * x + y * y
+}
+
+fun origin(): Point = Point(0, 0)

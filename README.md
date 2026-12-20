@@ -101,22 +101,20 @@ spaces. It keeps your comments, line breaks and string contents. Before writing 
 checks that the compiler would read the result exactly as before, so formatting can never
 change what a program does. Editors can pipe unsaved text through `nova fmt --stdin`.
 
-## VS Code
+## Editors
 
-The `editors/nova-lang-0.9.0.vsix` file adds Nova support to VS Code. It gives you:
+Nova comes with a language server, `nova lsp`, so editors get errors as you type, hover types,
+go to definition (across files), completion (also after a dot), signature help, find references,
+rename, an outline and formatting.
 
-- syntax colors and code shortcuts
-- errors underlined as you type
-- a value's type when you hover over it
-- jumping to definitions with Ctrl+click
-- an outline of your file
-- completion for the standard library (type `Fs.`, `Json.` or `server.` to see its members)
-- a ▶ Run button, plus **Nova: Run Tests in This File** and **Nova: Run Benchmarks in This File**
+**VS Code:** install `editors/nova-lang-0.9.0.vsix` (Extensions view → `...` menu →
+**Install from VSIX...**), then open the Nova folder or your project with **File → Open Folder**.
+It adds Run (▶ / Ctrl+F5), Build, Test, New Project and Format Document. See
+`editors/vscode/README.md`; rebuild the file with `python3 tools/package_vscode.py`.
 
-To install it, open the Extensions view in VS Code, click the `...` menu, choose
-**Install from VSIX...** and pick the file. Then open the Nova folder with **File → Open Folder**.
-See `editors/vscode/README.md` for details. To rebuild the file after changing the extension,
-run `python3 tools/package_vscode.py`.
+**Neovim, Helix, Zed, Sublime Text, Emacs, JetBrains IDEs and other editors:** point the editor's
+LSP support at `python3 /path/to/nova/nova lsp` for `.nv` files. `docs/editors.md` has the
+settings for each.
 
 ## Language tour
 

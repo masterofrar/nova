@@ -1,7 +1,7 @@
 {
   "name": "nova-lang",
   "displayName": "Nova Language",
-  "description": "Nova language support: syntax highlighting, errors as you type, hover types, go to definition, outline, snippets, and Run/Build commands.",
+  "description": "Nova language support: errors as you type, hover, go to definition, completion, signature help, find references, rename, outline, formatting, snippets, and Run/Build/Test commands. Powered by the Nova language server (nova lsp).",
   "version": "0.9.0",
   "publisher": "nova",
   "license": "MIT",
@@ -83,6 +83,14 @@
       {
         "command": "nova.bench",
         "title": "Nova: Run Benchmarks in This File"
+      },
+      {
+        "command": "nova.newProject",
+        "title": "Nova: New Project"
+      },
+      {
+        "command": "nova.restartServer",
+        "title": "Nova: Restart Language Server"
       }
     ],
     "menus": {
@@ -141,8 +149,15 @@
         "nova.checkWhileTyping": {
           "type": "boolean",
           "default": true,
-          "description": "Show errors while you type (otherwise only when you save)."
+          "description": "Show errors while you type (otherwise when you open or save a file)."
         }
+      }
+    },
+    "configurationDefaults": {
+      "[nova]": {
+        "editor.defaultFormatter": "nova.nova-lang",
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
       }
     }
   }

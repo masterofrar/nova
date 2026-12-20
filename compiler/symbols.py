@@ -29,7 +29,7 @@ def class_sig(info):
 def loc_of(x):
     if x is None or str(getattr(x, "file", "")).startswith("<"):
         return None
-    return {"line": x.line, "col": x.col}
+    return {"line": x.line, "col": x.col, "file": x.file}
 
 
 def collect(checker):
@@ -39,7 +39,7 @@ def collect(checker):
         if loc is None:
             return
         out.append({"line": loc.line, "col": loc.col, "len": max(length, 1), "hover": text,
-                    "def": loc_of(defloc)})
+                    "def": loc_of(defloc), "file": loc.file})
 
     def visit(n):
         if isinstance(n, A.Name):
@@ -108,7 +108,8 @@ def outline(checker):
         if d.loc.file.startswith("<"):
             continue
         if isinstance(d, A.FunDecl):
-            items.append({"name": d.name, "kind": "function", "line": d.loc.line, "col": d.loc.col, "children": []})
+            items.append({"name": d.name, "kind": "function", "line": d.loc.line, "col": d.loc.col, "children": [],
+                          "file": d.loc.file})
         elif isinstance(d, A.ClassDecl):
             kids = []
             for m in d.members:
@@ -120,11 +121,14 @@ def outline(checker):
                 if p.prop:
                     kids.append({"name": p.name, "kind": "property", "line": p.loc.line, "col": p.loc.col})
             items.append({"name": d.name, "kind": "interface" if d.kind == "interface" else "class",
-                          "line": d.loc.line, "col": d.loc.col, "children": kids})
+                          "line": d.loc.line, "col": d.loc.col, "children": kids, "file": d.loc.file})
         elif isinstance(d, A.EnumDecl):
-            items.append({"name": d.name, "kind": "enum", "line": d.loc.line, "col": d.loc.col, "children": []})
+            items.append({"name": d.name, "kind": "enum", "line": d.loc.line, "col": d.loc.col, "children": [],
+                          "file": d.loc.file})
         elif isinstance(d, A.UnionDecl):
-            items.append({"name": d.name, "kind": "union", "line": d.loc.line, "col": d.loc.col, "children": []})
+            items.append({"name": d.name, "kind": "union", "line": d.loc.line, "col": d.loc.col, "children": [],
+                          "file": d.loc.file})
         elif isinstance(d, A.TopVal):
-            items.append({"name": d.decl.name, "kind": "constant", "line": d.loc.line, "col": d.loc.col, "children": []})
+            items.append({"name": d.decl.name, "kind": "constant", "line": d.loc.line, "col": d.loc.col, "children": [],
+                          "file": d.loc.file})
     return items

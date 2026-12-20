@@ -38,6 +38,7 @@ usage:
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
   nova fmt [files or folders] [--check]
                                    format .nv files (--check: only list the ones that need it)
+  nova lsp                         the language server, for editors (LSP over stdin/stdout)
   nova targets                     list the CPU / OS targets and what this machine can build
   nova version
 
@@ -520,6 +521,9 @@ def main(argv=None):
         return new_command(argv)
     if cmd == "fmt":
         return fmt_command(argv)
+    if cmd == "lsp":
+        from .lsp import main as lsp_main
+        return lsp_main()
     tgt, explicit_target = take_target(argv)
     if cmd in ("run", "build", "test", "bench", "check", "expand", "emit-rust") and \
             not (argv and (argv[0].endswith(".nv") or os.path.isfile(argv[0]))):

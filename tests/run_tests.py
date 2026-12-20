@@ -177,6 +177,27 @@ def main():
         else:
             failed.append("fmt/repo")
             print(f"  FAIL  fmt/repo: run `nova fmt` on these:\n{r.stdout}{r.stderr}")
+    # `nova lsp`: the language server answers like an editor expects (tests/lsp_client.py)
+    if not TARGET and (flt == "" or flt in "lsp"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "lsp_client.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+        if r.returncode == 0:
+            passed += 1
+            print("  ok    lsp (language server: errors, hover, definition, completion, rename, formatting)")
+        else:
+            failed.append("lsp")
+            print("  FAIL  lsp\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
+    # the VS Code extension, with a stand-in for VS Code, against the real server (needs Node.js)
+    node = shutil.which("node")
+    if node and not TARGET and (flt == "" or flt in "vscode"):
+        r = subprocess.run([node, os.path.join(HERE, "vscode_smoke.js")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+        if r.returncode == 0:
+            passed += 1
+            print("  ok    vscode (the extension talks to the language server)")
+        else:
+            failed.append("vscode")
+            print("  FAIL  vscode\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # `nova new`: a new program runs and its tests pass; so do a new library's
     if not TARGET and (flt == "" or flt in "project/new"):
         with tempfile.TemporaryDirectory() as tmp:

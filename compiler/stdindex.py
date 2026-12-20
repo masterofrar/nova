@@ -1,18 +1,15 @@
-#!/usr/bin/env python3
-"""Write editors/vscode/stdlib.json: the standard library's types and members, for editor completion.
+"""An index of the standard library (types, members, functions) for editor completion and hover.
 
-Run it after changing stdlib/*.nv (tools/package_vscode.py runs it for you)."""
+Used by the language server (`nova lsp`)."""
 import glob
-import json
 import os
 import re
-import sys
+
+from . import ast as A
+from .lexer import tokenize
+from .parser import Parser
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-from compiler import ast as A                     # noqa: E402
-from compiler.parser import Parser                # noqa: E402
-from compiler.lexer import tokenize               # noqa: E402
 
 
 def ty(t):
@@ -55,9 +52,10 @@ def members(ms):
     return inst, static
 
 
-def main():
+def build_index(root=ROOT):
+    """The standard library's types, functions and extension members, read from stdlib/*.nv."""
     types, funs, exts = {}, [], []
-    for path in sorted(glob.glob(os.path.join(ROOT, "stdlib", "*.nv"))):
+    for path in sorted(glob.glob(os.path.join(root, "stdlib", "*.nv"))):
         src = open(path, encoding="utf-8").read()
         name = os.path.basename(path)
         prog = Parser(tokenize(src, name)).parse_program()
@@ -84,11 +82,4 @@ def main():
                     exts.append({"receiver": ty(d.receiver), "name": d.name, "kind": kind, "sig": sig})
                 else:
                     funs.append({"name": d.name, "sig": fun_sig(d)})
-    out = os.path.join(ROOT, "editors", "vscode", "stdlib.json")
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump({"types": types, "functions": funs, "extensions": exts}, f, indent=1, ensure_ascii=False)
-    print(f"wrote {out}: {len(types)} types, {len(funs)} functions, {len(exts)} extensions")
-
-
-if __name__ == "__main__":
-    main()
+    return {"types": types, "functions": funs, "extensions": exts}

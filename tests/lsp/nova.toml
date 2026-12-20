@@ -1,0 +1,4 @@
+[package]
+name = "lsp-sample"
+version = "0.1.0"
+main = "main.nv"
