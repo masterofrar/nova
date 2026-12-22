@@ -645,7 +645,7 @@ impl NHttpServer {
     fn start_h3(&self, port: i64, cert: &ServerCert, host: &str) -> Result<(), Str> {
         let id = match cert {
             ServerCert::Pem { chain, key } => crate::stdquic::ServerIdentity::from_pem(chain, key).map_err(|e| s(format!("HTTP/3: {}", e)))?,
-            ServerCert::Pkcs12 { .. } => return Err(s("HTTP/3 needs the certificate as PEM (TlsCertificate.fromPem or fromFiles)")),
+            ServerCert::Pkcs12 { data, password } => crate::stdquic::ServerIdentity::from_pkcs12(data, password).map_err(|e| s(format!("HTTP/3: {}", e)))?,
         };
         let sock = std::net::UdpSocket::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, port, e)))?;
         let me = self.clone();

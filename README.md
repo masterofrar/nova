@@ -1652,10 +1652,9 @@ Standard library limits:
   HTTP/1.1 connections.
 - HTTP/3 runs on Nova's own QUIC and TLS 1.3, client and server, and is off by default:
   `server.setHttp3(true)` serves it on the HTTPS port number over UDP (and advertises it with
-  `Alt-Svc`); `Http.setHttp3(true)` makes the client try it first and fall back to HTTP/2 or
+  `Alt-Svc`), with a PEM or .p12 certificate; `Http.setHttp3(true)` makes the client try it first and fall back to HTTP/2 or
   HTTP/1.1 when a server doesn't answer over UDP. Certificates are checked by the system's
-  verifier, as for HTTPS. Not supported yet: 0-RTT, connection migration, server push, and
-  PKCS#12 certificates for the HTTP/3 server (use PEM).
+  verifier, as for HTTPS. Not supported yet: 0-RTT, connection migration and server push.
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a

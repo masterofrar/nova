@@ -29,6 +29,7 @@ pub mod stdtls;
 pub mod stdtls13;
 pub mod stdquic;
 pub mod stdh3;
+pub mod stdpkcs12;
 pub mod stdh2;
 pub mod stdtz;
 pub use stdtz::*;

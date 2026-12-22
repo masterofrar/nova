@@ -50,6 +50,8 @@ u2ZjO42VQf4BJC0MmlwFB8q0BkShRANCAASagvNyQgwJ/pz8k3pVsks3LylfkAvG
 -----END PRIVATE KEY-----
 """
 
+val P12 = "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"
+
 fun main() {
     val cert = TlsCertificate.fromPem(CHAIN, KEY)!!
     val server = HttpServer()
@@ -67,6 +69,14 @@ fun main() {
     println("HTTP/${big.header("x-nova-http-version")} ${big.status} ${big.body}")
     val missing = Http.get("https://localhost:$port/nope")!!
     println("HTTP/${missing.header("x-nova-http-version")} ${missing.status}")
+    val p12 = TlsCertificate.fromPkcs12(ref Base64.decodeBytes(P12)!!, "nova")!!
+    val server2 = HttpServer()
+    server2.get("/p") { req -> HttpResponse.text("from a .p12 certificate") }
+    server2.setHttp3(true)
+    val port2 = server2.startTls(0, p12)!!
+    val q = Http.get("https://localhost:$port2/p")!!
+    println("HTTP/${q.header("x-nova-http-version")} ${q.body}")
+    server2.stop()
     Http.setHttp3(false)
     val t = Http.get("https://localhost:$port/hi")!!
     println("HTTP/${t.header("x-nova-http-version")} alt-svc ${t.header("alt-svc") == "h3=\":$port\"; ma=86400"}")

@@ -310,3 +310,10 @@ fn fuzz_quic_and_http3() {
         let _ = crate::stdh3::decode_fields(b);
     });
 }
+
+#[test]
+fn fuzz_pkcs12() {
+    let seeds = vec![include_bytes!("../testdata/p12_aes.p12").to_vec(), include_bytes!("../testdata/p12_legacy.p12").to_vec(),
+                     include_bytes!("../testdata/p12_3des.p12").to_vec(), include_bytes!("../testdata/p12_nomac.p12").to_vec()];
+    fuzz("pkcs12", &seeds, |b| { let _ = crate::stdpkcs12::parse(b, "nova"); });
+}

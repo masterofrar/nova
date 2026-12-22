@@ -261,6 +261,16 @@ impl SignKey {
 pub struct ServerIdentity { pub chain: Vec<Vec<u8>>, pub key: SignKey }
 
 impl ServerIdentity {
+    /// From a .p12 / .pfx file (as `TlsCertificate.fromPkcs12` takes it).
+    pub fn from_pkcs12(data: &[u8], password: &str) -> R<ServerIdentity> {
+        let (chain, key) = crate::stdpkcs12::parse(data, password)?;
+        let key = match crate::stdpk::parse_pkcs8(&key)? {
+            crate::stdpk::AnyPriv::Rsa(k) => SignKey::Rsa(k),
+            crate::stdpk::AnyPriv::Ec(k) => SignKey::Ec(k),
+        };
+        Ok(ServerIdentity { chain, key })
+    }
+
     pub fn from_pem(chain_pem: &str, key_pem: &str) -> R<ServerIdentity> {
         let chain = crate::stdtls::pem_blocks(chain_pem, "CERTIFICATE");
         if chain.is_empty() { return Err("the certificate PEM has no CERTIFICATE block".into()); }
