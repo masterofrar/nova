@@ -418,7 +418,8 @@ impl NRegex {
     fn at(&self, t: &Arc<Vec<char>>, from: usize, full: bool) -> Option<NRegexMatch> {
         if let Ok(r) = with_stack_guard(256 * 1024, || self.at_inner(t, from, full)) { return r; }
         let cap: usize = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 128 << 20 };
-        let size = t.len().saturating_mul(4096).clamp(16 << 20, cap);
+        // depth grows with the text and with the pattern's length (one step per item)
+        let size = (t.len() + self.1.as_str().len()).saturating_mul(8192).clamp(16 << 20, cap);
         let r = std::thread::scope(|sc| {
             let h = std::thread::Builder::new().name("regex".into()).stack_size(size)
                 .spawn_scoped(sc, || with_stack_guard(size - (2 << 20), || self.at_inner(t, from, full)))

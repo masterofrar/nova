@@ -65,6 +65,30 @@ jobs:
           exe=simd; [ -f simd.exe ] && exe=simd.exe
           ./"$exe" > simd.txt
           diff --strip-trailing-cr tests/run/platform_simd.out simd.txt
+      - name: Installer (macOS / Linux) puts a working nova on the PATH
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          NOVA_SOURCE: ${{ github.workspace }}
+          NOVA_HOME: ${{ runner.temp }}/nova-home
+        run: |
+          sh install.sh --no-warmup --no-vscode
+          "$NOVA_HOME/bin/nova" run examples/hello.nv
+          sh install.sh --uninstall
+          test ! -e "$NOVA_HOME"
+      - name: Installer (Windows) puts a working nova on the PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NOVA_SOURCE: ${{ github.workspace }}
+          NOVA_HOME: ${{ runner.temp }}\nova-home
+        run: |
+          ./install.ps1 -NoWarmup -NoVSCode
+          & "$env:NOVA_HOME\bin\nova.cmd" run examples/hello.nv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ([Environment]::GetEnvironmentVariable("Path", "User") -split ";" -contains "$env:NOVA_HOME\bin")) { throw "not on PATH" }
+          ./install.ps1 -Uninstall
+          if (Test-Path $env:NOVA_HOME) { throw "not removed" }
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
