@@ -1,0 +1,51 @@
+// const fun with lists: built at compile time, so the program holds the finished list
+
+const fun primesBelow(n: Int): List<Int> {
+    val out = mutableListOf<Int>()
+    for (i in 2 until n) {
+        var prime = true
+        for (p in out) {
+            if (p * p > i) {
+                break
+            }
+            if (i % p == 0) {
+                prime = false
+                break
+            }
+        }
+        if (prime) {
+            out.add(i)
+        }
+    }
+    return out
+}
+
+const fun squares(xs: List<Int>): List<Int> {
+    val r = mutableListOf<Int>()
+    for (x in xs) {
+        r.add(x * x)
+    }
+    return r
+}
+
+const fun table(): List<String> {
+    val names = listOf("a", "b", "c")
+    var t = mutableListOf<String>()
+    for (i in 0 until names.size) {
+        t.add("${names[i]}${i}")
+    }
+    t[0] = "first"
+    return t
+}
+
+const val PRIMES = primesBelow(40)
+const val SQ = squares(listOf(1, 2, 3))
+const val TOTAL = PRIMES.sum()
+
+fun main() {
+    println(PRIMES)
+    println(SQ)
+    println(TOTAL)
+    println(table().joinToString("-"))
+    println(primesBelow(10).size)
+}

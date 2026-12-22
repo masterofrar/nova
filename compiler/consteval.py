@@ -3,17 +3,27 @@
 A const fun is an ordinary function that the compiler can also run: when every argument of a call is a
 constant, the call is replaced by its result. It may use Int, Float, Bool, String and Char values,
 arithmetic, string templates, if/when, val/var, while and for loops over ranges and strings, and calls
-to other const funs. Errors while running (division by zero, Int overflow, too many steps) are
-compile errors at the call.
+to other const funs. Lists of those values work too (`listOf`, indexing, `size`, `add`, `+`, loops,
+`sum`, `joinToString` and similar); at compile time a list is a Python tuple, so it is a value
+that can't be changed behind a variable's back. Errors while running (division by zero, Int
+overflow, an index outside a list, too many steps) are compile errors at the call.
 """
 import decimal
 
 from . import ast as A
-from .types import INT, FLOAT, BOOL, STRING, CHAR, strip_ref
+from .types import INT, FLOAT, BOOL, STRING, CHAR, ListTy, strip_ref
 
 I64_MIN, I64_MAX = -(1 << 63), (1 << 63) - 1
 BUDGET = 5_000_000
 CONST_TYPES = (INT, FLOAT, BOOL, STRING, CHAR)
+
+
+def const_type(t):
+    """Can values of this type be computed at compile time? The five basic types, and Lists of them."""
+    t = strip_ref(t)
+    if t in CONST_TYPES:
+        return True
+    return type(t) is ListTy and const_type(t.elem)
 
 
 class NotConst(Exception):
@@ -57,6 +67,8 @@ class _Jump(Exception):
 
 def show(v):
     """Text of a value exactly as the Nova runtime prints it."""
+    if isinstance(v, tuple):
+        return "[" + ", ".join(show(x) for x in v) + "]"
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
@@ -106,6 +118,8 @@ class Interp:
         t = strip_ref(t)
         if t is FLOAT and isinstance(v, int) and not isinstance(v, bool):
             return float(v)
+        if isinstance(v, tuple) and type(t) is ListTy:
+            return tuple(self.as_ty(x, t.elem) for x in v)
         return v
 
     # ---------------------------------------------------------------- functions
@@ -161,6 +175,18 @@ class Interp:
         if isinstance(s, A.VarDecl):
             v = self.expr(s.init, env) if s.init is not None else None
             env[-1][s.name] = self.as_ty(v, getattr(s, "decl_ty", None) or getattr(s.init, "ty", None))
+            return None
+        if isinstance(s, A.Assign) and isinstance(s.target, A.Index) and isinstance(s.target.obj, A.Name):
+            scope = self.lookup(env, s.target.obj.name, s.loc)
+            if scope is None or not isinstance(scope[s.target.obj.name], tuple):
+                raise NotConst("a const fun can only change its own local lists", s.loc)
+            lst, i = scope[s.target.obj.name], self.expr(s.target.index, env)
+            if not 0 <= i < len(lst):
+                raise ConstFail(f"index {i} is outside the list (size {len(lst)})", s.loc)
+            v = self.expr(s.value, env)
+            if s.op != "=":
+                v = self.binop(s.op[:-1], lst[i], v, s.loc, getattr(s.target, "ty", None))
+            scope[s.target.obj.name] = lst[:i] + (v,) + lst[i + 1:]
             return None
         if isinstance(s, A.Assign):
             if not isinstance(s.target, A.Name):
@@ -229,7 +255,9 @@ class Interp:
         v = self.expr(it, env)
         if isinstance(v, str):
             return [Ch(c) for c in v]
-        raise NotConst("a const fun can loop over Int ranges and strings", it.loc)
+        if isinstance(v, tuple):
+            return list(v)
+        raise NotConst("a const fun can loop over Int ranges, strings and lists", it.loc)
 
     # ---------------------------------------------------------------- expressions
     def expr(self, e, env):
@@ -248,6 +276,8 @@ class Interp:
             return e.value
         if isinstance(e, A.CharLit):
             return Ch(e.value)
+        if isinstance(e, A.ListLit):
+            return tuple(self.expr(x, env) for x in e.items)
         if isinstance(e, A.Template):
             return "".join(p if isinstance(p, str) else show(self.expr(p, env)) for p in e.parts)
         if isinstance(e, A.Name):
@@ -306,7 +336,11 @@ class Interp:
                 if not 0 <= i < len(v):
                     raise ConstFail(f"index {i} is outside the string (length {len(v)})", e.loc)
                 return Ch(v[i])
-            raise NotConst("a const fun can only index strings", e.loc)
+            if isinstance(v, tuple):
+                if not 0 <= i < len(v):
+                    raise ConstFail(f"index {i} is outside the list (size {len(v)})", e.loc)
+                return v[i]
+            raise NotConst("a const fun can index strings and lists", e.loc)
         if isinstance(e, A.BlockExpr):
             return self.block(e.block, env, want_value=True)
         raise NotConst(f"a const fun can't use {describe(e)}", e.loc)
@@ -317,6 +351,11 @@ class Interp:
         return self.expr(b, env)
 
     def binop(self, op, a, b, loc, ty):
+        if op == "+" and isinstance(a, tuple):
+            return a + (b if isinstance(b, tuple) else (b,))
+        if op == "-" and isinstance(a, tuple):
+            drop = b if isinstance(b, tuple) else (b,)
+            return tuple(x for x in a if x not in drop)
         if op == "+" and (isinstance(a, str) or isinstance(b, str)):
             return show(a) + show(b)
         if op in ("==", "!="):
@@ -366,6 +405,8 @@ class Interp:
             args = [self.expr(a.value, env) for a in e.args]
             if is_const_fun(f):
                 return self.call(f, args, e.loc)
+            if c.name in ("listOf", "mutableListOf", "emptyList"):
+                return tuple(args)
             if c.name in ("minOf", "maxOf") and args:
                 return min(args) if c.name == "minOf" else max(args)
             if c.name == "abs" and len(args) == 1:
@@ -374,6 +415,30 @@ class Interp:
         if isinstance(c, A.Member):
             recv = self.expr(c.obj, env)
             args = [self.expr(a.value, env) for a in e.args]
+            if isinstance(recv, tuple) and c.name in ("add", "addAll", "removeAt", "removeLast", "clear", "sort", "reverse"):
+                # changing a list: only a local variable, which gets the changed copy
+                if not isinstance(c.obj, A.Name) or self.lookup(env, c.obj.name, e.loc) is None:
+                    raise NotConst("a const fun can only change its own local lists", e.loc)
+                scope = self.lookup(env, c.obj.name, e.loc)
+                lst = recv
+                if c.name == "add":
+                    lst = lst + (args[0],) if len(args) == 1 else lst[:args[0]] + (args[1],) + lst[args[0]:]
+                elif c.name == "addAll":
+                    lst = lst + tuple(args[0])
+                elif c.name in ("removeAt", "removeLast"):
+                    i = args[0] if args else len(lst) - 1
+                    if not 0 <= i < len(lst):
+                        raise ConstFail(f"index {i} is outside the list (size {len(lst)})", e.loc)
+                    scope[c.obj.name] = lst[:i] + lst[i + 1:]
+                    return lst[i]
+                elif c.name == "clear":
+                    lst = ()
+                elif c.name == "sort":
+                    lst = tuple(sorted(lst))
+                else:
+                    lst = lst[::-1]
+                scope[c.obj.name] = lst
+                return None if c.name != "add" else True
             return self.member(recv, c.name, args, e.loc, call=True)
         raise NotConst("a const fun can only call other const funs", e.loc)
 
@@ -390,6 +455,43 @@ class Interp:
                 "substring": lambda: self.substring(v, args, loc),
                 "toInt": lambda: self.to_int(v, loc), "toIntOrNull": lambda: self.to_int(v, loc, quiet=True),
             }
+            if name in fns:
+                return fns[name]()
+        elif isinstance(v, tuple):
+            def need(n):
+                if not v:
+                    raise ConstFail(f"{n}() of an empty list", loc)
+            if name in ("size", "count") and not args:
+                return len(v)
+            def join():
+                sep = args[0] if args else ", "
+                return sep.join(show(x) for x in v)
+            def first():
+                need("first")
+                return v[0]
+            def last():
+                need("last")
+                return v[-1]
+            def total():
+                if all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+                    return self.check_int(sum(v), loc, "sum")
+                return float(sum(v))
+            def sub():
+                a, b = args[0], args[1]
+                if not 0 <= a <= b <= len(v):
+                    raise ConstFail(f"subList({a}, {b}) is outside the list (size {len(v)})", loc)
+                return v[a:b]
+            fns = {"isEmpty": lambda: not v, "isNotEmpty": lambda: bool(v), "contains": lambda: args[0] in v,
+                   "indexOf": lambda: v.index(args[0]) if args[0] in v else -1, "first": first, "last": last,
+                   "sum": total, "max": lambda: (need("max"), max(v))[1], "min": lambda: (need("min"), min(v))[1],
+                   "maxOrNull": lambda: max(v) if v else None, "minOrNull": lambda: min(v) if v else None,
+                   "reversed": lambda: v[::-1], "sorted": lambda: tuple(sorted(v)),
+                   "sortedDescending": lambda: tuple(sorted(v, reverse=True)), "distinct": lambda: tuple(dict.fromkeys(v)),
+                   "joinToString": join, "toList": lambda: v, "toMutableList": lambda: v, "subList": sub,
+                   "take": lambda: v[:max(args[0], 0)], "drop": lambda: v[max(args[0], 0):], "toString": lambda: show(v),
+                   "getOrNull": lambda: v[args[0]] if 0 <= args[0] < len(v) else None, "lastIndex": lambda: len(v) - 1}
+            if name in ("size", "lastIndex", "indices") and not call:
+                return len(v) if name == "size" else (len(v) - 1 if name == "lastIndex" else range(len(v)))
             if name in fns:
                 return fns[name]()
         elif isinstance(v, Ch):
@@ -444,11 +546,11 @@ def describe(e):
 def validate(checker, f):
     """Report what a const fun uses that can't run at compile time."""
     for p in f.params:
-        if strip_ref(p.ty) not in CONST_TYPES:
-            checker.err(f"a const fun's parameters must be Int, Float, Bool, String or Char ('{p.name}' is {p.ty})",
-                        f.decl.loc)
-    if f.ret not in CONST_TYPES:
-        checker.err(f"a const fun must return Int, Float, Bool, String or Char (not {f.ret})", f.decl.loc)
+        if not const_type(p.ty):
+            checker.err(f"a const fun's parameters must be Int, Float, Bool, String, Char or Lists of them "
+                        f"('{p.name}' is {p.ty})", f.decl.loc)
+    if not const_type(f.ret):
+        checker.err(f"a const fun must return Int, Float, Bool, String, Char or a List of them (not {f.ret})", f.decl.loc)
     if f.owner is not None or f.receiver is not None or f.type_params:
         checker.err("const fun must be a plain top-level function (no class, receiver or type parameters)", f.decl.loc)
     bad = []
@@ -460,7 +562,7 @@ def validate(checker, f):
             for x in n:
                 walk(x)
             return
-        if isinstance(n, (A.Lambda, A.ListLit, A.ObjectExpr, A.Try, A.This, A.LocalFun, A.Destructure, A.Defer,
+        if isinstance(n, (A.Lambda, A.ObjectExpr, A.Try, A.This, A.LocalFun, A.Destructure, A.Defer,
                           A.UnsafeBlock, A.Index)) and not isinstance(n, A.Index):
             bad.append((n, describe(n)))
             return
@@ -468,7 +570,7 @@ def validate(checker, f):
             c = n.callee
             if isinstance(c, A.Name):
                 g = getattr(n, "fun", None) or checker.funs.get(c.name)
-                if not is_const_fun(g) and c.name not in ("minOf", "maxOf", "abs"):
+                if not is_const_fun(g) and c.name not in ("minOf", "maxOf", "abs", "listOf", "mutableListOf", "emptyList"):
                     bad.append((n, f"a call to '{c.name}', which isn't a const fun"))
         if isinstance(n, A.Node) or hasattr(n, "__dataclass_fields__"):
             for k in getattr(n, "__dataclass_fields__", {}):
@@ -479,7 +581,8 @@ def validate(checker, f):
     walk(f.decl.body)
     for n, what in bad[:3]:
         checker.err(f"a const fun can't use {what}", n.loc,
-                    hint="const funs use Int, Float, Bool, String and Char values, if/when, loops and other const funs")
+                    hint="const funs use Int, Float, Bool, String and Char values and lists of them, if/when, loops "
+                         "and other const funs")
 
 
 def literal(v, cg_helpers):
@@ -500,6 +603,13 @@ def literal(v, cg_helpers):
         return rust_char(v.c)
     if isinstance(v, str):
         return f"Str::new({rust_str(v)})"
+    if isinstance(v, tuple):
+        if not v:
+            return "Vec::new()"
+        items = [literal(x, cg_helpers) for x in v]
+        if any(i is None for i in items):
+            return None
+        return "vec![" + ", ".join(items) + "]"
     return None
 
 

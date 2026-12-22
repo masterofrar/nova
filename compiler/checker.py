@@ -3145,8 +3145,8 @@ class Checker:
             return
         if v.init is None or getattr(v, "decl_ty", None) is None:
             return
-        if v.decl_ty not in CE.CONST_TYPES:
-            self.err(f"a const val must be an Int, Float, Bool, String or Char (not {v.decl_ty})", v.loc)
+        if not CE.const_type(v.decl_ty):
+            self.err(f"a const val must be an Int, Float, Bool, String, Char or a List of them (not {v.decl_ty})", v.loc)
             return
         try:
             val = CE.Interp(self).expr(v.init, [{}])
