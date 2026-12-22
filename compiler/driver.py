@@ -41,6 +41,9 @@ usage:
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
   nova add github.com/user/repo[@version] [--name N] [--branch B]
                                    add a package to the project (nova add ../folder --path for a local one)
+  nova add <name>                  add a package listed in the package index
+  nova search <words>              search the package index
+  nova publish                     check that this library is ready to share, and print its index entry
   nova remove <name>               remove a package
   nova update [name...]            move packages to their newest allowed versions
   nova install                     download the packages nova.lock lists (run/build do this too)
@@ -720,6 +723,13 @@ def main(argv=None):
         return new_command(argv)
     if cmd == "fmt":
         return fmt_command(argv)
+    if cmd in ("search", "publish"):
+        from . import pkgindex
+        try:
+            return getattr(pkgindex, "cmd_" + cmd)(argv)
+        except NovaError as ex:
+            print(f"error: {ex.message}" + (f"\nhint: {ex.hint}" if ex.hint else ""), file=sys.stderr)
+            return 1
     if cmd in ("add", "remove", "update", "install", "deps"):
         from . import packages
         try:

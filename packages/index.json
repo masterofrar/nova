@@ -1,0 +1,4 @@
+{
+  "comment": "The Nova package index. To list a package, run `nova publish` in it and add the entry it prints, in alphabetical order, with a pull request.",
+  "packages": []
+}

@@ -437,6 +437,19 @@ def cmd_add(argv):
     version = None
     if "@" in src and not src.startswith("git@"):
         src, version = src.rsplit("@", 1)
+    if re.match(r"^[a-z][a-z0-9_]*$", src):
+        # a short name: look it up in the package index
+        from . import pkgindex
+        found = pkgindex.lookup(src)
+        if found is None:
+            import difflib
+            names = [p["name"] for p in pkgindex.load()]
+            hits = difflib.get_close_matches(src, names, n=5, cutoff=0.6) or [p["name"] for p in pkgindex.search([src])[:5]]
+            raise NovaError(f"there's no package named '{src}' in the index",
+                            hint=(f"did you mean: {', '.join(hits)}?" if hits
+                                  else "search with `nova search <words>`, or add it by address: nova add github.com/user/repo"))
+        opts.setdefault("name", src)
+        src = found
     url = git_url(src)
     if "branch" in opts:
         commit = remote_branch(url, opts["branch"])

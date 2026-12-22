@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The package manager, end to end, with local git repositories (no network needed).
 Run by tests/run_tests.py when git is installed."""
+import json
 import os
 import shutil
 import subprocess
@@ -127,6 +128,35 @@ def main():
         write(os.path.join(app, "main.nv"), 'import nothere.*\n\nfun main() {}\n')
         r = nova(["check"], app, env)
         expect("an import of an unknown package says how to add one", r.returncode != 0 and "nova add" in r.stderr,
+               r.stdout + r.stderr)
+
+        # the package index: search, add by name, publish
+        index = os.path.join(tmp, "index.json")
+        write(index, json.dumps({"packages": [
+            {"name": "textkit", "git": url(tk), "description": "Shouting and other text tools", "tags": ["text"]},
+            {"name": "mathkit", "git": "github.com/nobody/mathkit", "description": "Numbers", "tags": []}]}))
+        ienv = dict(env, NOVA_INDEX_URL=index)
+        r = nova(["search", "shout"], app, ienv)
+        expect("nova search finds a package", r.returncode == 0 and "textkit" in r.stdout and "mathkit" not in r.stdout,
+               r.stdout + r.stderr)
+        r = nova(["remove", "textkit"], app, ienv)
+        write(os.path.join(app, "main.nv"), 'import textkit.shout\n\nfun main() {\n    println(shout("named"))\n}\n')
+        r = nova(["add", "textkit@1"], app, ienv)
+        r2 = nova(["run"], app, ienv)
+        expect("nova add <name> uses the index", r.returncode == 0 and r2.stdout.strip() == "NAMED!",
+               r.stdout + r.stderr + r2.stdout + r2.stderr)
+        r = nova(["add", "textkt"], app, ienv)
+        expect("an unknown name suggests close ones", r.returncode != 0 and "textkit" in r.stderr, r.stdout + r.stderr)
+        # publish: textkit's nova.toml has no description yet
+        r = nova(["publish"], tk, ienv)
+        expect("nova publish lists what's missing", r.returncode != 0 and "description" in r.stdout, r.stdout + r.stderr)
+        write(os.path.join(tk, "nova.toml"), '[package]\nname = "textkit"\nversion = "2.1.0"\n'
+                                             'description = "Shouting and other text tools"\n')
+        git(["commit", "-qam", "2.1"], tk)
+        git(["tag", "v2.1.0"], tk)
+        git(["remote", "add", "origin", url(tk)], tk)
+        r = nova(["publish"], tk, ienv)
+        expect("nova publish prints the index entry", r.returncode == 0 and '"name": "textkit"' in r.stdout,
                r.stdout + r.stderr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
