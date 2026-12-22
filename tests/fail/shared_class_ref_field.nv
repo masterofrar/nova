@@ -1,0 +1,4 @@
+// expect: a shared class is used from many threads, so property 'l'
+ref class Local(var n: Int)
+shared class Holder(val l: Local)
+fun main() { }

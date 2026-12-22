@@ -1,0 +1,4 @@
+// expect: a ref class can't extend a class
+open class Base
+ref class A : Base()
+fun main() { }

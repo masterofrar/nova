@@ -1,0 +1,37 @@
+shared class Account(val owner: String, var balance: Int) {
+    val log: MutableList<String> = mutableListOf()
+
+    fun deposit(amount: Int) {
+        balance = balance + amount
+        log.add("+$amount")
+    }
+
+    fun withdraw(amount: Int): Boolean {
+        if (balance < amount) return false
+        balance -= amount
+        return true
+    }
+
+    fun transferTo(other: Account, amount: Int) {
+        if (withdraw(amount)) other.deposit(amount)
+    }
+}
+
+ref class Local(var n: Int)
+
+fun main() {
+    val acct = Account("ana", 0)
+    val workers = (0 until 8).map { i ->
+        spawn {
+            for (k in 0 until 1000) acct.deposit(1)
+        }
+    }
+    for (w in workers) w.join()
+    println(acct.balance)
+    println(acct.log.size)
+    val b = Account("bo", 0)
+    acct.transferTo(b, 500)
+    println("${acct.balance} ${b.balance}")
+    println(acct.withdraw(100000))
+    println(b)
+}

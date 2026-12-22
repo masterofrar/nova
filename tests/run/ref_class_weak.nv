@@ -1,0 +1,29 @@
+ref class Node(val name: String) {
+    weak var parent: Node? = null
+    val children: MutableList<Node> = mutableListOf()
+    var hits = 0
+
+    fun add(child: Node): Node {
+        children.add(child)
+        child.parent = this
+        return child
+    }
+}
+
+fun main() {
+    val root = Node("root")
+    val kid = root.add(Node("kid"))
+    println(kid.parent?.name)
+    kid.parent!!.hits += 2
+    println(root.hits)
+    var orphan = Node("o")
+    run {
+        val tmp = Node("tmp")
+        orphan = tmp.add(Node("child"))
+        println(orphan.parent?.name)
+    }
+    println(orphan.parent?.name)
+    kid.parent = null
+    println(kid.parent == null)
+    println(kid)
+}

@@ -1,0 +1,7 @@
+// expect: weak properties belong in a ref or shared class
+ref class N(val x: Int)
+class P {
+    weak var n: N? = null
+}
+
+fun main() { }

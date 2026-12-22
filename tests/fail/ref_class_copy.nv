@@ -1,0 +1,6 @@
+// expect: object is shared by everyone who holds it, so it has no copy()
+ref class C(var n: Int)
+fun main() {
+    val c = C(1)
+    val d = c.copy()
+}

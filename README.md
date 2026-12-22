@@ -758,6 +758,50 @@ before the block's objects are destroyed; a panic skips `defer` but still runs `
 
 ### Sharing
 
+Classes are values: assigning one copies (or moves) it. When objects need identity, so that
+everyone holding one sees the same object (trees with parent links, graphs, caches, game
+entities), declare the class `ref class` (one thread) or `shared class` (many threads):
+
+```kotlin
+ref class Node(val name: String) {
+    weak var parent: Node? = null           // doesn't keep the parent alive (no cycle)
+    val children: MutableList<Node> = mutableListOf()
+
+    fun add(child: Node): Node {
+        children.add(child)
+        child.parent = this                 // `this` is a handle to the same object
+        return child
+    }
+}
+
+shared class Account(val owner: String, var balance: Int) {
+    fun deposit(amount: Int) { balance += amount }      // methods run one at a time
+}
+
+fun main() {
+    val root = Node("root")
+    val kid = root.add(Node("kid"))
+    println(kid.parent?.name)               // root
+    val acct = Account("ana", 0)
+    val jobs = (1..4).map { spawn { repeat(1000) { acct.deposit(1) } } }
+    jobs.forEach { it.join() }
+    println(acct.balance)                   // 4000
+}
+```
+
+- Copying a ref/shared object's variable shares the object; `==` compares identity.
+- Properties change through any handle, even a `val` one; methods don't need `mut`.
+- Each property read is a short borrow. Changing a property while the same property is in
+  use (adding to a list property from inside a loop over it) stops the program with a clear
+  error, like Kotlin's ConcurrentModificationException.
+- A `ref class` object stays on one thread; Nova rejects it in `spawn`, `async`, channels and
+  `shared class` properties. A `shared class` method holds the object's lock while it runs, so
+  its methods are atomic; one method may call another. Two threads locking two objects in
+  opposite orders can still deadlock, as in Java.
+- `weak var p: Node? = null` breaks cycles: it reads as `null` once the object is gone.
+- In this version ref/shared classes can implement interfaces but not extend classes, and
+  `@Reflect`, `@derive` and `deinit` aren't supported on them.
+
 | Need | Nova type | Notes |
 |---|---|---|
 | several owners, one thread | `Rc<T>` | `rc.read { it.x }`, `rc.update { it.x = 1 }`, `get()`, `set()`, `refCount()` |

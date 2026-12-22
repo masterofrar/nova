@@ -1,0 +1,7 @@
+// expect: it is a ref class object
+ref class Local(var n: Int)
+fun main() {
+    val l = Local(1)
+    val t = spawn { l.n += 1 }
+    t.join()
+}

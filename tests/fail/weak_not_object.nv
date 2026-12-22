@@ -1,0 +1,6 @@
+// expect: a weak property holds a nullable object
+ref class N(val x: Int) {
+    weak var other: Int? = null
+}
+
+fun main() { }

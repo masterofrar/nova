@@ -310,9 +310,23 @@ def is_copy(t):
     return False
 
 
+def is_ref_class(info):
+    """`ref class` (one thread) and `shared class` (thread-safe): objects with identity, shared by handle."""
+    return info is not None and ("ref" in info.modifiers or "shared" in info.modifiers)
+
+
+def is_ref_obj(t):
+    t = strip_ref(t)
+    if isinstance(t, NullableTy):
+        t = strip_ref(t.inner)
+    return isinstance(t, ClassTy) and is_ref_class(t.info)
+
+
 def is_cheap(t):
     """Types that are copied (cloned) implicitly on read, so they never 'move'."""
     t = strip_ref(t)
+    if isinstance(t, ClassTy) and is_ref_class(t.info):
+        return True     # a handle: copying it shares the object
     if is_copy(t) or t is STRING or t is RANGE or t is ATOMIC or t is ABOOL or t is ANY:
         return True
     if isinstance(t, ConcTy) and t.kind in ("Shared", "Channel", "Rc", "Weak", "SharedRw"):

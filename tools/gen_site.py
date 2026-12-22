@@ -32,7 +32,7 @@ private protected internal public if else when while for in is as return break c
 throw try catch finally import package this super null true false where by get set init
 constructor companion inline const async await spawn unsafe mut ref out typealias annotation
 extern macro yield suspend lateinit operator infix vararg reified crossinline noinline
-defer match""".split())
+defer match shared weak""".split())
 TYPES = set("""Int Int8 Int16 Int32 Int64 UInt UInt8 UInt16 UInt32 UInt64 Float Float32 Float64
 Bool Char String Unit Nothing Any List Map Set Array Task Result Option Rc Arc Box Mutex
 Channel Flow Sequence Slice""".split())

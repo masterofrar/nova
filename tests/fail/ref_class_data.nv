@@ -1,0 +1,3 @@
+// expect: a ref class can't also be data
+data ref class B(val x: Int)
+fun main() { }

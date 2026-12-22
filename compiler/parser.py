@@ -187,6 +187,14 @@ class Parser:
                 self.next()
                 mods.add("value")
                 continue
+            if (t.is_kw("ref") or (t.kind == "IDENT" and t.value == "shared")) and self.peek(1).is_kw("class"):
+                self.next()
+                mods.add("ref" if t.is_kw("ref") else "shared")     # `ref class` / `shared class`: objects with identity
+                continue
+            if t.kind == "IDENT" and t.value == "weak" and (self.peek(1).is_kw("var") or self.peek(1).is_kw("val")):
+                self.next()
+                mods.add("weak")
+                continue
             if t.kind == "IDENT" and t.value in ("expect", "actual") and self.peek(1).is_kw("fun"):
                 self.next()
                 mods.add(t.value)
@@ -229,8 +237,11 @@ class Parser:
                 if nxt.kind == "KEYWORD" and (nxt.value in MODIFIERS or nxt.value in ("fun", "class", "val", "var", "interface", "enum")):
                     mods.add(self.next().value)
                     continue
+                if nxt.is_kw("ref") and self.peek(2).is_kw("class"):
+                    mods.add(self.next().value)       # `private ref class`
+                    continue
                 if nxt.kind == "IDENT" and nxt.value in ("async", "operator", "infix", "consume", "inner", "unsafe",
-                                                          "const", "lateinit", "value"):
+                                                          "const", "lateinit", "value", "shared", "weak"):
                     mods.add(self.next().value)       # `open async fun`, `override operator fun`
                     continue
             break

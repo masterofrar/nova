@@ -33,7 +33,7 @@ KEYWORDS = [
     "false", "null", "is", "as", "this", "super", "init", "import", "private", "protected", "internal",
     "public", "ref", "mut", "operator", "async", "await", "companion", "until", "downTo", "step", "object",
     "value", "infix", "const", "constructor", "typealias", "consume", "unsafe", "extern", "defer", "deinit",
-    "lateinit", "inner", "out",
+    "lateinit", "inner", "out", "shared", "weak",
 ]
 BUILTINS = {
     "println": "fun println(value: Any)", "print": "fun print(value: Any)", "readLine": "fun readLine(): String?",

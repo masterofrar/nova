@@ -1,0 +1,73 @@
+interface Named {
+    fun label(): String
+}
+
+ref class Item(val name: String, var price: Int) : Named {
+    var tags: MutableList<String>? = null
+    var doubled: Int = 0
+        set(v) { field = v * 2 }
+    val expensive: Boolean
+        get() = price > 100
+
+    override fun label(): String = "#$name"
+
+    operator fun plus(other: Item): Item = Item("$name+${other.name}", price + other.price)
+
+    override fun toString(): String = "Item($name, $price)"
+
+    companion object {
+        fun free(name: String): Item = Item(name, 0)
+    }
+}
+
+ref class Cart {
+    val items: MutableList<Item> = mutableListOf()
+    var target = "b"
+
+    fun dropTarget() {
+        items.removeIf { it.name == target }
+    }
+
+    fun total(): Int = items.sumOf { it.price }
+}
+
+data class Order(val id: Int, val item: Item)
+
+fun <T> same(x: T): T = x
+
+fun main() {
+    val a = Item("a", 50)
+    val b = Item("b", 150)
+    val cart = Cart()
+    cart.items.add(a)
+    cart.items.add(b)
+    cart.items.add(Item.free("c"))
+    println(cart.total())
+    cart.dropTarget()
+    println(cart.items)
+    println(cart.items.contains(a))
+    println(cart.items.indexOf(a))
+    val ab = a + b
+    println(ab)
+    println("${a.name} ${a.name.length} ${a.expensive} ${b.expensive}")
+    a.doubled = 21
+    println(a.doubled)
+    a.tags = mutableListOf<String>()
+    a.tags?.add("x")
+    a.tags?.add("y")
+    println(a.tags)
+    val o = Order(1, a)
+    o.item.price = 60
+    println(a.price)
+    val n: Named = a
+    println(n.label())
+    when (n) {
+        is Item -> println("item ${n.price}")
+        else -> println("other")
+    }
+    println(same(a) == a)
+    val sorted = listOf(b, a).sortedBy { it.price }
+    println(sorted)
+    val byName = cart.items.associateBy { it.name }
+    println(byName["a"]?.price)
+}

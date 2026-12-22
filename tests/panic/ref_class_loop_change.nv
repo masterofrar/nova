@@ -1,0 +1,13 @@
+// expect-runtime: an object's property is changed while the same property is in use
+ref class Cart {
+    val items: MutableList<Int> = mutableListOf(1, 2)
+}
+
+fun addOne(c: Cart) {
+    c.items.add(3)
+}
+
+fun main() {
+    val cart = Cart()
+    for (i in cart.items) addOne(cart)
+}

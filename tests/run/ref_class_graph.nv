@@ -1,0 +1,117 @@
+interface Shape {
+    fun area(): Float
+}
+
+ref class Node(val name: String) {
+    var parent: Node? = null
+    val children: MutableList<Node> = mutableListOf()
+    var visits = 0
+
+    init {
+        visits = 1
+    }
+
+    fun add(child: Node): Node {
+        children.add(child)
+        child.parent = this
+        return child
+    }
+
+    fun path(): String {
+        val p = parent
+        return if (p == null) name else p.path() + "/" + name
+    }
+
+    fun count(): Int {
+        var n = 1
+        for (c in children) n += c.count()
+        return n
+    }
+}
+
+ref class Box<T>(var item: T) {
+    fun swap(other: Box<T>) {
+        val t = item
+        item = other.item
+        other.item = t
+    }
+}
+
+ref class Square(var side: Float) : Shape {
+    override fun area(): Float = side * side
+}
+
+enum class State { IDLE, RUNNING, DONE }
+
+ref class Machine {
+    var state = State.IDLE
+    var log: MutableList<String> = mutableListOf()
+
+    fun step() {
+        when (state) {
+            State.IDLE -> state = State.RUNNING
+            State.RUNNING -> state = State.DONE
+            State.DONE -> log.add("already done")
+        }
+        log.add(state.toString())
+    }
+}
+
+ref class Link(val value: Int) {
+    var next: Link? = null
+}
+
+fun main() {
+    val root = Node("root")
+    val a = root.add(Node("a"))
+    val b = a.add(Node("b"))
+    println(b.path())
+    println(root.count())
+    println(b.parent?.name)
+    println(root.visits)
+
+    val all = listOf(root, a, b)
+    for (n in all) n.visits += 10
+    println(root.visits + a.visits + b.visits)
+
+    val x = Box(1)
+    val y = Box(2)
+    x.swap(y)
+    println("${x.item} ${y.item}")
+
+    val s: Shape = Square(3.0)
+    println(s.area())
+    val sq = Square(2.0)
+    val shapes = mutableListOf<Shape>(sq)
+    sq.side = 5.0
+    println(shapes[0].area())
+
+    val m = Machine()
+    m.step(); m.step(); m.step()
+    println(m.log)
+
+    var head: Link? = null
+    for (i in 1..4) {
+        val l = Link(i)
+        l.next = head
+        head = l
+    }
+    var cur = head
+    var sum = 0
+    while (cur != null) {
+        sum += cur.value
+        cur = cur.next
+    }
+    println(sum)
+
+    val seen = mutableMapOf<Node, Int>()
+    seen[a] = 1
+    seen[b] = 2
+    println(seen[a])
+    val counter = Box(0)
+    val inc = { counter.item += 1 }
+    inc(); inc()
+    println(counter.item)
+    println(root.children.size)
+    println(a)
+}

@@ -1717,6 +1717,10 @@ class Checker:
                 vis = next((v for v in ("private", "protected", "internal") if v in m.modifiers), "public")
                 f = FieldInfo(m.name, pt, m.mutable, info, m.init, False, vis, m.loc, stored=stored)
                 info.fields[m.name] = f
+                if "weak" in m.modifiers:
+                    f.weak = True
+                    if m.type is None:
+                        self.err(f"weak property '{m.name}' needs a declared type, like `weak var {m.name}: Node? = null`", m.loc)
                 if vmods or m.getter is not None:
                     self.make_getter(info, f, vmods, m.getter, m.type, m.loc)
                 if m.setter is not None and m.type is None and m.init is not None:
@@ -1794,6 +1798,36 @@ class Checker:
                     self.err(f"value class properties must be simple values (numbers, strings, enums, other value classes); "
                              f"'{f.name}' is a {f.ty}", f.loc or d.loc)
             info.value_copy = all(f.ty is not None and is_copy(f.ty) for f in info.fields.values())
+        for f in info.fields.values():
+            if getattr(f, "weak", False):
+                if not is_ref_class(info):
+                    self.err(f"weak properties belong in a ref or shared class ('{f.name}')", f.loc or d.loc)
+                elif not (isinstance(f.ty, NullableTy) and is_ref_obj(f.ty.inner)) or \
+                        ("shared" in info.modifiers) != ("shared" in f.ty.inner.info.modifiers):
+                    self.err(f"a weak property holds a nullable object of a {'shared' if 'shared' in info.modifiers else 'ref'} "
+                             f"class, like `weak var parent: Node? = null`; '{f.name}' is a {f.ty}", f.loc or d.loc)
+        if is_ref_class(info):
+            kind = "ref" if "ref" in info.modifiers else "shared"
+            bad = info.modifiers & {"data", "value", "open", "abstract", "sealed", "object", "inner"}
+            if bad:
+                self.err(f"a {kind} class can't also be {' / '.join(sorted(bad))}", d.loc)
+            if d.base:
+                self.err(f"a {kind} class can't extend a class in this version; implement interfaces instead", d.loc)
+            if getattr(info, "deinit", None) is not None:
+                self.err(f"a {kind} class can't have a deinit in this version", d.loc)
+            for ann in getattr(d, "annotations", []) or []:
+                if ann[0] in ("Reflect", "derive"):
+                    self.err(f"@{ann[0]} isn't supported on {kind} classes yet", d.loc)
+            for m in info.methods.values():
+                if m.is_consume:
+                    self.err(f"a {kind} object is shared, so its methods can't consume it", m.decl.loc if m.decl else d.loc)
+                m.modifiers.discard("mut")      # methods can always change the object's properties
+            if kind == "shared":
+                for f in info.fields.values():
+                    why = self.not_send(f.ty) if f.stored and f.ty is not None else None
+                    if why:
+                        self.err(f"a shared class is used from many threads, so property '{f.name}' can't be a {f.ty}: {why}",
+                                 f.loc or d.loc, hint="use a shared class (or Shared<T>) for the objects it holds")
         if "object" in info.modifiers and (d.interfaces or d.base):
             self.err("objects can't extend classes or implement interfaces in this version", d.loc)
         if "object_value" in info.modifiers and d.params:
@@ -1836,8 +1870,8 @@ class Checker:
         if isinstance(t, ClassTy) and getattr(t.info, "native", None):
             return True
         if isinstance(t, ClassTy):
-            if self.has_compare(t.info):
-                return True
+            if self.has_compare(t.info) or is_ref_class(t.info):
+                return True     # ref/shared objects compare by identity
             return (t.info.is_data or "value" in t.info.modifiers or "Eq" in getattr(t.info, "derives", ())) \
                 and self.class_eq_ok(t.info) and all(self.type_eq_ok(a) for a in t.args)
         if isinstance(t, ListTy):
@@ -1906,6 +1940,8 @@ class Checker:
             t = strip_ref(t) if t is not None else None
             if isinstance(t, NullableTy):
                 inline(t.inner, out)
+            elif isinstance(t, ClassTy) and is_ref_class(t.info):
+                return      # a handle: it doesn't hold the object inline
             elif isinstance(t, ClassTy) and not t.info.polymorphic:
                 out.add(t.info.name)
                 for a in t.args:
@@ -2309,7 +2345,7 @@ class Checker:
             this_ty = EnumTy(f.enum_of)
         if f.receiver is not None:
             this_ty = strip_ref(f.receiver)
-        self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut, ext_recv=f.receiver)
+        self.ctx = FunCtx(f, f.ret, cls, this_ty, mut_this=f.is_mut or is_ref_class(cls), ext_recv=f.receiver)
         self.ctx.static_cls = getattr(f, "static_of", None) or cls
         self.ctx.enum_info = getattr(f, "enum_of", None)
         if getattr(d, "accessor_of", None) and cls is not None:
@@ -2888,7 +2924,12 @@ class Checker:
     def check_mutable_root(self, e, loc):
         """Writing through `x.f` or `x[i]` needs x to be writable."""
         while isinstance(e, (A.Member, A.Index)):
+            if isinstance(e, A.Member) and is_ref_obj(getattr(e.obj, "ty", None)):
+                return          # a ref/shared object: its properties change through any handle
             e = e.obj
+        if (isinstance(e, A.This) or (isinstance(e, A.Name) and getattr(e, "field", None) is not None)) \
+                and self.ctx.cls is not None and is_ref_class(self.ctx.cls):
+            return
         if isinstance(e, A.This) or (isinstance(e, A.Name) and getattr(e, "field", None) is not None):
             if getattr(self.ctx, "scope_block", False) and not self.ctx.mut_this:
                 self.err("this value can't be changed here: call apply/run on a `var` (or a new value)", loc)
@@ -3030,6 +3071,8 @@ class Checker:
             return self.hashable(t.inner)
         if isinstance(t, ListTy) and not isinstance(t, SetTy):
             return self.hashable(t.elem)
+        if isinstance(t, ClassTy) and is_ref_class(t.info):
+            return True
         if isinstance(t, ClassTy) and (t.info.is_data or "value" in t.info.modifiers or "Hash" in getattr(t.info, "derives", ())
                                        or self.user_equals(t.info) is not None):
             return self.class_hashable(t.info) and all(self.hashable(a) for a in t.args)
@@ -3039,7 +3082,7 @@ class Checker:
         """Classes whose values compare by content: data and value classes, @derive(Eq), and
         classes that override equals()."""
         return info.is_data or "value" in info.modifiers or "Eq" in getattr(info, "derives", ()) \
-            or self.user_equals(info) is not None
+            or self.user_equals(info) is not None or is_ref_class(info)
 
     def user_equals(self, info):
         """The class's own `override fun equals(other)`, if it (or a base class) has one."""
@@ -3802,6 +3845,8 @@ class Checker:
         if isinstance(t, MapTy):
             return self.not_send(t.k, seen) or self.not_send(t.v, seen)
         if isinstance(t, ClassTy):
+            if "ref" in t.info.modifiers:
+                return f"it is a ref class object ('{t.info.name}')"
             if id(t.info) in seen:
                 return None
             seen.add(id(t.info))
@@ -3821,11 +3866,18 @@ class Checker:
                         return r
         return None
 
+    def send_hint(self, why):
+        if why and "ref class" in why:
+            return "a ref class object stays on one thread; declare it `shared class` to use it from many threads"
+        return "Rc and Weak are for one thread; use Shared to share between threads"
+
     def check_send(self, t, loc, where):
         why = self.not_send(t)
         if why:
             self.err(f"a {t} can't go into {where} or to another thread: {why}", loc,
-                     hint="Rc and Weak are for one thread; use Shared (or SharedRw) to share between threads")
+                     hint="a ref class object stays on one thread; declare it `shared class` to use it from many threads"
+                     if "ref class" in why else
+                     "Rc and Weak are for one thread; use Shared (or SharedRw) to share between threads")
 
     NUM_CONV = {"toInt8": INT8, "toByte": INT8, "toInt16": INT16, "toShort": INT16, "toInt32": INT32,
                 "toUInt8": UINT8, "toUByte": UINT8, "toUInt16": UINT16, "toUInt32": UINT32, "toUInt": UINT32,
@@ -4070,6 +4122,8 @@ class Checker:
         """Reading an object-valued field through a borrow borrows it (it can't be moved out)."""
         if not borrowed or is_cheap(fty) or isinstance(fty, RefTy) or f.getter is not None:
             return fty
+        if is_ref_class(getattr(f, "owner", None)):
+            return fty      # a ref/shared object's property is read as a copy
         if getattr(e, "take", False):
             base = fty.inner if isinstance(fty, NullableTy) else fty
             if isinstance(fty, NullableTy) or isinstance(base, (ListTy, MapTy)):
@@ -5805,6 +5859,9 @@ class Checker:
             recv = e.recv
             root = recv
             while isinstance(root, (A.Member, A.Index)):
+                if isinstance(root, A.Member) and is_ref_obj(getattr(root.obj, "ty", None)):
+                    root = None     # changes a ref/shared object's property: allowed through any handle
+                    break
                 root = root.obj
             if isinstance(root, A.Name) and getattr(root, "var", None) is not None:
                 v = root.var
@@ -6714,7 +6771,7 @@ class Checker:
                     why = self.not_send(v.ty)
                     if why:
                         self.err(f"'{v.name}' can't be used inside {what}, which runs on another thread: {why}",
-                                 n.loc, hint="Rc and Weak are for one thread; use Shared to share between threads")
+                                 n.loc, hint=self.send_hint(why))
             elif isinstance(n, A.This) or (isinstance(n, A.Name) and getattr(n, "kind", None) == "field"):
                 self.err(f"`this` can't be used inside {what}; copy the values you need into local variables first", n.loc)
         self.walk(lam.body, visit)
@@ -6749,7 +6806,7 @@ class Checker:
                 if why and n.var.name not in [p.name for p in lam.params]:
                     reported.add(n.var)
                     self.err(f"{what} runs on several threads, so it can't use '{n.var.name}': {why}", n.loc,
-                             hint="Rc and Weak are for one thread; use Shared to share between threads")
+                             hint=self.send_hint(why))
             if isinstance(n, A.Assign):
                 t = n.target
                 while isinstance(t, (A.Member, A.Index)):
@@ -6857,6 +6914,9 @@ class Checker:
         if name == "asSequence" and n == 0 and (isinstance(bt, ListTy) or bt in (RANGE, STRING)):
             return self.seq_ty(bt.elem if isinstance(bt, ListTy) else (INT if bt is RANGE else CHAR))
         if name == "copy" and n == 0 and bt is not ERROR:
+            if isinstance(bt, ClassTy) and is_ref_class(bt.info):
+                self.err(f"a {bt} object is shared by everyone who holds it, so it has no copy()", e.loc,
+                         hint="create a new object with the values you want")
             if isinstance(bt, ClassTy) and getattr(bt.info, "view_mut", False):
                 self.err(f"a {bt} holds a `mut ref` to another object, so it can't be copied", e.loc,
                          hint="only one object at a time may change what it borrows")

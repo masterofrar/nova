@@ -863,3 +863,87 @@ impl NAtomicBool {
 }
 impl Show for NAtomicBool { fn show(&self) -> String { self.get().to_string() } }
 impl PartialEq for NAtomicBool { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
+
+// ---------------------------------------------------------------- `ref class` / `shared class`
+
+/// One property of a `ref class` / `shared class` object. Reads and writes are short and
+/// checked: changing a property while the same property is in use (say, adding to a list
+/// property inside a loop over it) stops the program with a clear message.
+pub struct NField<T> { state: std::sync::atomic::AtomicIsize, value: std::cell::UnsafeCell<T> }
+unsafe impl<T: Send> Send for NField<T> {}
+unsafe impl<T: Send + Sync> Sync for NField<T> {}
+
+pub struct NFieldRead<'a, T>(&'a NField<T>);
+impl<T> ::std::ops::Deref for NFieldRead<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.0.value.get() } } }
+impl<T> Drop for NFieldRead<'_, T> { fn drop(&mut self) { self.0.state.fetch_sub(1, Ordering::SeqCst); } }
+pub struct NFieldWrite<'a, T>(&'a NField<T>);
+impl<T> ::std::ops::Deref for NFieldWrite<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.0.value.get() } } }
+impl<T> ::std::ops::DerefMut for NFieldWrite<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.0.value.get() } } }
+impl<T> Drop for NFieldWrite<'_, T> { fn drop(&mut self) { self.0.state.store(0, Ordering::SeqCst); } }
+
+impl<T> NField<T> {
+    pub fn new(v: T) -> Self { NField { state: std::sync::atomic::AtomicIsize::new(0), value: std::cell::UnsafeCell::new(v) } }
+    #[track_caller]
+    pub fn r(&self) -> NFieldRead<'_, T> {
+        loop {
+            let s = self.state.load(Ordering::SeqCst);
+            if s < 0 { panic!("an object's property is read while the same property is being changed"); }
+            if self.state.compare_exchange(s, s + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break; }
+        }
+        NFieldRead(self)
+    }
+    #[track_caller]
+    pub fn w(&self) -> NFieldWrite<'_, T> {
+        if self.state.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            panic!("an object's property is changed while the same property is in use \
+                    (for example, a list property changed inside a loop over it)");
+        }
+        NFieldWrite(self)
+    }
+}
+impl<T: Clone> NField<T> { pub fn get(&self) -> T { self.r().clone() } }
+
+/// The lock of a `shared class` object. A method holds it while it runs, so methods run one
+/// at a time; the same thread may take it again (a method calling another method).
+pub struct NShared<T> { st: std::sync::Mutex<(usize, usize)>, cv: std::sync::Condvar, data: T }
+
+fn nshared_tid() -> usize {
+    thread_local!(static T: u8 = const { 0 });
+    T.with(|t| t as *const u8 as usize)
+}
+
+pub struct NSharedLock<'a, T>(&'a NShared<T>, ::std::marker::PhantomData<*const ()>);
+impl<T> ::std::ops::Deref for NSharedLock<'_, T> { type Target = T; fn deref(&self) -> &T { &self.0.data } }
+impl<T> Drop for NSharedLock<'_, T> {
+    fn drop(&mut self) {
+        let mut s = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 -= 1;
+        if s.1 == 0 { s.0 = 0; drop(s); self.0.cv.notify_one(); }
+    }
+}
+
+impl<T> NShared<T> {
+    pub fn new(v: T) -> Self { NShared { st: std::sync::Mutex::new((0, 0)), cv: std::sync::Condvar::new(), data: v } }
+    pub fn lock(&self) -> NSharedLock<'_, T> {
+        let me = nshared_tid();
+        let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if s.1 == 0 { *s = (me, 1); break; }
+            if s.0 == me { s.1 += 1; break; }
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        NSharedLock(self, ::std::marker::PhantomData)
+    }
+}
+
+thread_local!(static SHOWING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
+
+/// Shows a ref/shared object once: an object that contains itself (a cycle) prints `Name(...)`.
+pub fn show_object(id: usize, name: &str, body: impl FnOnce() -> String) -> String {
+    if SHOWING.with(|s| s.borrow().contains(&id)) { return format!("{}(...)", name); }
+    SHOWING.with(|s| s.borrow_mut().push(id));
+    struct Pop;
+    impl Drop for Pop { fn drop(&mut self) { SHOWING.with(|s| { s.borrow_mut().pop(); }); } }
+    let _p = Pop;
+    body()
+}

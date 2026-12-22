@@ -1,0 +1,31 @@
+ref class Counter(var count: Int, val name: String) {
+    var history: MutableList<Int> = mutableListOf()
+
+    fun bump(by: Int) {
+        count += by
+        history.add(count)
+    }
+
+    fun describe(): String = "$name=$count ${history}"
+}
+
+fun touch(c: Counter) {
+    c.bump(10)
+}
+
+fun main() {
+    val a = Counter(0, "a")
+    val b = a
+    a.bump(1)
+    b.bump(2)
+    touch(a)
+    println(a.describe())
+    println(b.count)
+    a.count = 100
+    println(b.count)
+    b.history.add(b.history.size)
+    println(a.history)
+    println(a)
+    println(a == b)
+    println(a == Counter(0, "a"))
+}

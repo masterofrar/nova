@@ -563,6 +563,8 @@ class Gen:
                 if isinstance(sm, A.VarDecl):
                     self.gen_static(f"{info.name}__{sname}", sm)
             return
+        if is_ref_class(info):
+            return self.gen_ref_class(info)
         name = info.name
         derives = "Clone"
         derived = getattr(info, "derives", set())
@@ -688,6 +690,102 @@ class Gen:
             self.gen_iface_impl(info, itf)
         if info.polymorphic:
             self.gen_variance_adapter(info)
+        self.emit()
+
+    def ref_inner(self, obj, info):
+        """The shared state behind a ref/shared object handle (a shared object takes its lock)."""
+        return f"({obj}).0" if "ref" in info.modifiers else f"({obj}).0.lock()"
+
+    def ref_held(self, t):
+        """What a handle of ref/shared object type t points at."""
+        inner = self.rty(t)
+        inner = inner.replace(t.info.name, t.info.name + "__In", 1)
+        return f"NShared<{inner}>" if "shared" in t.info.modifiers else inner
+
+    def weak_of(self, code, t):
+        """Option<handle> -> Option<Weak>."""
+        return f"{{ let __o: {self.rty(t)} = {code}; __o.map(|__h| ::std::sync::Arc::downgrade(&__h.0)) }}"
+
+    def ref_read(self, code, ft, et, mode, f=None):
+        """Reading a ref/shared object's property: a short borrow, so later writes don't clash."""
+        if f is not None and getattr(f, "weak", False):
+            return f"({{ let __v = ({code}).as_ref().and_then(|__w| __w.upgrade()).map({f.ty.inner.info.name}); __v }})"
+        if isinstance(et, RefTy) and not isinstance(ft, RefTy):
+            return code if mode == "place" else f"&({code})"
+        if mode == "value" or is_cheap(ft):
+            return f"({{ let __v = ({code}).clone(); __v }})"
+        return code
+
+    def gen_ref_class(self, info):
+        """`ref class` / `shared class`: a handle (Arc) to the properties, each in a checked cell."""
+        name = info.name
+        shared = "shared" in info.modifiers
+        gp, ga = self.gparams(info), self.gparams(info, False)
+        self.emit(f"pub struct {name}__In{ga} {{")
+        for f in self.fields_in_order(info):
+            if getattr(f, "weak", False):
+                self.emit(f"    pub {rid(f.name)}: NField<Option<::std::sync::Weak<{self.ref_held(f.ty.inner)}>>>,")
+            else:
+                self.emit(f"    pub {rid(f.name)}: NField<{self.rty(f.ty)}>,")
+        if self.needs_phantom(info):
+            self.emit(f"    pub __ph: ::std::marker::PhantomData<fn() -> ({''.join(tv.name + ', ' for tv in info.tparams)})>,")
+        self.emit("}")
+        held = f"NShared<{name}__In{ga}>" if shared else f"{name}__In{ga}"
+        self.emit(f"pub struct {name}{ga}(pub ::std::sync::Arc<{held}>);")
+        self.emit(f"impl{gp} Clone for {name}{ga} {{ fn clone(&self) -> Self {{ {name}(self.0.clone()) }} }}")
+        self.emit(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ ::std::sync::Arc::ptr_eq(&self.0, &o.0) }} }}")
+        self.emit(f"impl{gp} Eq for {name}{ga} {{}}")
+        self.emit(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) "
+                  f"{{ (::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize).hash(h); }} }}")
+        lock = "        let __lk = self.0.lock();" if shared else None
+        self.emit(f"impl{gp} {name}{ga} {{")
+        self.gen_ctor(info)
+        for m in info.methods.values():
+            if m.name == "toString":
+                continue
+            own = [tv for tv in m.type_params if tv.name not in info.tvars]
+            gen = ", ".join(self.gp_decl(tv) for tv in own) or None
+            g, ps, r = self.method_sig(m, "&self", generic=gen)
+            self.emit(f"    pub fn {rid(m.name)}{g}({ps}){r} {{")
+            if lock:
+                self.emit(lock)
+            self.emit("        let this = self;")
+            self.gen_body(m, Ctx(cls=info, ret=m.ret), indent=2)
+            self.emit("    }")
+        for sm in info.statics.values():
+            if isinstance(sm, FunInfo):
+                g, ps, r = self.method_sig(sm, None)
+                self.emit(f"    pub fn {rid(sm.name)}{g}({ps}){r} {{")
+                self.gen_body(sm, Ctx(ret=sm.ret), indent=2)
+                self.emit("    }")
+        if "toString" in info.methods:
+            m = info.methods["toString"]
+            self.emit("    pub fn toString(&self) -> Str {")
+            if lock:
+                self.emit(lock)
+            self.emit("        let this = self;")
+            self.gen_body(m, Ctx(cls=info, ret=STRING), indent=2)
+            self.emit("    }")
+        self.emit("}")
+        for sname, sm in info.statics.items():
+            if isinstance(sm, A.VarDecl):
+                self.gen_static(f"{info.name}__{sname}", sm)
+        short = getattr(info.decl, "short", name)
+        if "toString" in info.methods:
+            body = "self.toString().as_str().to_string()"
+        else:
+            shown = [f for f in info.fields.values() if f.stored and f.ty is not None and f.ctor_param] or \
+                [f for f in info.fields.values() if f.stored and f.ty is not None]
+            st = "self.0.lock()" if shared else "self.0"
+            parts = [f'"{f.name}=", {st}.{rid(f.name)}.r().as_ref().and_then(|__w| __w.upgrade()).map({f.ty.inner.info.name}).show()'
+                     if getattr(f, "weak", False) else f'"{f.name}=", {st}.{rid(f.name)}.r().show()' for f in shown]
+            fmt = ", ".join("{}{}" for _ in parts)
+            inner = f'format!("{short}({fmt})", {", ".join(parts)})' if parts else f'"{short}()".to_string()'
+            body = f'show_object(::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize, "{short}", || {inner})'
+        self.emit(f"impl{gp} Show for {name}{ga} {{ fn show(&self) -> String {{ {body} }} }}")
+        self.gen_novaobj_impl(info)
+        for itf in info.all_interfaces():
+            self.gen_iface_impl(info, itf)
         self.emit()
 
     def gen_class_trait(self, info):
@@ -1048,8 +1146,36 @@ class Gen:
                 inits.append(f"{rid(f.name)}: {local}")
         if self.needs_phantom(info):
             inits.append("__ph: ::std::marker::PhantomData")
-        self.emit(f"        let mut __s = {name} {{ {', '.join(inits)} }};")
         has_init = any(isinstance(m, A.InitBlock) for m in d.members)
+        if is_ref_class(info):
+            cells = []
+            for i in inits:
+                k, v = i.split(": ", 1)
+                f = info.fields.get(k.removeprefix("r#"))
+                if k == "__ph":
+                    cells.append(i)
+                elif f is not None and getattr(f, "weak", False):
+                    cells.append(f"{k}: NField::new({self.weak_of(v, f.ty)})")
+                else:
+                    cells.append(f"{k}: NField::new({v})")
+            self.emit(f"        let __s = {name}__In {{ {', '.join(cells)} }};")
+            held = "NShared::new(__s)" if "shared" in info.modifiers else "__s"
+            self.emit(f"        let __w = {name}(::std::sync::Arc::new({held}));")
+            if has_init:
+                self.ctx.ctor_fields = {}
+                self.emit("        {")
+                self.emit("            let this = &__w;")
+                if "shared" in info.modifiers:
+                    self.emit("            let __lk = this.0.lock();")
+                for m in d.members:
+                    if isinstance(m, A.InitBlock):
+                        self.gen_block_stmts(m.body, 3)
+                self.emit("        }")
+            self.emit("        __w")
+            self.emit("    }")
+            self.ctx = saved
+            return
+        self.emit(f"        let mut __s = {name} {{ {', '.join(inits)} }};")
         if has_init:
             self.ctx.ctor_fields = {}
             self.emit("        {")
@@ -1657,6 +1783,11 @@ class Gen:
                 val = f"({self.gen(tgt)} {op[0]} {self.coerce(self.gen(s.value), s.value.ty, s.target_ty)})"
             self.emit(f"{pad}{{ let __v = {val}; ({recv}).{rid(setter.name)}(__v); }}")
             return
+        wf = getattr(tgt, "field", None) if getattr(tgt, "kind", None) == "field" else None
+        if wf is not None and getattr(wf, "weak", False):
+            val = self.weak_of(self.coerce(self.gen(s.value), s.value.ty, wf.ty), wf.ty)
+            self.emit(f"{pad}{{ let __v = {val}; {self.place_mut(tgt)} = __v; }}")
+            return
         lhs = self.place_mut(tgt)
         tt = s.target_ty
         if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy) \
@@ -1667,6 +1798,8 @@ class Gen:
             if isinstance(tgt, A.Name) and getattr(tgt, "var", None) is not None and isinstance(tgt.var.ty, RefTy) \
                     and tgt.var.kind == "param":
                 self.emit(f"{pad}*{lhs} = {val};")
+            elif self.ref_place(tgt):
+                self.emit(f"{pad}{{ let __v = {val}; {lhs} = __v; }}")    # read first, then write
             else:
                 self.emit(f"{pad}{lhs} = {val};")
         elif tt is STRING:
@@ -1679,6 +1812,9 @@ class Gen:
             val = self.coerce(self.gen(s.value), s.value.ty, tt)
             if op[:1] in WRAP_OPS and op.endswith("=") and getattr(self.ctx, "unchecked", False) and self.is_int(tt):
                 self.emit(f"{pad}{{ let __v = {val}; {lhs} = ({lhs}).{WRAP_OPS[op[:1]]}(__v); }}")
+                return
+            if self.ref_place(tgt):
+                self.emit(f"{pad}{{ let __v = {val}; {lhs} {op} __v; }}")
                 return
             self.emit(f"{pad}{lhs} {op} {val};")
 
@@ -1765,8 +1901,41 @@ class Gen:
         return code
 
     # ------------------------------------------------------------ expressions
+    def ref_place(self, e):
+        """Does writing e go through a property of a ref/shared object?"""
+        while isinstance(e, (A.Member, A.Index)):
+            if isinstance(e, A.Member) and getattr(e, "kind", None) == "field" and is_ref_obj(getattr(e.obj, "ty", None)):
+                return True
+            e = e.obj
+        return isinstance(e, A.Name) and getattr(e, "kind", None) == "field" \
+            and isinstance(getattr(e, "this_ty", None), ClassTy) and is_ref_class(e.this_ty.info)
+
+    def hoisted(self, recv, args, make):
+        """A call on a ref/shared object's property: evaluate the arguments first, so reading the
+        same object in them doesn't clash with the property being in use."""
+        if recv is None or not self.ref_place(recv):
+            return make()
+        binds, done = [], []
+        for a in args:
+            v = getattr(a, "value", a)
+            if v is None or isinstance(v, (A.Lambda, A.Name, A.IntLit, A.StrLit, A.BoolLit, A.FloatLit, A.CharLit, A.NullLit)):
+                continue
+            tmp = self.tmp("h")
+            binds.append(f"let {tmp} = {self.gen(v)};")
+            v.pre_code = tmp
+            done.append(v)
+        try:
+            code = make()
+        finally:
+            for v in done:
+                v.pre_code = None
+        return f"{{ {' '.join(binds)} {code} }}" if binds else code
+
     def gen(self, e):
         """Expression as an owned value."""
+        pc = getattr(e, "pre_code", None)
+        if pc:
+            return pc
         if hasattr(e, "const_value") and e.const_value is not None:
             from . import consteval
             lit = consteval.literal(e.const_value, (fmt_float, rust_str, rust_char))
@@ -1776,6 +1945,9 @@ class Gen:
 
     def place(self, e):
         """Expression as a place (may be borrowed; no implicit clone)."""
+        pc = getattr(e, "pre_code", None)
+        if pc:
+            return pc
         return getattr(self, "g_" + type(e).__name__)(e, "place")
 
     def ref_of(self, e):
@@ -1870,6 +2042,8 @@ class Gen:
         return f"Str::from(format!({f}, {', '.join(args)}))"
 
     def g_This(self, e, mode):
+        if mode == "value" and self.ctx is not None and self.ctx.cls is not None and is_ref_class(self.ctx.cls):
+            return "this.clone()"       # another handle to the same object
         return "this"
 
     def g_ListLit(self, e, mode):
@@ -1940,6 +2114,8 @@ class Gen:
                 return f"std::mem::take(&mut {self.place_mut(e)})"
             code = self.field_access("this", e.this_ty.info if isinstance(e.this_ty, ClassTy) else None, f, False,
                                      this_obj=True)
+            if isinstance(e.this_ty, ClassTy) and is_ref_class(e.this_ty.info):
+                return self.ref_read(code, f.ty, e.ty if e.ty is not None else f.ty, mode, f)
             if getattr(e, "auto_copy", False):
                 return f"({code}).clone()"
             if isinstance(e.ty, RefTy) and not isinstance(f.ty, RefTy):
@@ -1956,6 +2132,8 @@ class Gen:
         owner = f.owner
         if static_info is None:
             return f"({obj}).{rid(f.name)}"
+        if is_ref_class(static_info):
+            return f"(*{self.ref_inner(obj, static_info)}.{rid(f.name)}.{'w' if mut else 'r'}())"
         if this_obj and self.ctx.trait_this:
             use_accessor = True
         elif this_obj and (self.ctx.ctor or not static_info.polymorphic):
@@ -2020,6 +2198,8 @@ class Gen:
                 return f"std::mem::take(&mut {self.place_mut(e)})"
             code = self.field_access(obj, st.info if isinstance(st, ClassTy) else None, f, False,
                                      this_obj=isinstance(e.obj, A.This))
+            if isinstance(st, ClassTy) and is_ref_class(st.info):
+                return self.ref_read(code, f.ty, e.ty if e.ty is not None else f.ty, mode, f)
             if isinstance(e.ty, RefTy) and not isinstance(f.ty, RefTy):
                 return code if mode == "place" else f"&({code})"
             return self.read(code, e.ty if e.ty is not None else f.ty, mode)
@@ -2910,6 +3090,13 @@ class Gen:
         return f"&mut &*({code})" if style == "dynparam" else f"&*({code})"
 
     def g_Call(self, e, mode):
+        if getattr(e, "kind", None) in ("method", "builtin_method", "ext") and getattr(e, "recv", None) is not None \
+                and not getattr(e, "_hoisting", False):
+            e._hoisting = True
+            try:
+                return self.hoisted(e.recv, e.args, lambda: self.g_Call(e, mode))
+            finally:
+                e._hoisting = False
         k = getattr(e, "kind", None)
         if k == "build_string":
             return f"({self.scope_fn(e)}).to_str()"
@@ -3030,6 +3217,19 @@ class Gen:
             return self.builtin_call(e)
         if k == "builtin_method":
             if getattr(e.callee, "safe", False):
+                from .borrows import MUTATING
+                if e.builtin in MUTATING:
+                    # `x?.add(v)`: change the value inside the optional
+                    src = f"({self.place_mut(e.recv)}).as_mut()"
+                    e.recv.pre_code = "(*__o)"
+                    try:
+                        body = self.builtin_method(e, None, strip_ref(e.safe_inner))
+                    finally:
+                        e.recv.pre_code = None
+                    if e.ty is UNIT:
+                        return f"if let Some(__o) = {src} {{ {body}; }}"
+                    how = "and_then" if getattr(e, "safe_flat", False) else "map"
+                    return f"{src}.{how}(|__o| {body})"
                 return self.safe_call(e, lambda recv: self.builtin_method(e, recv, strip_ref(e.safe_inner)), raw=True)
             return self.builtin_method(e, None, strip_ref(e.recv.ty))
         return "/* call */"
@@ -3060,6 +3260,9 @@ class Gen:
 
     def place_mut(self, e):
         """An lvalue for writing."""
+        pc = getattr(e, "pre_code", None)
+        if pc:
+            return pc
         if isinstance(e, A.Name):
             k = getattr(e, "kind", None)
             if k == "var":
@@ -3071,7 +3274,12 @@ class Gen:
                 return self.field_access("this", e.this_ty.info, f, True, this_obj=True)
         if isinstance(e, A.Member) and getattr(e, "kind", None) == "field":
             st = e.obj_ty
-            obj = "this" if isinstance(e.obj, A.This) else self.place_mut(e.obj)
+            if isinstance(e.obj, A.This):
+                obj = "this"
+            elif is_ref_obj(getattr(e.obj, "ty", None)):
+                obj = self.place(e.obj)     # a handle: its object changes through any copy of it
+            else:
+                obj = self.place_mut(e.obj)
             return self.field_access(obj, st.info if isinstance(st, ClassTy) else None, e.field, True,
                                      this_obj=isinstance(e.obj, A.This))
         if isinstance(e, A.This):
