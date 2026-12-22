@@ -324,16 +324,20 @@ impl RsaPub {
         crate::stdcrypto::ct_eq(&D::hash(&m2), h)
     }
 
-    pub fn encrypt_oaep(&self, msg: &[u8]) -> R<Vec<u8>> {
+    pub fn encrypt_oaep(&self, msg: &[u8]) -> R<Vec<u8>> { self.encrypt_oaep_with::<Sha256>(msg) }
+
+    /// RSA-OAEP with the hash D for both the label hash and MGF1 (MySQL's logins use SHA-1).
+    pub fn encrypt_oaep_with<D: Digest>(&self, msg: &[u8]) -> R<Vec<u8>> {
         let k = self.size();
-        if msg.len() + 2 * 32 + 2 > k { return Err(format!("the message is too long for this key: at most {} bytes", k.saturating_sub(66))); }
-        let mut db = Sha256::hash(b"");
-        db.resize(k - msg.len() - 34, 0);       // lHash, then zeros, so that DB is k - 33 bytes
+        let h = D::OUT;
+        if msg.len() + 2 * h + 2 > k { return Err(format!("the message is too long for this key: at most {} bytes", k.saturating_sub(2 * h + 2))); }
+        let mut db = D::hash(b"");
+        db.resize(k - msg.len() - h - 2, 0);    // lHash, then zeros, so that DB is k - h - 1 bytes
         db.push(1);
         db.extend_from_slice(msg);
-        let seed = random_bytes(32);
-        let masked_db: Vec<u8> = db.iter().zip(mgf1(&seed, db.len())).map(|(a, b)| a ^ b).collect();
-        let masked_seed: Vec<u8> = seed.iter().zip(mgf1(&masked_db, 32)).map(|(a, b)| a ^ b).collect();
+        let seed = random_bytes(h);
+        let masked_db: Vec<u8> = db.iter().zip(mgf1_with::<D>(&seed, db.len())).map(|(a, b)| a ^ b).collect();
+        let masked_seed: Vec<u8> = seed.iter().zip(mgf1_with::<D>(&masked_db, h)).map(|(a, b)| a ^ b).collect();
         let mut em = vec![0u8];
         em.extend_from_slice(&masked_seed);
         em.extend_from_slice(&masked_db);

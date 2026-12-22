@@ -406,3 +406,57 @@ fn fuzz_postgres() {
     let seeds: Vec<Vec<u8>> = vec![b"SERROR\x00C42601\x00Msyntax\x00\x00".to_vec(), b"r=abc,s=QSXCR+Q6sek8bf92,i=4096".to_vec(), b"2024-01-02 03:04:05+03".to_vec()];
     fuzz("postgres values", &seeds, crate::stdpg::fuzz_messages);
 }
+
+fn my_pkt(seq: u8, body: &[u8]) -> Vec<u8> { let mut m = (body.len() as u32).to_le_bytes()[..3].to_vec(); m.push(seq); m.extend_from_slice(body); m }
+fn my_col(name: &str, charset: u16, ty: u8, length: u32) -> Vec<u8> {
+    let mut c = vec![];
+    for s in ["def", "db", "t", "t", name, name] { c.push(s.len() as u8); c.extend_from_slice(s.as_bytes()); }
+    c.push(0x0c); c.extend_from_slice(&charset.to_le_bytes()); c.extend_from_slice(&length.to_le_bytes()); c.push(ty); c.extend_from_slice(&[0, 0, 0, 0, 0]);
+    c
+}
+
+#[test]
+fn fuzz_mysql() {
+    let mut hs = vec![10];
+    hs.extend_from_slice(b"8.4.0\0");
+    hs.extend_from_slice(&7u32.to_le_bytes());
+    hs.extend_from_slice(b"abcdefgh\0");
+    hs.extend_from_slice(&0xf7ffu16.to_le_bytes()); hs.push(45); hs.extend_from_slice(&2u16.to_le_bytes());
+    hs.extend_from_slice(&0x81ffu16.to_le_bytes()); hs.push(21); hs.extend_from_slice(&[0; 10]);
+    hs.extend_from_slice(b"ijklmnopqrst\0mysql_native_password\0");
+    let eof = |seq| my_pkt(seq, &[0xfe, 0, 0, 2, 0]);
+    let mut conv = my_pkt(0, &hs);
+    conv.extend(my_pkt(2, &[0, 0, 0, 2, 0, 0, 0]));
+    // prepare: statement 1, one column, one parameter
+    conv.extend(my_pkt(1, &[0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]));
+    conv.extend(my_pkt(2, &my_col("?", 63, 0x08, 21)));
+    conv.extend(eof(3));
+    conv.extend(my_pkt(4, &my_col("n", 63, 0x08, 21)));
+    conv.extend(eof(5));
+    // execute: a result set with one row
+    conv.extend(my_pkt(1, &[2]));
+    conv.extend(my_pkt(2, &my_col("n", 63, 0x08, 21)));
+    conv.extend(my_pkt(3, &my_col("s", 45, 0xfd, 400)));
+    conv.extend(eof(4));
+    let mut row = vec![0, 0];
+    row.extend_from_slice(&42i64.to_le_bytes());
+    row.push(2); row.extend_from_slice(b"hi");
+    conv.extend(my_pkt(5, &row));
+    conv.extend(eof(6));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let mut switch = my_pkt(0, &hs);
+    switch.extend(my_pkt(2, b"\xfecaching_sha2_password\0abcdefghijklmnopqrst\0"));
+    switch.extend(my_pkt(4, b"\x01\x04"));
+    switch.extend(my_pkt(6, b"\x01-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----\n"));
+    let mut err = my_pkt(0, &hs);
+    err.extend(my_pkt(2, b"\xff\x15\x04#28000Access denied for user"));
+    fuzz_server("mysql", &[conv.clone(), conv, switch, err], |port| {
+        let url = format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"n":42,"s":"hi"}"#);     // the seed itself works
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![my_col("x", 45, 0xfd, 10), vec![11, 0xe8, 7, 5, 6, 7, 8, 9, 0x20, 0xa1, 7, 0], b"\x0512.50".to_vec()];
+    fuzz("mysql values", &seeds, crate::stdmysql::fuzz_values);
+}

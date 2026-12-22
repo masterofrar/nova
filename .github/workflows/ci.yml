@@ -142,6 +142,17 @@ jobs:
   databases:
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: nova, MYSQL_DATABASE: nova }
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pnova" --health-interval 3s --health-retries 40
+      mariadb:
+        image: mariadb:11
+        env: { MARIADB_ROOT_PASSWORD: nova, MARIADB_DATABASE: nova }
+        ports: ["3307:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 3s --health-retries 40
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -152,6 +163,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y postgresql redis-server
       - name: Database tests against the servers
         run: python tests/run_tests.py db/
+        env:
+          NOVA_TEST_MYSQL: mysql://root:nova@127.0.0.1:3306/nova
+          NOVA_TEST_MARIADB: mariadb://root:nova@127.0.0.1:3307/nova
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
