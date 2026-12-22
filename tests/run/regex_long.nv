@@ -1,0 +1,12 @@
+// Long texts with repeated groups: matching recurses once per repetition, so Nova moves
+// such matches to a thread with a bigger stack instead of overflowing (which would crash).
+
+fun main() {
+    val text = "ab".repeat(20000) + "c"
+    val re = Regex.compile("(a|b)*c")!!
+    println(re.matches(text))
+    val words = "word ".repeat(30000)
+    val m = Regex.compile("(\\w+\\s)*")!!.find(words)!!
+    println(m.value.length)
+    println(Regex.compile("(x|y)*z")!!.find("xy".repeat(25000)) == null)
+}

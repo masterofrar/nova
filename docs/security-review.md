@@ -1,0 +1,129 @@
+# Security review of Nova's cryptography and parsers
+
+This review covers the code in Nova's runtime that handles secrets or reads input from outside
+the program. It describes what was checked, what was found and fixed, how the checks keep
+running, and what is still open.
+
+It was carried out with the same tools that wrote the code. It is a careful self-review backed
+by testing against OpenSSL, not an independent audit. Before you protect high-value secrets
+with Nova's own RSA and ECDSA code, have it audited independently, or use the operating
+system's TLS (Nova's default on Linux and Windows).
+
+## What was reviewed
+
+| Area | Code | Risk if wrong |
+|---|---|---|
+| RSA: keys, PKCS#1 v1.5 and PSS signatures, OAEP encryption | `runtime/src/stdpk.rs`, `stdbig.rs` | forged signatures, leaked keys |
+| ECDSA and ECDH on P-256 | `stdpk.rs` | leaked keys (nonces), invalid-curve attacks |
+| PEM, DER, PKCS#8, SEC1 and SPKI key formats | `stdpk.rs` | crashes on damaged keys |
+| TLS 1.3 client (used on macOS) | `stdtls13.rs` | accepting a server without proof |
+| HTTP/1.1, HTTP/2 (frames, HPACK, Huffman), WebSockets, URLs | `stdnet.rs`, `stdh2.rs` | crashes or memory exhaustion from the network |
+| Deflate, gzip, zlib, zip and Zip64 | `stdcompress.rs` | decompression bombs, crashes |
+| JSON, TOML, CSV, dates, Base64, hex | `stddata.rs`, `stdtime.rs`, `stdhash.rs` | crashes on hostile files |
+| Regular expressions | `stdregex.rs` | crashes or hangs on hostile text |
+| The random number source | `stdcrypto.rs` | predictable keys |
+
+## Problems found and fixed
+
+**Timing of ECDSA signing (serious).** The scalar multiplication took less time when the
+nonce had leading zero bits. Timing many signatures can reveal enough about the nonces to
+recover the private key (the "Minerva" attack). The scalar is now always 257 bits (k + n or
+k + 2n, chosen without branching), so every multiplication does the same work. The final
+step, s = k⁻¹(z + r·d) mod n, now uses constant-time Montgomery arithmetic instead of general
+division.
+
+**No check of ECDSA signatures before release.** A hardware fault while signing can leak the
+key. Nova now verifies each ECDSA signature before returning it, as it already did for RSA.
+
+**OAEP decryption branched on secret data.** Finding the 0x01 separator used an `if` on
+decrypted bytes. It is now done with masks, so the time doesn't depend on the plaintext.
+
+**Damaged RSA private keys crashed while signing.** A key file whose CRT values didn't match
+loaded without complaint, then failed the self-check on first use (a panic). Keys are now
+fully checked when loaded (dP, dQ, qInv and e·d), and a bad key is refused with an error.
+
+**Unbounded RSA public keys.** A hostile certificate could carry a huge modulus or exponent
+and make verification very slow. Keys are now limited to 16384-bit moduli and 64-bit public
+exponents.
+
+**RSA key generation.** It now requires |p − q| > 2^(bits/2 − 100), as FIPS 186-4 asks.
+Otherwise p and q could be close enough to factor.
+
+**TLS 1.3 accepted PSS signatures with any salt length.** RFC 8446 requires the salt to be
+as long as the hash, and Nova now checks this.
+
+**A DER length could overflow on 32-bit CPUs.** On ARMv7, a length near 4 GB could wrap
+around when added to the offset. All length arithmetic in the DER reader is now checked.
+
+**PEM text with the END line before the body crashed** (a slice with its end before its
+start). The END line is now looked for only after the body starts.
+
+**JSON, TOML, hex and dates crashed on some non-ASCII text.** Error messages and parsers cut
+strings inside a multi-byte UTF-8 character, which panics. These were found by the fuzz
+tests below. All four now step by whole characters.
+
+**TOML had no nesting limit.** `a = [[[[...` 200,000 levels deep overflowed the stack, which
+aborts the whole program. Nesting is now limited to 512 levels, like JSON.
+
+**Regular expressions overflowed the stack on long texts.** A repeated group such as `(a|b)*`
+recursed once per repetition, so a 100 KB text aborted the program. Nova now watches how much
+stack a match uses. When a match needs more, it moves to a thread with a stack sized for the
+text (up to 1 GB on 64-bit systems). Beyond that, it stops with a clear error instead of
+crashing. Patterns nested more than 1000 groups deep are refused when compiled.
+
+## What was checked and found sound
+
+- **RSA signature checking** rebuilds the expected PKCS#1 v1.5 encoding and compares the whole
+  block. It never parses the padding, so the "Bleichenbacher signature forgery" family of
+  attacks doesn't apply. Signatures not below n are rejected.
+- **RSA private operations** blind the input with a random r, use a constant-time 4-bit-window
+  exponentiation, and check the result before releasing it.
+- **ECDSA verification** rejects r or s outside [1, n−1], and public keys are checked to lie on
+  the curve when they are created. ECDH therefore cannot be fed a point from another curve
+  (an "invalid curve" attack). The point at infinity is rejected.
+- **ECDSA nonces** follow RFC 6979: deterministic and secret, so a weak random number
+  generator can't leak the key. The RFC's test vectors pass.
+- **TLS 1.3** compares Finished messages in constant time and checks CertificateVerify against
+  the leaf certificate's key. On macOS the system checks the certificate chain. Records over
+  16 KB plus 256 bytes are refused.
+- **Randomness** comes only from the operating system: getrandom on Linux, getentropy on
+  macOS and ProcessPrng on Windows. Failures stop the program rather than return weak bytes.
+- **Network limits:** HTTP headers are limited to 64 KB and 100 lines, bodies to the server's
+  limit, WebSocket messages to their limit (fragments included), and HTTP/2 frames to the
+  negotiated size. Decompression always has an output limit (a 50 MB bomb stops at 1 MB in the
+  tests).
+- **Zip archives** are only read into memory (Nova has no extract-to-folder function), so
+  names like `../../etc/passwd` can't write outside a folder.
+
+## How the checks keep running
+
+- **Comparison with OpenSSL** (`tests/crypto_diff.py`, part of the normal test suite) runs on
+  every push, in both directions:
+  - Signatures: Nova signs and OpenSSL verifies, and the reverse, with random RSA keys of
+    2048 to 4096 bits, P-256 keys and messages of 0 to 5000 bytes. Changed messages and
+    signatures must be rejected.
+  - OAEP and ECDH: Nova and OpenSSL each decrypt what the other encrypted, and derive the same
+    shared secret.
+  - Keys: keys Nova generates pass `openssl rsa -check` and `openssl pkey -check`. Hundreds of
+    damaged keys must be refused without crashing.
+- **Fuzz tests** (`runtime/src/fuzz.rs`) feed every parser listed above with thousands of
+  damaged copies of valid input, plus random bytes. They must never panic. Deep-nesting and
+  decompression-bomb cases are checked directly. Normal CI runs 2,000 inputs per parser. A
+  weekly job (`.github/workflows/fuzz.yml`) runs 500,000 per parser and 60 rounds of the
+  OpenSSL comparison.
+- **Known-answer tests:** RFC 6979 vectors for ECDSA, RFC 8032 for Ed25519, and the NIST and
+  RFC vectors for the hashes, HMAC, HKDF, AES-GCM and ChaCha20-Poly1305 (runtime unit tests).
+
+## Still open
+
+- **No independent audit.** See the note at the top.
+- **The bignum code is not constant-time in every step.** Secret exponents and scalars use
+  constant-time loops. Some steps on blinded or random values still use general division,
+  whose time depends on the values: RSA's CRT recombination, and converting values to
+  Montgomery form. Blinding hides the link to the key, but a dedicated constant-time
+  implementation would be stronger.
+- **Regular expressions backtrack.** Patterns like `(a+)+$` take exponential time on some
+  texts, as in Python, Java and JavaScript. Nova stops a match after 50 million steps with
+  an error. To match untrusted text against untrusted patterns, limit both their lengths.
+- **The TLS 1.3 client is only used on macOS.** Linux and Windows use the operating system's
+  TLS, which gets the operating system's security updates.

@@ -847,6 +847,12 @@ def main(argv=None):
             out += tgt.exe_ext
         out = out or stem + (f"-{tgt.name}" if explicit_target else "") + tgt.exe_ext
         shutil.copy2(exe, out)
+        if release == "debug" and tgt.os == "windows":
+            # Windows keeps debug information in a .pdb file: put it next to the program, under
+            # the name the program records, where Visual Studio and cdb look for it
+            pdb = os.path.splitext(exe)[0] + ".pdb"
+            if os.path.isfile(pdb):
+                shutil.copy2(pdb, os.path.join(os.path.dirname(os.path.abspath(out)), os.path.basename(pdb)))
         print(f"built {out}" + (f" for {tgt.name} ({tgt.triple})" if explicit_target else ""))
         return 0
     print(f"nova: unknown command '{cmd}'\n\n{USAGE}", file=sys.stderr)

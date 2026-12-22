@@ -618,7 +618,7 @@ impl crate::Show for NZipArchive { fn show(&self) -> String { format!("ZipArchiv
 impl NZipArchive {
     pub fn open(bytes: &Vec<u8>) -> Result<NZipArchive, Str> { Self::parse(bytes.clone()).map_err(s) }
 
-    fn parse(data: Vec<u8>) -> R<NZipArchive> {
+    pub(crate) fn parse(data: Vec<u8>) -> R<NZipArchive> {
         let damaged = || -> String { "the zip archive is damaged".into() };
         let le16 = |p: usize| -> R<usize> { data.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(damaged) };
         let le32 = |p: usize| -> R<usize> { data.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(damaged) };

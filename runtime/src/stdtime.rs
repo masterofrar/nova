@@ -224,7 +224,7 @@ impl NDateTime {
         let bad = || Str::from(format!("'{}' is not an ISO 8601 date-time (like 2026-12-11T14:05:00Z)", t));
         let b = t.as_bytes();
         let num = |s: &str| -> Result<i64, Str> { s.parse::<i64>().map_err(|_| bad()) };
-        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return Err(bad()); }
+        if !t.is_ascii() || b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return Err(bad()); }
         let (y, m, d) = (num(&t[0..4])?, num(&t[5..7])?, num(&t[8..10])?);
         let (mut h, mut mi, mut s, mut ms, mut off) = (0, 0, 0, 0, 0i64);
         let rest = &t[10..];
@@ -236,7 +236,7 @@ impl NDateTime {
             let mut k = 5;
             let rb = r.as_bytes();
             if k < r.len() && rb[k] == b':' {
-                s = num(&r[k + 1..k + 3])?; k += 3;
+                s = num(r.get(k + 1..k + 3).ok_or_else(bad)?)?; k += 3;
                 if k < r.len() && (rb[k] == b'.' || rb[k] == b',') {
                     let st = k + 1;
                     let mut e = st;
@@ -247,7 +247,7 @@ impl NDateTime {
                     k = e;
                 }
             }
-            let z = &r[k..];
+            let z = r.get(k..).ok_or_else(bad)?;
             if z == "Z" || z.is_empty() {
             } else if (z.starts_with('+') || z.starts_with('-')) && z.len() >= 3 {
                 let sign = if z.starts_with('-') { -1 } else { 1 };

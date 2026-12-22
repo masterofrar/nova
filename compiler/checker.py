@@ -265,6 +265,11 @@ class Checker:
                 self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
         elif "main" not in self.funs and mode != "module":
             self.err("the program has no `fun main()`", self.prog.loc)
+        elif "main" in self.funs and mode != "module":
+            mf = self.funs["main"]
+            if mf.ret not in (UNIT, INT) and not "async" in getattr(mf.decl, "modifiers", []):
+                self.err(f"`main` returns Unit, or an Int that becomes the program's exit code (not {mf.ret})",
+                         mf.decl.loc if mf.decl is not None else self.prog.loc)
         if self.errors:
             raise NovaErrors(self.errors)
         if getattr(self, "macro_stage", False):

@@ -1320,9 +1320,13 @@ val rsa = RsaPrivateKey.fromPem(Fs.readText("rsa.pem")!!)!!
 val secret = rsa.publicKey().encrypt(ref "meet at noon".toBytes())!!     // RSA-OAEP
 ```
 
-The algorithms are Nova's own Rust code, checked against the official RFC and NIST test vectors
-on every CI run. They run in constant time with respect to secret data, and AES uses the CPU's
-AES instructions on x86-64 and ARM64.
+The algorithms are Nova's own Rust code. Every CI run checks them against the official RFC and
+NIST test vectors. Every CI run also compares RSA, ECDSA, OAEP and ECDH with OpenSSL in both
+directions, and fuzzes the key and protocol parsers. Secret keys and nonces go through
+constant-time code, and AES uses the CPU's AES instructions on x86-64 and ARM64. What was
+reviewed, what was fixed and what is still open is in
+[docs/security-review.md](docs/security-review.md). It is a self-review, not an independent
+audit.
 
 Time zones:
 

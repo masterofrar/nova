@@ -265,7 +265,7 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-fn read_frame<R: Read>(r: &mut R, max: usize) -> Result<(u8, u8, u32, Vec<u8>), String> {
+pub(crate) fn read_frame<R: Read>(r: &mut R, max: usize) -> Result<(u8, u8, u32, Vec<u8>), String> {
     let mut h = [0u8; 9];
     r.read_exact(&mut h).map_err(|e| format!("HTTP/2 connection ended: {}", e))?;
     let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;

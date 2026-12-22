@@ -1,0 +1,26 @@
+# Weekly deep checks: the fuzz tests with many more inputs, and many more rounds of the
+# OpenSSL comparison than the normal CI runs. Also runs on demand (Actions -> Fuzz -> Run).
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fuzz every parser (500,000 inputs each)
+        working-directory: runtime
+        env:
+          NOVA_FUZZ_ITERS: "500000"
+        run: cargo test --release --lib fuzz
+      - name: Public-key crypto against OpenSSL (60 rounds)
+        run: python tests/crypto_diff.py 60

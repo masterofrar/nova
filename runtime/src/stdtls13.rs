@@ -218,9 +218,9 @@ fn client_hello(host: &str, alpn: &[String], share: &Share, session_id: &[u8], c
     handshake(1, &b)
 }
 
-struct ServerHello { suite: u16, version13: bool, share: Option<(u16, Vec<u8>)>, cookie: Option<Vec<u8>>, hrr: bool }
+pub(crate) struct ServerHello { suite: u16, version13: bool, share: Option<(u16, Vec<u8>)>, cookie: Option<Vec<u8>>, hrr: bool }
 
-fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
+pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
     let random = m.get(2..34).ok_or_else(short)?;
     let sid = *m.get(34).ok_or_else(short)? as usize;
     let mut p = 35 + sid;
@@ -261,9 +261,9 @@ fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u8]) -> Resu
         }
         _ => match parse_spki(&spki) {
             Ok(AnyPub::Ec(k)) if scheme == 0x0403 => k.verify_der(content, sig),
-            Ok(AnyPub::Rsa(k)) if scheme == 0x0804 => k.verify_pss_with::<Sha256>(content, sig),
-            Ok(AnyPub::Rsa(k)) if scheme == 0x0805 => k.verify_pss_with::<Sha384>(content, sig),
-            Ok(AnyPub::Rsa(k)) if scheme == 0x0806 => k.verify_pss_with::<crate::stdcrypto::Sha512>(content, sig),
+            Ok(AnyPub::Rsa(k)) if scheme == 0x0804 => k.verify_pss_salt::<Sha256>(content, sig, Some(32)),
+            Ok(AnyPub::Rsa(k)) if scheme == 0x0805 => k.verify_pss_salt::<Sha384>(content, sig, Some(48)),
+            Ok(AnyPub::Rsa(k)) if scheme == 0x0806 => k.verify_pss_salt::<crate::stdcrypto::Sha512>(content, sig, Some(64)),
             Ok(_) => return Err("the server signed with an algorithm that doesn't match its certificate".into()),
             Err(_) => return Err(FALLBACK.into()),               // a key type Nova's TLS 1.3 doesn't know: use TLS 1.2
         },

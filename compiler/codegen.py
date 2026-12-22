@@ -1106,6 +1106,19 @@ class Gen:
             self.emit("}")
             return
         self.emit(self.marker(d.loc))
+        if f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None \
+                and f.ret == INT and "async" not in f.modifiers:
+            # `fun main(): Int`: the number is the program's exit code
+            self.emit("fn main() {")
+            self.emit("    nova_rt::install_panic_hook();")
+            self.emit("    __nova_init();")
+            self.emit("    let __code: i64 = (move || -> i64 {")
+            self.gen_body(f, Ctx(ret=f.ret), indent=2)
+            self.emit("    })();")
+            self.emit("    { use std::io::Write; let _ = std::io::stdout().flush(); }")
+            self.emit("    std::process::exit(__code as i32);")
+            self.emit("}")
+            return
         if f.name == "main" and not getattr(self.c, "lib_mode", False) and getattr(self.c, "run_mode", None) is None:
             ret = f.ret
             self.emit(f"fn main(){r} {{")

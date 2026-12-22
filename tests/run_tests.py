@@ -211,6 +211,20 @@ def main():
         else:
             failed.append("packages")
             print("  FAIL  packages\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
+    # public-key crypto against OpenSSL: random keys and messages, both directions (needs openssl)
+    if shutil.which("openssl") and not TARGET and (flt == "" or flt in "crypto/openssl"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "crypto_diff.py"), "3"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1200)
+        if r.stdout.startswith("skip"):
+            skipped.append("crypto/openssl")
+            print(f"  skip  crypto/openssl ({r.stdout.strip()[6:]})")
+        elif r.returncode == 0:
+            passed += 1
+            last = (r.stdout.strip().splitlines() or [""])[-1]
+            print(f"  ok    crypto/openssl ({last})")
+        else:
+            failed.append("crypto/openssl")
+            print("  FAIL  crypto/openssl\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-40:]))
     # debugging: gdb or lldb stop on .nv lines and show Nova values (skipped with no debugger)
     if not TARGET and (flt == "" or flt in "debugger"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "debug_test.py")], capture_output=True, text=True,

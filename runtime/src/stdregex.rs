@@ -125,6 +125,10 @@ impl<'a> Parser<'a> {
             '$' => Node::End,
             '*' | '+' | '?' => return Err(self.err("nothing to repeat")),
             '(' => {
+                // groups nest by recursion: a limit keeps a hostile pattern from overflowing the stack
+                if self.c[..self.i].iter().filter(|&&ch| ch == '(').count() > 1000 + self.c[..self.i].iter().filter(|&&ch| ch == ')').count() {
+                    return Err(self.err("groups nest too deeply (over 1000 levels)"));
+                }
                 let mut idx = None;
                 if self.eat('?') {
                     let look = match (self.peek(), self.c.get(self.i + 1).copied()) {
@@ -230,7 +234,7 @@ fn item_hit(it: &Item, c: char, icase: bool) -> bool {
 
 struct Program { root: Vec<Vec<Node>>, ngroups: usize, names: Vec<(String, usize)>, flags: Flags, anchored: bool }
 
-struct M<'p> { p: &'p Program, t: &'p [char], caps: RefCell<Vec<Option<(usize, usize)>>>, steps: Cell<u64> }
+struct M<'p> { p: &'p Program, t: &'p [char], caps: RefCell<Vec<Option<(usize, usize)>>>, steps: Cell<u64>, deep: Cell<bool> }
 
 impl<'p> M<'p> {
     fn single(&self, n: &Node, pos: usize) -> Option<bool> {
@@ -249,8 +253,17 @@ impl<'p> M<'p> {
         self.steps.set(s);
         if s > 50_000_000 { panic!("regex is taking too long on this input (catastrophic backtracking)"); }
     }
+    /// False once matching has used the stack it may use: then everything unwinds quickly
+    /// and the match is tried again on a thread with a bigger stack.
+    fn room(&self) -> bool {
+        if self.deep.get() { return false; }
+        let (base, allowed) = STACK.with(|c| c.get());
+        if allowed != 0 && base.saturating_sub(stack_here()) > allowed { self.deep.set(true); return false; }
+        true
+    }
     fn seq(&self, seq: &[Node], pos: usize, k: &mut dyn FnMut(usize) -> bool) -> bool {
         self.tick();
+        if !self.room() { return false; }
         let Some(n) = seq.first() else { return k(pos) };
         let rest = &seq[1..];
         if let Some(hit) = self.single(n, pos) { return hit && self.seq(rest, pos + 1, k); }
@@ -344,6 +357,22 @@ impl<'p> M<'p> {
     }
 }
 
+thread_local! {
+    /// (stack address where matching started, bytes it may use); 0 = no guard
+    static STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+#[inline(never)]
+fn stack_here() -> usize { let x = 0u8; std::hint::black_box(&x) as *const u8 as usize }
+
+fn with_stack_guard<T>(allowed: usize, f: impl FnOnce() -> T) -> T {
+    let old = STACK.with(|c| c.replace((stack_here(), allowed)));
+    struct Restore((usize, usize));
+    impl Drop for Restore { fn drop(&mut self) { STACK.with(|c| c.set(self.0)); } }
+    let _r = Restore(old);
+    f()
+}
+
 /// A compiled regular expression.
 #[derive(Clone)]
 pub struct NRegex(Arc<Program>, Str);
@@ -383,22 +412,43 @@ impl NRegex {
     }
     pub fn pattern(&self) -> Str { self.1.clone() }
 
+    /// Matching recurses about once per repetition of a group, so a long text could overflow
+    /// the stack (which aborts the program). Short texts match on this thread with a guard;
+    /// long ones on a thread with a stack sized for the text. Past that, a clear error.
     fn at(&self, t: &Arc<Vec<char>>, from: usize, full: bool) -> Option<NRegexMatch> {
+        if let Ok(r) = with_stack_guard(256 * 1024, || self.at_inner(t, from, full)) { return r; }
+        let cap: usize = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 128 << 20 };
+        let size = t.len().saturating_mul(4096).clamp(16 << 20, cap);
+        let r = std::thread::scope(|sc| {
+            let h = std::thread::Builder::new().name("regex".into()).stack_size(size)
+                .spawn_scoped(sc, || with_stack_guard(size - (2 << 20), || self.at_inner(t, from, full)))
+                .expect("can't start a thread for the regex");
+            match h.join() { Ok(r) => r, Err(e) => std::panic::resume_unwind(e) }
+        });
+        match r {
+            Ok(m) => m,
+            Err(()) => panic!("regex: the text is too long for this pattern's repeated group (matching nests too deeply)"),
+        }
+    }
+
+    /// Err(()) when matching ran out of stack (see `at`).
+    fn at_inner(&self, t: &Arc<Vec<char>>, from: usize, full: bool) -> Result<Option<NRegexMatch>, ()> {
         let prog = &*self.0;
         let last = if prog.anchored { from.min(0).max(from) } else { t.len() };
         let mut start = from;
         loop {
-            if prog.anchored && start > 0 { return None; }
-            let m = M { p: prog, t, caps: RefCell::new(vec![None; prog.ngroups + 1]), steps: Cell::new(0) };
+            if prog.anchored && start > 0 { return Ok(None); }
+            let m = M { p: prog, t, caps: RefCell::new(vec![None; prog.ngroups + 1]), steps: Cell::new(0), deep: Cell::new(false) };
             let mut end = None;
             let root = Node::Group(prog.root.clone(), None);
             let ok = m.seq(std::slice::from_ref(&root), start, &mut |e| { if full && e != t.len() { return false; } end = Some(e); true });
+            if m.deep.get() { return Err(()); }
             if ok {
                 let mut caps = m.caps.into_inner();
                 caps[0] = Some((start, end.unwrap()));
-                return Some(NRegexMatch { text: t.clone(), caps, names: Arc::new(prog.names.clone()) });
+                return Ok(Some(NRegexMatch { text: t.clone(), caps, names: Arc::new(prog.names.clone()) }));
             }
-            if full || start >= last { return None; }
+            if full || start >= last { return Ok(None); }
             start += 1;
         }
     }

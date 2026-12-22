@@ -16,9 +16,11 @@ fn s(x: impl Into<String>) -> Str { Str::from(x.into()) }
 struct P<'a> { b: &'a [u8], i: usize, src: &'a str }
 impl<'a> P<'a> {
     fn err(&self, msg: &str) -> Str {
-        let before = &self.src[..self.i.min(self.src.len())];
+        let mut end = self.i.min(self.src.len());
+        while !self.src.is_char_boundary(end) { end -= 1; }       // never cut a character in two
+        let before = &self.src[..end];
         let line = before.matches('\n').count() + 1;
-        let col = before.len() - before.rfind('\n').map(|p| p + 1).unwrap_or(0) + 1;
+        let col = before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..].chars().count() + 1;
         s(format!("JSON error at line {}, column {}: {}", line, col, msg))
     }
     fn ws(&mut self) { while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') { self.i += 1; } }
@@ -341,23 +343,25 @@ impl NCsv {
 
 // ---------------------------------------------------------------- TOML (v1.0, values become Json)
 
-struct T<'a> { src: &'a str, i: usize }
+struct T<'a> { src: &'a str, i: usize, depth: usize }
 pub struct NToml;
 
 impl<'a> T<'a> {
     fn rest(&self) -> &'a str { &self.src[self.i..] }
+    /// Step past the character at i (never into the middle of one).
+    fn bump(&mut self) { self.i += self.rest().chars().next().map_or(1, |c| c.len_utf8()); }
     fn peek(&self) -> Option<char> { self.rest().chars().next() }
     fn err(&self, msg: &str) -> Str {
-        let line = self.src[..self.i].matches('\n').count() + 1;
+        let line = self.src.as_bytes()[..self.i.min(self.src.len())].iter().filter(|&&c| c == b'\n').count() + 1;
         s(format!("TOML error at line {}: {}", line, msg))
     }
-    fn sp(&mut self) { while matches!(self.peek(), Some(' ') | Some('\t')) { self.i += 1; } }
+    fn sp(&mut self) { while matches!(self.peek(), Some(' ') | Some('\t')) { self.bump(); } }
     fn comment_eol(&mut self) -> Result<(), Str> {
         self.sp();
-        if self.peek() == Some('#') { while !matches!(self.peek(), None | Some('\n')) { self.i += 1; } }
+        if self.peek() == Some('#') { while let Some(c) = self.peek() { if c == '\n' { break; } self.i += c.len_utf8(); } }
         match self.peek() {
             None => Ok(()),
-            Some('\n') => { self.i += 1; Ok(()) }
+            Some('\n') => { self.bump(); Ok(()) }
             Some('\r') if self.rest().starts_with("\r\n") => { self.i += 2; Ok(()) }
             _ => Err(self.err("expected the end of the line")),
         }
@@ -365,8 +369,8 @@ impl<'a> T<'a> {
     fn ws_all(&mut self) {
         loop {
             match self.peek() {
-                Some(' ') | Some('\t') | Some('\n') | Some('\r') => self.i += 1,
-                Some('#') => while !matches!(self.peek(), None | Some('\n')) { self.i += 1; },
+                Some(' ') | Some('\t') | Some('\n') | Some('\r') => self.bump(),
+                Some('#') => while let Some(c) = self.peek() { if c == '\n' { break; } self.i += c.len_utf8(); },
                 _ => break,
             }
         }
@@ -378,7 +382,7 @@ impl<'a> T<'a> {
             Some('\'') => self.literal_string(),
             _ => {
                 let st = self.i;
-                while self.peek().map_or(false, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { self.i += 1; }
+                while self.peek().map_or(false, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { self.bump(); }
                 if st == self.i { return Err(self.err("expected a key")); }
                 Ok(self.src[st..self.i].to_string())
             }
@@ -386,15 +390,15 @@ impl<'a> T<'a> {
     }
     fn key(&mut self) -> Result<Vec<String>, Str> {
         let mut k = vec![self.key_part()?];
-        loop { self.sp(); if self.peek() == Some('.') { self.i += 1; k.push(self.key_part()?); } else { return Ok(k); } }
+        loop { self.sp(); if self.peek() == Some('.') { self.bump(); k.push(self.key_part()?); } else { return Ok(k); } }
     }
     fn basic_string(&mut self) -> Result<String, Str> {
         let multi = self.rest().starts_with("\"\"\"");
         self.i += if multi { 3 } else { 1 };
-        if multi && self.rest().starts_with('\n') { self.i += 1; }
+        if multi && self.rest().starts_with('\n') { self.bump(); }
         let mut out = String::new();
         loop {
-            if multi && self.rest().starts_with("\"\"\"") { self.i += 3; while self.peek() == Some('"') { out.push('"'); self.i += 1; } return Ok(out); }
+            if multi && self.rest().starts_with("\"\"\"") { self.i += 3; while self.peek() == Some('"') { out.push('"'); self.bump(); } return Ok(out); }
             let c = self.peek().ok_or_else(|| self.err("unterminated string"))?;
             self.i += c.len_utf8();
             match c {
@@ -413,7 +417,7 @@ impl<'a> T<'a> {
                             out.push(char::from_u32(cp).ok_or_else(|| self.err("bad unicode escape"))?);
                             self.i += n;
                         }
-                        '\n' | ' ' | '\t' | '\r' if multi => { while matches!(self.peek(), Some(' ') | Some('\t') | Some('\n') | Some('\r')) { self.i += 1; } }
+                        '\n' | ' ' | '\t' | '\r' if multi => { while matches!(self.peek(), Some(' ') | Some('\t') | Some('\n') | Some('\r')) { self.bump(); } }
                         _ => return Err(self.err("bad escape")),
                     }
                 }
@@ -424,7 +428,7 @@ impl<'a> T<'a> {
     fn literal_string(&mut self) -> Result<String, Str> {
         let multi = self.rest().starts_with("'''");
         self.i += if multi { 3 } else { 1 };
-        if multi && self.rest().starts_with('\n') { self.i += 1; }
+        if multi && self.rest().starts_with('\n') { self.bump(); }
         let end = if multi { "'''" } else { "'" };
         let k = self.rest().find(end).ok_or_else(|| self.err("unterminated string"))?;
         let t = self.rest()[..k].to_string();
@@ -433,48 +437,56 @@ impl<'a> T<'a> {
         Ok(t)
     }
     fn value(&mut self) -> Result<NJson, Str> {
+        // arrays and inline tables nest; a limit keeps hostile input from overflowing the stack
+        if self.depth > 512 { return Err(self.err("nested too deeply")); }
+        self.depth += 1;
+        let v = self.value_inner();
+        self.depth -= 1;
+        v
+    }
+    fn value_inner(&mut self) -> Result<NJson, Str> {
         self.sp();
         match self.peek() {
             Some('"') => Ok(NJson::ofStr(s(self.basic_string()?))),
             Some('\'') => Ok(NJson::ofStr(s(self.literal_string()?))),
             Some('[') => {
-                self.i += 1;
+                self.bump();
                 let mut a = vec![];
                 loop {
                     self.ws_all();
-                    if self.peek() == Some(']') { self.i += 1; return Ok(j(J::Arr(a))); }
+                    if self.peek() == Some(']') { self.bump(); return Ok(j(J::Arr(a))); }
                     a.push(self.value()?);
                     self.ws_all();
                     match self.peek() {
-                        Some(',') => self.i += 1,
-                        Some(']') => { self.i += 1; return Ok(j(J::Arr(a))); }
+                        Some(',') => self.bump(),
+                        Some(']') => { self.bump(); return Ok(j(J::Arr(a))); }
                         _ => return Err(self.err("expected ',' or ']' in an array")),
                     }
                 }
             }
             Some('{') => {
-                self.i += 1;
+                self.bump();
                 let mut t = NJson::obj();
                 self.sp();
-                if self.peek() == Some('}') { self.i += 1; return Ok(t); }
+                if self.peek() == Some('}') { self.bump(); return Ok(t); }
                 loop {
                     let k = self.key()?;
                     self.sp();
                     if self.peek() != Some('=') { return Err(self.err("expected '='")); }
-                    self.i += 1;
+                    self.bump();
                     let v = self.value()?;
                     t = insert(&t, &k, v).map_err(|m| self.err(&m))?;
                     self.sp();
                     match self.peek() {
-                        Some(',') => self.i += 1,
-                        Some('}') => { self.i += 1; return Ok(t); }
+                        Some(',') => self.bump(),
+                        Some('}') => { self.bump(); return Ok(t); }
                         _ => return Err(self.err("expected ',' or '}' in an inline table")),
                     }
                 }
             }
             _ => {
                 let st = self.i;
-                while self.peek().map_or(false, |c| !matches!(c, ',' | ']' | '}' | '#' | '\n' | '\r')) { self.i += 1; }
+                while self.peek().map_or(false, |c| !matches!(c, ',' | ']' | '}' | '#' | '\n' | '\r')) { self.bump(); }
                 let raw = self.src[st..self.i].trim_end();
                 self.i = st + raw.len();
                 scalar(raw).ok_or_else(|| self.err(&format!("bad value '{}'", raw)))
@@ -540,7 +552,7 @@ fn at_path(t: &NJson, path: &[String], f: &mut dyn FnMut(&NJson) -> Result<NJson
 
 impl NToml {
     pub fn parse(text: Str) -> Result<NJson, Str> {
-        let mut p = T { src: text.as_str(), i: 0 };
+        let mut p = T { src: text.as_str(), i: 0, depth: 0 };
         let mut root = NJson::obj();
         let mut table: Vec<String> = vec![];
         let mut seen_tables: Vec<Vec<String>> = vec![];

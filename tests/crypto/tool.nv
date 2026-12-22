@@ -1,0 +1,59 @@
+// A small command-line tool over Nova's public-key crypto, for tests/crypto_diff.py:
+// it signs, verifies, encrypts and decrypts files so the results can be checked with OpenSSL.
+//   tool <command> <key.pem> <input> [<second input> | <output>]
+
+fun bytes(path: String): List<UInt8> = Fs.readBytes(path)!!
+
+fun fail(msg: String): Int {
+    println("error: $msg")
+    return 2
+}
+
+fun main(): Int {
+    val a = Os.args()
+    if (a.size < 3) {
+        return fail("usage: tool <command> <key.pem> <input> [file]")
+    }
+    val cmd = a[0]
+    if (cmd == "gen-rsa") {
+        Fs.writeText(a[2], RsaPrivateKey.generate(a[1].toInt()!!).toPem())!!
+        return 0
+    }
+    if (cmd == "gen-ec") {
+        Fs.writeText(a[2], EcdsaPrivateKey.generate().toPem())!!
+        return 0
+    }
+    val pem = Fs.readText(a[1])!!
+    val input = bytes(a[2])
+    when (cmd) {
+        "sign-pkcs1" -> Fs.writeBytes(a[3], ref RsaPrivateKey.fromPem(pem)!!.signPkcs1(ref input))!!
+        "sign-pss" -> Fs.writeBytes(a[3], ref RsaPrivateKey.fromPem(pem)!!.signPss(ref input))!!
+        "sign-ec" -> Fs.writeBytes(a[3], ref EcdsaPrivateKey.fromPem(pem)!!.sign(ref input))!!
+        "verify-pkcs1" -> println(RsaPublicKey.fromPem(pem)!!.verifyPkcs1(ref input, ref bytes(a[3])))
+        "verify-pss" -> println(RsaPublicKey.fromPem(pem)!!.verifyPss(ref input, ref bytes(a[3])))
+        "verify-ec" -> println(EcdsaPublicKey.fromPem(pem)!!.verify(ref input, ref bytes(a[3])))
+        "encrypt" -> Fs.writeBytes(a[3], ref RsaPublicKey.fromPem(pem)!!.encrypt(ref input)!!)!!
+        "decrypt" -> {
+            val r = RsaPrivateKey.fromPem(pem)!!.decrypt(ref input)
+            if (r.isErr()) {
+                println("refused")
+            } else {
+                Fs.writeBytes(a[3], ref r!!)!!
+                println("ok")
+            }
+        }
+        "ecdh" -> Fs.writeBytes(a[3], ref EcdsaPrivateKey.fromPem(pem)!!.sharedSecret(ref EcdsaPublicKey.fromPem(Utf8.decode(ref input)!!)!!))!!
+        "load-private" -> {
+            val rsa = RsaPrivateKey.fromPem(pem)
+            val ec = EcdsaPrivateKey.fromPem(pem)
+            println(if (rsa.isOk() || ec.isOk()) "loaded" else "refused")
+        }
+        "load-public" -> {
+            val rsa = RsaPublicKey.fromPem(pem)
+            val ec = EcdsaPublicKey.fromPem(pem)
+            println(if (rsa.isOk() || ec.isOk()) "loaded" else "refused")
+        }
+        else -> return fail("unknown command $cmd")
+    }
+    return 0
+}

@@ -1,0 +1,10 @@
+// `fun main(): Int`: the number becomes the exit code (0 here, so the test passes)
+
+fun main(): Int {
+    val args = Os.args()
+    println("args: ${args.size}")
+    if (args.size > 5) {
+        return 2
+    }
+    return 0
+}

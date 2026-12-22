@@ -1,0 +1,246 @@
+//! Fuzz tests: every parser that reads outside input (network, files, keys) is fed thousands
+//! of damaged and random inputs, built by mutating valid ones. A parser may refuse an input,
+//! but it must never panic, hang or use unbounded memory.
+//!
+//!     cargo test --release --lib fuzz                      (2,000 inputs per parser)
+//!     NOVA_FUZZ_ITERS=200000 cargo test --release --lib fuzz
+#![cfg(test)]
+
+use crate::Str;
+use std::io::Cursor;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Rng { Rng(seed ^ 0x9e37_79b9_7f4a_7c15) }
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize { if n == 0 { 0 } else { (self.next() % n as u64) as usize } }
+    fn byte(&mut self) -> u8 { self.next() as u8 }
+}
+
+fn iterations() -> usize {
+    std::env::var("NOVA_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)
+}
+
+const INTERESTING: [u8; 10] = [0, 1, 0x7f, 0x80, 0xff, 0xfe, 0x40, 0x3f, 0x20, 0x0a];
+
+/// One damaged copy of `seed`: a few random edits of several kinds.
+fn mutate(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
+    let mut v = seed.to_vec();
+    let edits = 1 + rng.below(4);
+    for _ in 0..edits {
+        match rng.below(9) {
+            0 if !v.is_empty() => { let i = rng.below(v.len()); v[i] ^= 1 << rng.below(8); }
+            1 if !v.is_empty() => { let i = rng.below(v.len()); v[i] = rng.byte(); }
+            2 if !v.is_empty() => { let i = rng.below(v.len()); v[i] = INTERESTING[rng.below(INTERESTING.len())]; }
+            3 => { let i = rng.below(v.len() + 1); let n = 1 + rng.below(16); for _ in 0..n { v.insert(i, rng.byte()); } }
+            4 if !v.is_empty() => { let i = rng.below(v.len()); let n = 1 + rng.below(16.min(v.len() - i)); v.drain(i..i + n); }
+            5 if !v.is_empty() => { let n = rng.below(v.len()); v.truncate(n); }
+            6 if !v.is_empty() => {
+                // copy a chunk somewhere else (repeats structures: lengths, nesting)
+                let i = rng.below(v.len());
+                let n = 1 + rng.below(32.min(v.len() - i));
+                let chunk = v[i..i + n].to_vec();
+                let at = rng.below(v.len() + 1);
+                for (k, b) in chunk.into_iter().enumerate() { v.insert(at + k, b); }
+            }
+            7 if v.len() >= 2 => {
+                // a big-endian length field set to an extreme value
+                let i = rng.below(v.len() - 1);
+                let x = [0u16, 1, 0x7fff, 0x8000, 0xffff][rng.below(5)];
+                v[i] = (x >> 8) as u8;
+                v[i + 1] = x as u8;
+            }
+            _ => { let n = rng.below(64); v = (0..n).map(|_| rng.byte()).collect(); }
+        }
+    }
+    v
+}
+
+/// Run `f` on `iterations()` mutated inputs; report the first input that panics.
+fn fuzz(name: &str, seeds: &[Vec<u8>], f: impl Fn(&[u8])) {
+    let mut rng = Rng::new(name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
+    for seed in seeds {
+        if catch_unwind(AssertUnwindSafe(|| f(seed))).is_err() {
+            panic!("{}: panicked on a seed input", name);
+        }
+    }
+    for i in 0..iterations() {
+        let seed = &seeds[i % seeds.len()];
+        let input = mutate(&mut rng, seed);
+        if catch_unwind(AssertUnwindSafe(|| f(&input))).is_err() {
+            let hex: String = input.iter().take(512).map(|b| format!("{:02x}", b)).collect();
+            panic!("{}: panicked on input #{} ({} bytes): {}", name, i, input.len(), hex);
+        }
+    }
+}
+
+fn text(b: &[u8]) -> Str { Str::from(String::from_utf8_lossy(b).into_owned()) }
+
+#[test]
+fn fuzz_json_toml_csv() {
+    let seeds: Vec<Vec<u8>> = [
+        r#"{"a": [1, 2.5e10, -3, true, false, null], "b": {"c": "d\u00e9\n\"x\""}}"#,
+        r#"[[[[[[[[1]]]]]]]], "\ud83d\ude00", 0.0000001, -0, 1E+2"#,
+        "title = \"x\"\n[server]\nport = 8080\nhosts = [\"a\", \"b\"]\n[[items]]\nname = 'q'\nwhen = 2024-01-02T03:04:05Z\n",
+        "a,b,c\n1,\"two, three\",\"say \"\"hi\"\"\"\n4,5,6\n",
+    ].iter().map(|s| s.as_bytes().to_vec()).collect();
+    fuzz("json", &seeds, |b| { let _ = crate::stddata::NJson::parse(text(b)); });
+    fuzz("toml", &seeds, |b| { let _ = crate::stddata::NToml::parse(text(b)); });
+    fuzz("csv", &seeds, |b| { let _ = crate::stddata::NCsv::parse(text(b), Str::from(",")); });
+    // very deep nesting is refused, not a stack overflow (which would abort the program)
+    let deep = "[".repeat(200_000);
+    assert!(crate::stddata::NJson::parse(Str::from(deep.as_str())).is_err());
+    let deep = format!("a = {}", "[".repeat(200_000));
+    let _ = crate::stddata::NToml::parse(Str::from(deep.as_str()));
+}
+
+#[test]
+fn fuzz_regex() {
+    let seeds: Vec<Vec<u8>> = ["(a|b)*c+?[x-z]{2,3}$", r"^(?<y>\d{4})-(\d\d)\b(?=x)(?!y)", r"(?i)h(e|a)llo\s+\w*",
+                               "[^\\]]+.(?<=a)b", "a{0,1000}"]
+        .iter().map(|s| s.as_bytes().to_vec()).collect();
+    let texts = ["", "abc", "aaaaaaaaaaaaaaaaaaaa!", "2024-05-06x", "hello   world", "]]]x"];
+    // deeply nested patterns are refused or handled, not a stack overflow
+    for deep in ["(".repeat(100_000) + "a" + &")".repeat(100_000), "[".repeat(100_000), "a*".repeat(50_000)] {
+        if let Ok(re) = crate::stdregex::NRegex::compile(Str::from(deep.as_str()), false, false) {
+            let _ = re.find(Str::from("aaaa"));
+        }
+    }
+    fuzz("regex", &seeds, |b| {
+        if let Ok(re) = crate::stdregex::NRegex::compile(text(b), false, false) {
+            for t in texts { let _ = re.find(Str::from(t)); }
+        }
+    });
+}
+
+#[test]
+fn fuzz_compression() {
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).chain(b"hello hello hello world".iter().copied()).collect();
+    let deflated = crate::stdcompress::deflate(&data, 6);
+    let gz = crate::stdcompress::NGzip::compress(&data, 6);
+    let mut zw = crate::stdcompress::NZipWriter::create(6, false);
+    zw.add(Str::from("a.txt"), &data);
+    zw.add(Str::from("dir/b.bin"), &vec![1, 2, 3]);
+    let zip = zw.finish();
+    let mut zw64 = crate::stdcompress::NZipWriter::create(0, true);
+    zw64.add(Str::from("c"), &b"zip64".to_vec());
+    let zip64 = zw64.finish();
+    const LIMIT: usize = 1 << 20;
+    fuzz("inflate", &[deflated], |b| { let _ = crate::stdcompress::inflate(b, LIMIT); });
+    fuzz("gzip", &[gz.clone()], |b| { let _ = crate::stdcompress::gzip_decompress(b, LIMIT); });
+    fuzz("zlib", &[crate::stdcompress::zlib_compress(&data, 9)], |b| { let _ = crate::stdcompress::zlib_decompress(b, LIMIT); });
+    fuzz("zip", &[zip, zip64], |b| {
+        if let Ok(z) = crate::stdcompress::NZipArchive::parse(b.to_vec()) {
+            for e in z.names() { let _ = z.read(e); }
+        }
+    });
+    // a decompression bomb stops at the limit
+    let bomb = crate::stdcompress::deflate(&vec![0u8; 50 << 20], 9);
+    assert!(crate::stdcompress::inflate(&bomb, LIMIT).is_err());
+}
+
+#[test]
+fn fuzz_http() {
+    // HPACK and Huffman (HTTP/2 headers)
+    let hpack: Vec<Vec<u8>> = vec![
+        vec![0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff],
+        vec![0x48, 0x03, 0x33, 0x30, 0x32, 0x58, 0x07, 0x70, 0x72, 0x69, 0x76, 0x61, 0x74, 0x65, 0x3f, 0xe1, 0x1f],
+        vec![0x00, 0x03, b'a', b'b', b'c', 0x03, b'x', b'y', b'z', 0x10, 0x01, b'k', 0x01, b'v'],
+    ];
+    fuzz("hpack", &hpack, |b| { let _ = crate::stdh2::Decoder::default().decode(b); });
+    fuzz("huffman", &[vec![0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]],
+         |b| { let _ = crate::stdh2::huff_decode(b); });
+    // HTTP/2 frames
+    let frames = vec![
+        vec![0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100],
+        vec![0, 0, 5, 1, 4, 0, 0, 0, 1, 0x82, 0x86, 0x84, 0x41, 0x80, 0, 0, 0, 0, 1, 0, 0, 0, 1],
+        vec![0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+    ];
+    fuzz("h2 frames", &frames, |b| {
+        let mut c = Cursor::new(b.to_vec());
+        while crate::stdh2::read_frame(&mut c, 16384).is_ok() {}
+    });
+    // HTTP/1.1 headers and URLs
+    let heads = vec![b"Host: example.com\r\nContent-Length: 12\r\nX-A: b, c\r\n\r\n".to_vec(),
+                     b"Transfer-Encoding: chunked\r\nCookie: a=b; c=d\r\n\r\nbody".to_vec()];
+    fuzz("http headers", &heads, |b| { let _ = crate::stdnet::read_headers(&mut Cursor::new(b.to_vec())); });
+    let urls: Vec<Vec<u8>> = ["https://user@example.com:8443/a/b?c=d#e", "http://[::1]:80/", "http://x"]
+        .iter().map(|s| s.as_bytes().to_vec()).collect();
+    fuzz("urls", &urls, |b| { let _ = crate::stdnet::parse_url(&String::from_utf8_lossy(b)); });
+}
+
+#[test]
+fn fuzz_tls13_server_hello() {
+    // a ServerHello body: version, random, session id, suite, compression, extensions
+    let mut sh = vec![3, 3];
+    sh.extend([0x11u8; 32]);
+    sh.push(32);
+    sh.extend([0x22u8; 32]);
+    sh.extend([0x13, 0x01, 0x00]);
+    let mut ext = vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];                  // supported_versions
+    ext.extend([0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);          // key_share x25519
+    ext.extend([0x33u8; 32]);
+    sh.extend((ext.len() as u16).to_be_bytes());
+    sh.extend(ext);
+    fuzz("tls13 server hello", &[sh], |b| { let _ = crate::stdtls13::parse_server_hello(b); });
+}
+
+#[test]
+fn fuzz_keys_and_signatures() {
+    use crate::stdpk::*;
+    let ec = EcPriv::generate();
+    let ec_pem = pem_encode("PRIVATE KEY", &ec.to_pkcs8());
+    let ec_pub = pem_encode("PUBLIC KEY", &ec.pub_.to_spki());
+    let rsa = RsaPriv::generate(2048).unwrap();
+    let rsa_pem = pem_encode("RSA PRIVATE KEY", &rsa.to_pkcs1());
+    let rsa_pub = pem_encode("PUBLIC KEY", &rsa.public().to_spki());
+    let pems: Vec<Vec<u8>> = [&ec_pem, &ec_pub, &rsa_pem, &rsa_pub].iter().map(|s| s.as_bytes().to_vec()).collect();
+    fuzz("pem keys", &pems, |b| {
+        let t = String::from_utf8_lossy(b);
+        let _ = parse_private(&t);
+        let _ = parse_public(&t);
+    });
+    let ders = vec![ec.to_pkcs8(), ec.pub_.to_spki(), rsa.to_pkcs8(), rsa.public().to_spki(), ec.to_sec1(true)];
+    fuzz("der keys", &ders, |b| {
+        let _ = parse_pkcs8(b);
+        let _ = parse_spki(b);
+        let _ = spki_of_cert(b);
+        let _ = EcPriv::from_sec1(b);
+        let _ = RsaPriv::from_pkcs1(b);
+        let _ = RsaPub::from_der(b);
+    });
+    let msg = b"fuzz me";
+    let ec_sig = ec.sign_der(msg);
+    let pk = ec.pub_.clone();
+    fuzz("ecdsa signatures", &[ec_sig.clone(), ec.sign_raw(msg)], |b| {
+        assert!(!pk.verify_der(msg, b) || b == ec_sig.as_slice() || b.len() > ec_sig.len(),
+                "a damaged ECDSA signature was accepted");
+        let _ = pk.verify_raw(msg, b);
+    });
+    fuzz("ec points", &[ec.pub_.point()], |b| { let _ = EcPub::from_point(b); });
+    let rp = rsa.public();
+    let sig1 = rsa.sign_pkcs1(msg);
+    let sig2 = rsa.sign_pss(msg);
+    let enc = rp.encrypt_oaep(b"secret").unwrap();
+    fuzz("rsa signatures", &[sig1.clone(), sig2.clone(), enc], |b| {
+        assert!(!rp.verify_pkcs1(msg, b) || b == sig1.as_slice(), "a damaged PKCS#1 signature was accepted");
+        let _ = rp.verify_pss(msg, b);
+        let _ = rsa.decrypt_oaep(b);
+    });
+}
+
+#[test]
+fn fuzz_text_formats() {
+    let seeds: Vec<Vec<u8>> = ["SGVsbG8sIHdvcmxkIQ==", "48656c6c6f", "2024-02-29T23:59:60.123+05:30", "1999-12-31 00:00"]
+        .iter().map(|s| s.as_bytes().to_vec()).collect();
+    fuzz("base64", &seeds, |b| { let _ = crate::stdcrypto::b64_decode_any(&String::from_utf8_lossy(b)); });
+    fuzz("hex", &seeds, |b| { let _ = crate::stdhash::NHex::decode(text(b)); });
+    fuzz("datetime", &seeds, |b| { let _ = crate::stdtime::NDateTime::parse(text(b)); });
+}

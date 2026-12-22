@@ -23,6 +23,7 @@ PAGES = [
     ("stdlib.html", "Standard library", ["Standard library"]),
     ("api.html", "API reference", ["@api"]),
     ("internals.html", "How it works", ["How it works"]),
+    ("security.html", "Security review", ["@docs/security-review.md"]),
     ("roadmap.html", "Roadmap", ["Roadmap", "License"]),
 ]
 
@@ -485,7 +486,7 @@ def build(out_dir):
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     intro, sections = split_sections(readme)
     anchor_page = collect_anchor_pages(sections, PAGES)
-    md_pages = {"docs/editors.md": "editors.html", "docs/debugging.md": "debugging.html", "README.md": "index.html"}
+    md_pages = {"docs/editors.md": "editors.html", "docs/debugging.md": "debugging.html", "docs/security-review.md": "security.html", "README.md": "index.html"}
 
     def fixer_for(base_dir):
         def fix(href):

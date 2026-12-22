@@ -809,3 +809,4 @@ impl<F: FnMut()> Drop for NDeferGuard<F> {
         }
     }
 }
+mod fuzz;

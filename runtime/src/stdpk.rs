@@ -54,10 +54,14 @@ pub mod der {
                 let k = len & 0x7f;
                 if k == 0 || k > 4 { return Err(bad()); }
                 len = 0;
-                for _ in 0..k { len = (len << 8) | *self.b.get(q).ok_or_else(bad)? as usize; q += 1; }
+                for _ in 0..k {
+                    len = len.checked_mul(256).ok_or_else(bad)? | *self.b.get(q).ok_or_else(bad)? as usize;
+                    q += 1;
+                }
             }
-            let content = self.b.get(q..q + len).ok_or_else(bad)?;
-            self.p = q + len;
+            let end = q.checked_add(len).ok_or_else(bad)?;      // no overflow, even with 32-bit sizes
+            let content = self.b.get(q..end).ok_or_else(bad)?;
+            self.p = end;
             Ok((tag, content))
         }
         pub fn expect(&mut self, tag: u8) -> R<&'a [u8]> {
@@ -92,8 +96,8 @@ pub fn pem_decode(text: &str) -> R<(String, Vec<u8>)> {
     let label = rest[..label_end].to_string();
     let body_start = label_end + 5;
     let end_marker = format!("-----END {}-----", label);
-    let end = rest.find(&end_marker).ok_or_else(|| format!("the PEM text has no {} line", end_marker))?;
-    let b64: String = rest[body_start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    let end = rest[body_start..].find(&end_marker).ok_or_else(|| format!("the PEM text has no {} line", end_marker))?;
+    let b64: String = rest[body_start..body_start + end].chars().filter(|c| !c.is_whitespace()).collect();
     if b64.contains(':') { return Err("encrypted PEM keys aren't supported; decrypt it first (openssl pkey -in key.pem)".into()); }
     let bytes = crate::stdcrypto::b64_decode_any(&b64).ok_or("the PEM text is damaged (bad base64)")?;
     Ok((label, bytes))
@@ -146,7 +150,10 @@ impl RsaPub {
     pub fn verify_pss(&self, msg: &[u8], sig: &[u8]) -> bool { self.verify_pss_with::<Sha256>(msg, sig) }
 
     /// RSASSA-PSS with the hash D (TLS 1.3 servers may use SHA-384 or SHA-512); any salt length.
-    pub fn verify_pss_with<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> bool {
+    pub fn verify_pss_with<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> bool { self.verify_pss_salt::<D>(msg, sig, None) }
+
+    /// RSASSA-PSS where the salt must be `salt_len` bytes (TLS 1.3: the hash length).
+    pub fn verify_pss_salt<D: Digest>(&self, msg: &[u8], sig: &[u8], salt_len: Option<usize>) -> bool {
         let hl = D::OUT;
         let k = self.size();
         if sig.len() != k { return false; }
@@ -164,6 +171,7 @@ impl RsaPub {
         // any salt length: zeros, then 0x01, then the salt
         let one = match db.iter().position(|&b| b != 0) { Some(i) if db[i] == 1 => i, _ => return false };
         let salt = &db[one + 1..];
+        if let Some(want) = salt_len { if salt.len() != want { return false; } }
         let mut m2 = vec![0u8; 8];
         m2.extend_from_slice(&D::hash(msg));
         m2.extend_from_slice(salt);
@@ -200,7 +208,11 @@ impl RsaPub {
 }
 
 fn check_rsa(n: &Big, e: &Big) -> R<()> {
-    if n.bits() < 1024 || !n.is_odd() || e.bits() < 2 || !e.is_odd() { return Err("this RSA key isn't usable (too small or malformed)".into()); }
+    // 1024 bits is accepted for checking old signatures; e is capped so a hostile key can't
+    // make verification slow, and n is capped at 16384 bits for the same reason
+    if n.bits() < 1024 || n.bits() > 16384 || !n.is_odd() || e.bits() < 2 || e.bits() > 64 || !e.is_odd() {
+        return Err("this RSA key isn't usable (too small, too large or malformed)".into());
+    }
     Ok(())
 }
 
@@ -225,8 +237,8 @@ impl RsaPriv {
             let coprime = |p: &Big| p.sub(&Big::one()).rem_u64(65537) != 0;
             let p = random_prime(bits / 2, coprime);
             let q = random_prime(bits / 2, coprime);
-            if p == q { continue; }
             let (p, q) = if p.cmp(&q) == Ordering::Greater { (p, q) } else { (q, p) };
+            if p.sub(&q).bits() <= bits / 2 - 100 { continue; }      // |p - q| > 2^(bits/2 - 100)
             let n = p.mul(&q);
             if n.bits() != bits { continue; }
             let p1 = p.sub(&Big::one());
@@ -297,7 +309,8 @@ impl RsaPriv {
         let mut start = 0usize;
         for (i, &b) in db[32..].iter().enumerate() {
             let is_one = (b == 1) as u8 & (1 - found);
-            if is_one == 1 { start = 32 + i + 1; }
+            let take = (is_one as usize).wrapping_neg();          // all ones at the first 0x01
+            start = (start & !take) | ((32 + i + 1) & take);
             ok &= found | (b == 0) as u8 | (b == 1) as u8;
             found |= is_one;
         }
@@ -317,7 +330,13 @@ impl RsaPriv {
         let _version = d.int()?;
         let (n, e, dd, p, q, dp, dq, qinv) = (d.int()?, d.int()?, d.int()?, d.int()?, d.int()?, d.int()?, d.int()?, d.int()?);
         check_rsa(&n, &e)?;
-        if p.mul(&q) != n { return Err("this RSA private key is damaged (p * q != n)".into()); }
+        let damaged = |what: &str| format!("this RSA private key is damaged ({})", what);
+        if p.mul(&q) != n { return Err(damaged("p * q != n")); }
+        let (p1, q1) = (p.sub(&Big::one()), q.sub(&Big::one()));
+        // the CRT values are what signing uses: check them now rather than fail while signing
+        if dp != dd.rem(&p1) || dq != dd.rem(&q1) { return Err(damaged("the exponents don't match")); }
+        if e.mod_mul(&dp, &p1) != Big::one() || e.mod_mul(&dq, &q1) != Big::one() { return Err(damaged("e and d don't match")); }
+        if qinv.mod_mul(&q, &p) != Big::one() { return Err(damaged("the coefficient is wrong")); }
         Ok(RsaPriv { n, e, d: dd, p, q, dp, dq, qinv })
     }
 }
@@ -423,13 +442,27 @@ impl P256 {
     }
 
     /// k * P with double-and-add-always and branch-free selection.
+    ///
+    /// The scalar is first made exactly 257 bits long (k + n or k + 2n, which give the same
+    /// point because n * P is the point at infinity). Without this, the leading zero bits of k
+    /// would take less time, and the time of many signatures can reveal the nonces' sizes,
+    /// enough to recover the key (the "Minerva" attack).
     fn mul(&self, k: &Big, px: &[u64], py: &[u64]) -> Jac {
+        let k1 = k.rem(&self.n).add(&self.n);
+        let k2 = k1.add(&self.n);
+        let use1 = (k1.bit(256) as u64).wrapping_neg();
+        let mut kl = vec![0u64; 5];
+        for j in 0..5 {
+            let (a, b) = (k1.l.get(j).copied().unwrap_or(0), k2.l.get(j).copied().unwrap_or(0));
+            kl[j] = (a & use1) | (b & !use1);
+        }
+        let bit = |i: usize| (kl[i / 64] >> (i % 64)) & 1;
         let p = Jac { x: px.to_vec(), y: py.to_vec(), z: self.one.clone() };
-        let mut r = Jac { x: self.one.clone(), y: self.one.clone(), z: vec![0; 4] };
+        let mut r = p.clone();                       // bit 256 is always set
         for i in (0..256).rev() {
             r = self.double(&r);
             let t = self.add(&r, &p);
-            let mask = (k.bit(i) as u64).wrapping_neg();
+            let mask = bit(i).wrapping_neg();
             let sel = |a: &Vec<u64>, b: &Vec<u64>| -> Vec<u64> { (0..4).map(|j| (b[j] & mask) | (a[j] & !mask)).collect() };
             r = Jac { x: sel(&r.x, &t.x), y: sel(&r.y, &t.y), z: sel(&r.z, &t.z) };
         }
@@ -471,6 +504,12 @@ impl P256 {
         let b = self.mul(u2, &self.fp.to_m(qx), &self.fp.to_m(qy));
         self.affine(&self.add(&a, &b))
     }
+}
+
+/// Montgomery arithmetic modulo the P-256 group order n.
+fn n_mont() -> &'static Mont {
+    static M: std::sync::OnceLock<Mont> = std::sync::OnceLock::new();
+    M.get_or_init(|| Mont::new(&p256().n))
 }
 
 #[derive(Clone)]
@@ -562,7 +601,14 @@ impl EcPriv {
         let (x1, _) = c.base_mul(&k).expect("bad nonce");
         let r = x1.rem(&c.n);
         let kinv = k.mod_pow_secret(&c.n.sub(&Big::from_u64(2)), &c.n);
-        let s = kinv.mod_mul(&z.mod_add(&r.mod_mul(&self.d, &c.n), &c.n), &c.n);
+        // s = k^-1 (z + r d) mod n, with Montgomery arithmetic so the time doesn't depend on d or k
+        let mn = n_mont();
+        let rd = mn.from_m(&mn.mul_l(&mn.to_m(&r), &mn.to_m(&self.d)));
+        let sum = z.mod_add(&rd, &c.n);
+        let sm = mn.mul_l(&mn.to_m(&kinv), &mn.to_m(&sum));
+        let s = mn.from_m(&sm);
+        // a fault during signing could leak the key: check the signature before releasing it
+        assert!(self.pub_.verify_rs(msg, &r, &s), "ECDSA signing failed its check");
         (r, s)
     }
     pub fn sign_der(&self, msg: &[u8]) -> Vec<u8> { let (r, s) = self.sign_rs(msg); der::seq(&[der::int(&r), der::int(&s)]) }

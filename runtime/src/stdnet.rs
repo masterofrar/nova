@@ -288,7 +288,7 @@ fn to_map(v: &[(String, String)]) -> NMap<Str, Str> {
 }
 
 /// Read headers (after the first line). Fails on oversize input.
-fn read_headers<R: BufRead>(r: &mut R) -> Result<Vec<(String, String)>, (i64, String)> {
+pub(crate) fn read_headers<R: BufRead>(r: &mut R) -> Result<Vec<(String, String)>, (i64, String)> {
     let mut headers = vec![];
     let mut total = 0;
     loop {
@@ -713,8 +713,8 @@ impl NHttpServer {
 static TIMEOUT_MS: AtomicI64 = AtomicI64::new(30_000);
 
 pub struct NHttp;
-struct Url { host: String, port: u16, target: String, tls: bool }
-fn parse_url(u: &str) -> Result<Url, Str> {
+pub(crate) struct Url { host: String, port: u16, target: String, tls: bool }
+pub(crate) fn parse_url(u: &str) -> Result<Url, Str> {
     let (rest, tls) = if let Some(r) = u.strip_prefix("http://") { (r, false) }
         else if let Some(r) = u.strip_prefix("https://") { (r, true) }
         else { return Err(s(format!("'{}' is not an http:// or https:// URL", u))) };

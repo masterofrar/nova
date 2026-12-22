@@ -253,10 +253,14 @@ impl NHex {
     pub fn encode(b: &Vec<u8>) -> Str { s(hex(b)) }
     pub fn encodeText(text: Str) -> Str { s(hex(text.as_str().as_bytes())) }
     pub fn decode(text: Str) -> Result<Vec<u8>, Str> {
-        let t = text.as_str();
+        let t = text.as_str().as_bytes();
         if t.len() % 2 != 0 { return Err(s("hex text must have an even number of digits")); }
-        (0..t.len()).step_by(2)
-            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).map_err(|_| s(format!("not hex: '{}'", &t[i..i + 2]))))
+        let digit = |c: u8| (c as char).to_digit(16).filter(|_| c.is_ascii());
+        t.chunks(2)
+            .map(|pair| match (digit(pair[0]), digit(pair[1])) {
+                (Some(h), Some(l)) => Ok((h * 16 + l) as u8),
+                _ => Err(s(format!("not hex: '{}'", String::from_utf8_lossy(pair)))),
+            })
             .collect()
     }
 }
