@@ -3558,6 +3558,12 @@ class Checker:
             ib = b.inner if isinstance(b, NullableTy) else b
             j = self.join(ia, ib, loc)
             return nullable(j) if j is not ERROR else ERROR
+        if isinstance(a, ResultTy) and isinstance(b, ResultTy) and NOTHING in (a.ok, a.err, b.ok, b.err):
+            # `if (...) Ok(x) else Err(e)`: each side fills in what the other leaves open
+            ok = a.ok if b.ok is NOTHING else b.ok if a.ok is NOTHING else None
+            er = a.err if b.err is NOTHING else b.err if a.err is NOTHING else None
+            if ok is not None and er is not None:
+                return ResultTy(ok, er)
         if isinstance(a, ClassTy) and isinstance(b, ClassTy):
             c = common_ancestor(a.info, b.info)
             if c:
@@ -4538,7 +4544,12 @@ class Checker:
                 self.err(f"`?` propagates errors from a Result; this is a {t}", e.loc)
             return ERROR
         fr = self.ctx.ret
-        if self.ctx.is_lambda or not isinstance(fr, ResultTy):
+        if self.ctx.is_lambda:
+            fr = getattr(self.ctx, "try_result", None) or fr
+        if self.ctx.is_lambda and not isinstance(fr, ResultTy):
+            self.err("`?` can only be used in a lambda whose type says it returns a Result", e.loc,
+                     hint="pass it where a function returning Result<T, E> is expected, or handle the error here")
+        elif not isinstance(fr, ResultTy):
             self.err("`?` can only be used in a function that returns a Result", e.loc,
                      hint="declare the return type as Result<T, E>")
         elif not self.assignable(t.err, fr.err):
@@ -5252,6 +5263,7 @@ class Checker:
         ctx.unsafe = getattr(saved_ctx, "unsafe", False) if saved_ctx else False
         ctx.lambda_label = getattr(lam, "label", None)
         ctx.lambda_returns = []
+        ctx.try_result = ret if isinstance(ret, ResultTy) else getattr(lam, "try_result", None)
         self.ctx = ctx
         self.push_scope()
         tys = []
@@ -5279,6 +5291,12 @@ class Checker:
         elif ret is not UNIT and lam.body.stmts and isinstance(lam.body.stmts[-1], A.ExprStmt):
             last = lam.body.stmts[-1].expr
             self.expect_assignable(last, ret)
+        tr = getattr(lam, "try_result", None)
+        if isinstance(tr, ResultTy) and isinstance(ret, ResultTy):
+            # Ok(x) / Err(e) leave one side open: take it from the Result the caller expects
+            ok = ret.ok if ret.ok is not NOTHING or self.has_tvar(tr.ok) else tr.ok
+            er = ret.err if ret.err is not NOTHING or self.has_tvar(tr.err) else tr.err
+            ret = ResultTy(ok, er)
         lam.param_tys = tys
         lam.ret_ty = ret
         for r in ctx.lambda_returns:
@@ -5917,6 +5935,8 @@ class Checker:
         subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
+        for ta, tv in zip(getattr(e, "type_args", None) or [], m.type_params or []):
+            subst[tv.name] = self.rt(ta)        # obj.method<T>(...)
         saved_native = getattr(self, "_native_call", False)
         self._native_call = getattr(m, "native", None) is not None
         try:
@@ -6144,7 +6164,10 @@ class Checker:
             pt = self.subst(p.ty, subst)
             exp = pt if not self.has_tvar(pt) else (pt if isinstance(pt, (FnTy, ArrayTy)) else None)
             if isinstance(exp, FnTy) and self.has_tvar(exp):
+                full_ret = self.subst(exp.ret, subst)
                 exp = FnTy([self.subst(x, subst) for x in exp.params], None if self.has_tvar(exp.ret) else exp.ret)
+                if exp.ret is None and isinstance(full_ret, ResultTy) and isinstance(a.value, A.Lambda):
+                    a.value.try_result = full_ret      # `?` may be used inside: the lambda returns a Result
             if isinstance(pt, RefTy):
                 exp_inner = self.subst(pt.inner, subst)
                 at = self.check_expr(a.value, None if self.has_tvar(exp_inner) else exp_inner)

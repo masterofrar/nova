@@ -7,5 +7,5 @@ edition = "2024"
 path = "src/lib.rs"
 
 [features]
-# Links the system SQLite library (libsqlite3). Turned on automatically when a program uses Sqlite.
-sqlite = []
+# (kept so older generated crates still build)
+sqlite = []          # no longer needed: SQLite is loaded when a program first opens a database

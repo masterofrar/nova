@@ -14,11 +14,16 @@ class State:
     def __init__(self, moved=None, partial=None):
         self.moved = dict(moved or {})       # VarInfo -> loc of the move
         self.partial = dict(partial or {})   # (VarInfo, field path) -> loc: a field moved out
+        self.dead = False                    # control returned: nothing here flows on
 
     def copy(self):
-        return State(self.moved, self.partial)
+        st = State(self.moved, self.partial)
+        st.dead = self.dead
+        return st
 
     def merge(self, other):
+        if other.dead:
+            return                           # that branch returned, so its moves don't reach here
         for k, v in other.moved.items():
             self.moved.setdefault(k, v)
         for k, v in other.partial.items():
@@ -126,6 +131,7 @@ class Ownership:
         elif isinstance(s, A.Return):
             if s.value is not None:
                 self.expr(s.value, st, move=True)
+            st.dead = True
         elif isinstance(s, A.While):
             self.loop(s.body, st, cond=s.cond)
         elif isinstance(s, A.For):
@@ -261,6 +267,8 @@ class Ownership:
                 self.block(e.els, b)
             elif e.els is not None:
                 self.expr(e.els, b, move)
+            if a.dead and b.dead:
+                st.dead = True
             st.merge(a)
             st.merge(b)
             return

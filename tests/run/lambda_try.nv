@@ -1,0 +1,29 @@
+// `?` inside a lambda that returns a Result; a branch that returns doesn't move a value for later
+fun <R> attempt(block: () -> Result<R, String>): Result<R, String> = block()
+
+fun parse(s: String): Result<Int, String> {
+    val n = s.toInt()
+    if (n == null) return Err("'$s' isn't a number")
+    return Ok(n)
+}
+
+fun keep(x: Result<List<Int>, String>, early: Bool): Result<List<Int>, String> {
+    val v = x
+    if (early) {
+        return v
+    }
+    return v
+}
+
+class Box2 {
+    fun <T : JsonCodable> read(text: String): Result<T, String> = Json.decodeText<T>(text)
+}
+
+fun main() {
+    println(attempt { Ok(parse("4")? +parse("5")?) })
+    println(attempt { Ok(parse("4")? +parse("x")?) })
+    val picked = attempt { if (parse("3")? > 2) Ok("big") else Err("small") }
+    println(picked)
+    println(keep(Ok([1, 2]), true))
+    println(Box2().read<List<Int>>("[1, 2, 3]"))
+}

@@ -1,0 +1,13 @@
+kind: sqlite
+commit: Ok(done), rows 1
+rollback on Err: changed my mind, rows 1
+rollback on panic: x, rows 1
+[Item(id=1, name=a)]
+null
+true
+pool rows: 8
+pool size 2, idle true
+pool after a failed block: worker failed, still works true
+closed port refused: true
+'oracle:' databases aren't supported; the URL starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:
+'not a url' isn't a database URL (it starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:)

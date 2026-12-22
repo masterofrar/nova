@@ -1,0 +1,54 @@
+// Db.connect, transactions, typed rows and a pool, on SQLite
+@derive(Json)
+data class Item(val id: Int, val name: String)
+
+fun count(db: SqlDatabase): Int = db.queryOne("select count(*) as n from items")!!!!.get("n")!!.asInt()!!
+
+fun main() {
+    val db = Db.connect("sqlite::memory:")!!
+    println("kind: ${db.kind()}")
+    db.executeScript("create table items (id integer primary key, name text not null)")!!
+    val ok = db.transaction { t ->
+        t.execute("insert into items (name) values (?)", Json.of("a"))?
+        Ok("done")
+    }
+    println("commit: $ok, rows ${count(db)}")
+    val bad = db.transaction { t ->
+        t.execute("insert into items (name) values (?)", Json.of("b"))?
+        if (count(t) > 5) Ok(0) else Err("changed my mind")
+    }
+    println("rollback on Err: ${bad.errorOrNull()}, rows ${count(db)}")
+    val boom = db.transaction { t ->
+        t.execute("insert into items (name) values (?)", Json.of("c"))?
+        if (count(t) > 0) panic("x")
+        Ok(1)
+    }
+    println("rollback on panic: ${boom.errorOrNull()}, rows ${count(db)}")
+    println(db.queryAs<Item>("select id, name from items")!!)
+    println(db.queryOneAs<Item>("select id, name from items where id = ?", Json.of(99))!!)
+    println(db.queryAs<Item>("select id from items").errorOrNull() != null)
+
+    val file = Fs.tempDir() + "/nova-db-common-" + Os.pid().toString() + ".db"
+    val _ = Fs.remove(file)
+    val pool = Db.pool("sqlite:" + file, 2)!!
+    pool.use { d -> d.executeScript("create table t (n integer)") }!!
+    var threads: List<Thread<Unit>> = []
+    for (k in 1..8) {
+        threads.add(spawn {
+            val _ = pool.use { d -> d.execute("insert into t (n) values (?)", Json.of(k)) }!!
+        })
+    }
+    threads.joinAll()
+    println("pool rows: " + pool.use { d -> d.queryOne("select count(*) as n from t") }!!!!.get("n").toString())
+    println("pool size ${pool.size()}, idle ${pool.idle() <= 2}")
+    val broken = pool.use { d -> if (true) panic("worker failed"); Ok(1) }
+    println("pool after a failed block: ${broken.errorOrNull()}, still works ${pool.use { d -> d.execute("delete from t") }.isOk()}")
+    pool.close()
+    val _ = Fs.remove(file)
+
+    val started = Instant.now()
+    val closed = Db.connect("postgres://x@127.0.0.1:1/none?connectTimeout=2")
+    println("closed port refused: ${closed.isErr() && started.elapsed() < 3.sec}")
+    println(Db.connect("oracle://x").errorOrNull())
+    println(Db.connect("not a url").errorOrNull())
+}
