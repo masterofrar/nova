@@ -331,3 +331,78 @@ fn fuzz_pkcs12() {
                      include_bytes!("../testdata/p12_3des.p12").to_vec(), include_bytes!("../testdata/p12_nomac.p12").to_vec()];
     fuzz("pkcs12", &seeds, |b| { let _ = crate::stdpkcs12::parse(b, "nova"); });
 }
+
+/// Each input is what a made-up database server sends (all at once, then it hangs up);
+/// `client(port)` connects to it and runs a few calls. It may fail, but never panic or hang.
+fn fuzz_server(name: &str, seeds: &[Vec<u8>], client: impl Fn(u16)) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for reply in rx {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(&reply);
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+        }
+    });
+    let n = (iterations() / 10).max(50);
+    let mut rng = Rng::new(name.len() as u64 * 977);
+    for i in 0..n + seeds.len() {
+        let input = if i < seeds.len() { seeds[i].clone() } else { mutate(&mut rng, &seeds[i % seeds.len()]) };
+        tx.send(input.clone()).unwrap();
+        if catch_unwind(AssertUnwindSafe(|| client(port))).is_err() {
+            let hex: String = input.iter().take(512).map(|b| format!("{:02x}", b)).collect();
+            panic!("{}: panicked on input #{} ({} bytes): {}", name, i, input.len(), hex);
+        }
+    }
+}
+
+fn pg_msg(t: u8, body: &[u8]) -> Vec<u8> { let mut m = vec![t]; m.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes()); m.extend_from_slice(body); m }
+
+#[test]
+fn fuzz_postgres() {
+    let mut start = pg_msg(b'R', &[0, 0, 0, 0]);
+    start.extend(pg_msg(b'S', b"server_version\x0016.1\x00"));
+    start.extend(pg_msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+    start.extend(pg_msg(b'Z', b"I"));
+    let mut q = start.clone();
+    q.extend(pg_msg(b'1', &[]));
+    q.extend(pg_msg(b'2', &[]));
+    let mut desc = vec![0, 2];
+    for (name, oid) in [("id", 23u32), ("name", 25)] {
+        desc.extend_from_slice(name.as_bytes()); desc.push(0);
+        desc.extend_from_slice(&[0, 0, 0, 0, 0, 0]); desc.extend_from_slice(&oid.to_be_bytes()); desc.extend_from_slice(&[0, 4, 255, 255, 255, 255, 0, 0]);
+    }
+    q.extend(pg_msg(b'T', &desc));
+    q.extend(pg_msg(b'D', &[0, 2, 0, 0, 0, 2, b'4', b'2', 255, 255, 255, 255]));
+    q.extend(pg_msg(b'C', b"SELECT 1\x00"));
+    q.extend(pg_msg(b'Z', b"I"));
+    let mut err = start.clone();
+    err.extend(pg_msg(b'E', b"SERROR\x00C42601\x00Msyntax error\x00\x00"));
+    err.extend(pg_msg(b'Z', b"I"));
+    let mut sasl = pg_msg(b'R', b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+    sasl.extend(pg_msg(b'R', b"\x00\x00\x00\x0br=abc,s=QSXCR+Q6sek8bf92,i=4096"));
+    // the first seed is a whole good conversation
+    let ok = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("postgres", &[q.clone(), q.clone()], |port| {
+        let url = format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if ok.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"id":42,"name":null}"#);     // the seed itself works
+        }
+    });
+    fuzz_server("postgres", &[q, err, sasl], |port| {
+        let url = format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1&connectTimeout=1", port);
+        if let Ok(mut c) = crate::stdsql::open_driver(&url) {
+            let _ = c.query("select ?", &[crate::NJson::ofInt(1)]);
+            let _ = c.execute("x", &[]);
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![b"SERROR\x00C42601\x00Msyntax\x00\x00".to_vec(), b"r=abc,s=QSXCR+Q6sek8bf92,i=4096".to_vec(), b"2024-01-02 03:04:05+03".to_vec()];
+    fuzz("postgres values", &seeds, crate::stdpg::fuzz_messages);
+}

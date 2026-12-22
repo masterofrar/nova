@@ -469,3 +469,64 @@ mod tests {
         assert_eq!(redact("postgres://ana:secret@h/db"), "postgres://ana:***@h/db");
     }
 }
+
+// ---------------------------------------------------------------- SCRAM-SHA-256 (PostgreSQL, MongoDB)
+
+/// (ClientProof, ServerSignature) for SCRAM-SHA-256 (RFC 5802 / 7677).
+pub fn scram_client_proof(password: &str, salt: &[u8], iterations: u32, auth_message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use crate::stdcrypto::{pbkdf2, Digest, Hmac, Sha256};
+    let salted = pbkdf2::<Sha256>(password.as_bytes(), salt, iterations, 32);
+    let client_key = Hmac::<Sha256>::mac(&salted, b"Client Key");
+    let stored = Sha256::hash(&client_key);
+    let sig = Hmac::<Sha256>::mac(&stored, auth_message);
+    let proof: Vec<u8> = client_key.iter().zip(&sig).map(|(a, b)| a ^ b).collect();
+    let server_key = Hmac::<Sha256>::mac(&salted, b"Server Key");
+    (proof, Hmac::<Sha256>::mac(&server_key, auth_message))
+}
+
+/// The SCRAM conversation, client side.
+pub struct Scram { pub nonce: String, pub first_bare: String, pub server_sig: Vec<u8> }
+impl Scram {
+    pub fn start(user: &str) -> Scram {
+        let nonce = b64(&crate::stdcrypto::random_bytes(18));
+        let u = user.replace('=', "=3D").replace(',', "=2C");
+        Scram { first_bare: format!("n={},r={}", u, nonce), nonce, server_sig: vec![] }
+    }
+    pub fn client_first(&self) -> String { format!("n,,{}", self.first_bare) }
+    /// The client-final message for the server-first message.
+    pub fn client_final(&mut self, password: &str, server_first: &str) -> Result<String, String> {
+        let mut r = None; let mut s = None; let mut i = None;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") { r = Some(v); }
+            if let Some(v) = part.strip_prefix("s=") { s = Some(v); }
+            if let Some(v) = part.strip_prefix("i=") { i = v.parse::<u32>().ok(); }
+        }
+        let (r, s, i) = match (r, s, i) { (Some(r), Some(s), Some(i)) => (r, s, i), _ => return Err("the server's SCRAM message is malformed".into()) };
+        if !r.starts_with(&self.nonce) { return Err("the server's SCRAM nonce doesn't match".into()); }
+        if i == 0 || i > 10_000_000 { return Err("the server asked for an unreasonable SCRAM iteration count".into()); }
+        let salt = crate::NBase64::decodeBytes(Str::from(s)).map_err(|_| "the server's SCRAM salt isn't Base64".to_string())?;
+        let without_proof = format!("c=biws,r={}", r);
+        let auth = format!("{},{},{}", self.first_bare, server_first, without_proof);
+        let (proof, sig) = scram_client_proof(password, &salt, i, auth.as_bytes());
+        self.server_sig = sig;
+        Ok(format!("{},p={}", without_proof, b64(&proof)))
+    }
+    pub fn check_final(&self, server_final: &str) -> Result<(), String> {
+        if let Some(e) = server_final.strip_prefix("e=") { return Err(format!("the server refused the login: {}", e)); }
+        let v = server_final.split(',').find_map(|p| p.strip_prefix("v=")).ok_or("the server's last SCRAM message has no signature")?;
+        if v != b64(&self.server_sig) { return Err("the server's SCRAM signature is wrong (it may not be the real server)".into()); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scram_tests {
+    use super::*;
+    #[test] fn scram_rfc7677() {
+        let salt = crate::NBase64::decodeBytes(Str::from("W22ZaJ0SNY7soEsUEjb6gQ==")).unwrap();
+        let auth = b"n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+        let (proof, sig) = scram_client_proof("pencil", &salt, 4096, auth);
+        assert_eq!(b64(&proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        assert_eq!(b64(&sig), "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    }
+}

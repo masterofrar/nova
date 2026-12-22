@@ -138,6 +138,21 @@ jobs:
           name: hello-windows-arm64
           path: hello-windows-arm64.exe
 
+  # ---------------------------------------------------------------- databases (real servers in containers)
+  databases:
+    name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: PostgreSQL and Redis (tests/db_servers.py starts throwaway servers from these, with TLS)
+        run: sudo apt-get update && sudo apt-get install -y postgresql redis-server
+      - name: Database tests against the servers
+        run: python tests/run_tests.py db/
+
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
     name: macos-universal (lipo)

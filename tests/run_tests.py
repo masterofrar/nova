@@ -53,6 +53,22 @@ def main():
     if os.environ.get("NOVA_NET_TESTS") == "1":      # tests that need the internet (CI sets this)
         net = os.path.join(HERE, "net")
         run_files += [os.path.join(net, n) for n in sorted(os.listdir(net))]
+    # tests/db/<name>.nv: run when NOVA_TEST_<NAME> holds a database URL (CI's service containers),
+    # or when a throwaway server can be started here (PostgreSQL, Redis)
+    dbdir = os.path.join(HERE, "db")
+    db_files = [os.path.join(dbdir, n) for n in sorted(os.listdir(dbdir)) if n.endswith(".nv")]
+    db_wanted = {os.path.basename(f)[:-3].upper() for f in db_files if flt in os.path.relpath(f, os.path.dirname(HERE))}
+    if db_wanted and not TARGET:
+        import db_servers
+        import atexit
+        atexit.register(db_servers.stop)
+        os.environ.update(db_servers.start(db_wanted))
+    for f in db_files:
+        if os.environ.get("NOVA_TEST_" + os.path.basename(f)[:-3].upper()):
+            run_files.append(f)
+        elif os.path.basename(f)[:-3].upper() in db_wanted:
+            skipped.append(os.path.relpath(f, os.path.dirname(HERE)))
+            print(f"  skip  {os.path.relpath(f, os.path.dirname(HERE))} (no {os.path.basename(f)[:-3]} server; set NOVA_TEST_{os.path.basename(f)[:-3].upper()} to a URL)")
     for path in run_files:
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
