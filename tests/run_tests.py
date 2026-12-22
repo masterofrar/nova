@@ -247,7 +247,7 @@ def main():
             print("  skip  debugger (no gdb or lldb on this machine)")
         elif r.returncode == 0:
             passed += 1
-            tool = "lldb" if "(lldb)" in r.stdout else "gdb"
+            tool = "lldb" if "(lldb)" in r.stdout else "cdb" if "(cdb)" in r.stdout else "gdb"
             print(f"  ok    debugger ({tool}: breakpoints, stepping, call stack and values on .nv lines)")
         else:
             failed.append("debugger")
