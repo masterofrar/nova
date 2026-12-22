@@ -244,6 +244,17 @@ fn pool() -> &'static Mutex<HashMap<(String, u16), Arc<Mutex<Option<Client>>>>> 
     P.get_or_init(Default::default)
 }
 
+/// Close the kept HTTP/3 connections (the next request starts a new one, resuming the session).
+pub fn close_all() {
+    let slots: Vec<_> = pool().lock().unwrap().drain().map(|(_, v)| v).collect();
+    for slot in slots {
+        if let Some(mut c) = slot.lock().unwrap().take() {
+            c.conn.close(0x100, "", true);
+            while let Some(d) = c.conn.poll_send() { let _ = c.sock.send(&d); }
+        }
+    }
+}
+
 /// Why an HTTP/3 request failed: `no_answer` means the server never completed a QUIC handshake
 /// (so HTTP/1.1 or HTTP/2 over TCP may still work).
 pub struct H3Error { pub no_answer: bool, pub message: String }
@@ -258,6 +269,7 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
     let deadline = Instant::now() + timeout;
     if guard.as_ref().is_some_and(|c| !c.conn.is_open()) { *guard = None; }
     let reused = guard.is_some();
+    let hs_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     if guard.is_none() {
         let addr = crate::stdnet::resolve_any(host, port).map_err(|m| H3Error { no_answer: true, message: m })?;
         let local = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -266,10 +278,11 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
         let mut o = opts.clone();
         o.alpn = vec!["h3".into()];
         let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());
-        let mut c = Client { conn: Conn::client(&name, o, verify), sock, control: false, uni: vec![] };
-        // the handshake: give up quickly if nobody answers, so the caller can use TCP instead
-        let hs_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-        let r = c.drive(hs_deadline, |conn| Ok(conn.is_open()));
+        let mut c = Client { conn: Conn::client(&name, o, verify, Some(format!("{}:{}", name, port))), sock, control: false, uni: vec![] };
+        // the handshake: give up quickly if nobody answers, so the caller can use TCP instead. A
+        // resumed connection sends a safe request at once, in 0-RTT.
+        let early = c.conn.can_send_early() && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
+        let r = if early { Ok(()) } else { c.drive(hs_deadline, |conn| Ok(conn.is_open())) };
         if let Err(m) = r {
             let quiet = m == "timed out" && c.conn.error.is_none();
             let refused = m.starts_with("nothing answers");
@@ -306,13 +319,18 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
     let mut msg = Message::default();
     let head = method.eq_ignore_ascii_case("HEAD");
     let r = c.drive(deadline, |conn| {
+        if !conn.is_open() && Instant::now() > hs_deadline { return Err("no handshake".into()); }
         let (data, fin) = conn.read(id);
         if let Some(code) = conn.stream_error(id) { return Err(format!("the server reset the request (HTTP/3 error {:#x})", code)); }
         msg.feed(&data, fin, 1 << 30)?;
         Ok(msg.done)
     });
     if let Err(m) = r {
+        let open = c.conn.is_open();
         *guard = None;
+        if !open && (m == "no handshake" || m.starts_with("nothing answers")) {
+            return Err(H3Error { no_answer: true, message: "no HTTP/3 answer (QUIC handshake timed out)".into() });
+        }
         if reused && msg.fields.is_none() && m != "timed out" {
             // the kept connection was closed by the server meanwhile: once more on a new one
             drop(guard);
@@ -498,32 +516,33 @@ fn requests(c: &mut SConn, max_body: usize) -> Vec<(u64, Result<H3Request, u16>)
     }
     let ids: Vec<u64> = c.reqs.keys().copied().collect();
     for id in ids {
-        let (data, fin) = c.conn.read(id);
         let m = c.reqs.get_mut(&id).unwrap();
-        if data.is_empty() && !fin { continue; }
-        let r = m.feed(&data, fin, max_body);
-        let fields = |m: &Message| m.fields.clone().unwrap_or_default();
-        match r {
-            Err(e) => {
+        if !m.done {
+            let (data, fin) = c.conn.read(id);
+            if data.is_empty() && !fin { continue; }
+            if let Err(e) = m.feed(&data, fin, max_body) {
                 c.reqs.remove(&id);
                 c.conn.stop_sending(id, 0x10c);                       // H3_REQUEST_CANCELLED: the rest isn't needed
                 ready.push((id, Err(if e == "too large" { 413 } else { 400 })));
+                continue;
             }
-            Ok(()) if m.done => {
-                let f = fields(m);
-                let get = |n: &str| f.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-                let (method, path) = match (get(":method"), get(":path")) {
-                    (Some(m), Some(p)) => (m, p),
-                    _ => { c.reqs.remove(&id); ready.push((id, Err(400))); continue; }
-                };
-                let mut headers: Vec<(String, String)> = f.iter().filter(|(k, _)| !k.starts_with(':')).cloned().collect();
-                if let Some(a) = get(":authority") { if !headers.iter().any(|(k, _)| k == "host") { headers.push(("host".into(), a)); } }
-                let body = std::mem::take(&mut m.body);
-                c.reqs.remove(&id);
-                ready.push((id, Ok(H3Request { method, path, headers, body, remote: c.peer.to_string() })));
-            }
-            Ok(()) => {}
+            if !m.done { continue; }
         }
+        let f = m.fields.clone().unwrap_or_default();
+        let get = |n: &str| f.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+        let (method, path) = match (get(":method"), get(":path")) {
+            (Some(m), Some(p)) => (m, p),
+            _ => { c.reqs.remove(&id); ready.push((id, Err(400))); continue; }
+        };
+        // a 0-RTT request could be a replay: only safe ones run before the handshake proves the client
+        if c.conn.stream_was_early(id) && !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") && !c.conn.is_open() {
+            continue;
+        }
+        let mut headers: Vec<(String, String)> = f.iter().filter(|(k, _)| !k.starts_with(':')).cloned().collect();
+        if let Some(a) = get(":authority") { if !headers.iter().any(|(k, _)| k == "host") { headers.push(("host".into(), a)); } }
+        let body = std::mem::take(&mut c.reqs.get_mut(&id).unwrap().body);
+        c.reqs.remove(&id);
+        ready.push((id, Ok(H3Request { method, path, headers, body, remote: c.peer.to_string() })));
     }
     ready
 }
@@ -622,6 +641,22 @@ mod tests {
             ids.push(c.conn.scid.clone());
         }
         assert!(ids.iter().all(|x| *x == ids[0]), "one connection throughout");
+        if !retry {
+            // a new connection resumes with the ticket from the last one: the GET goes out in 0-RTT
+            let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+            *slot.lock().unwrap() = None;
+            let (status, _, b) = request("127.0.0.1", port, "GET", "localhost", "/again", &[], None, &opts, Duration::from_secs(10), accept_any)
+                .map_err(|e| e.message).unwrap();
+            assert_eq!((status, String::from_utf8(b).unwrap()), (200, "GET /again 0".to_string()));
+            let g = slot.lock().unwrap();
+            let c = g.as_ref().unwrap();
+            assert!(c.conn.resumed(), "resumed with a ticket");
+            assert_eq!(c.conn.early_data(), Some(true), "0-RTT accepted");
+            drop(g);
+            let (status, _, _) = request("127.0.0.1", port, "POST", "localhost", "/after", &[], Some(b"x"), &opts, Duration::from_secs(10), accept_any)
+                .map_err(|e| e.message).unwrap();
+            assert_eq!(status, 200);
+        }
         // too large
         let big = vec![0u8; 2 << 20];
         let (status, _, _) = request("127.0.0.1", port, "POST", "localhost", "/big", &[], Some(&big), &opts, Duration::from_secs(10), accept_any)

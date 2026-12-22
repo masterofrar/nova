@@ -156,6 +156,5 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
   system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
   own TLS 1.3 (QUIC needs it), with the system checking certificates.
-- **HTTP/3 gaps:** no address validation with Retry tokens (the amplification limit still
-  applies), no connection migration, and request handlers run on a thread each, so a flood of
-  requests is limited only by the stream and connection limits above.
+- **HTTP/3 request handlers run on a thread each**, so a flood of requests is limited only by
+  the stream and connection limits above.

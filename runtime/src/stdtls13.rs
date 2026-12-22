@@ -219,7 +219,7 @@ pub(crate) fn client_hello(host: &str, alpn: &[String], share: &Share, session_i
     handshake(1, &b)
 }
 
-pub(crate) struct ServerHello { pub(crate) suite: u16, pub(crate) version13: bool, pub(crate) share: Option<(u16, Vec<u8>)>, pub(crate) cookie: Option<Vec<u8>>, pub(crate) hrr: bool, pub(crate) quic_params: Option<Vec<u8>> }
+pub(crate) struct ServerHello { pub(crate) suite: u16, pub(crate) version13: bool, pub(crate) share: Option<(u16, Vec<u8>)>, pub(crate) cookie: Option<Vec<u8>>, pub(crate) hrr: bool, pub(crate) quic_params: Option<Vec<u8>>, pub(crate) psk: bool }
 
 pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
     let random = m.get(2..34).ok_or_else(short)?;
@@ -227,7 +227,7 @@ pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
     let mut p = 35 + sid;
     let suite = u16be(m, p)? as u16;
     p += 3;
-    let mut sh = ServerHello { suite, version13: false, share: None, cookie: None, hrr: random == HRR_RANDOM, quic_params: None };
+    let mut sh = ServerHello { suite, version13: false, share: None, cookie: None, hrr: random == HRR_RANDOM, quic_params: None, psk: false };
     if p >= m.len() { return Ok(sh); }
     let end = p + 2 + u16be(m, p)?;
     p += 2;
@@ -241,6 +241,7 @@ pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
                 sh.share = Some((g, if body.len() > 2 { body.get(4..4 + u16be(body, 2)?).ok_or_else(short)?.to_vec() } else { vec![] }));
             }
             44 => sh.cookie = Some(body.to_vec()),
+            41 => sh.psk = body == [0, 0],
             _ => {}
         }
         p += 4 + len;

@@ -3,8 +3,12 @@
 fun main() {
     Http.setHttp3(true)
     for (url in listOf("https://cloudflare-quic.com/", "https://www.google.com/robots.txt")) {
-        val r = Http.get(url)
-        val ok = r.getOrNull()
-        if (ok != null) println("$url HTTP/${ok.header("x-nova-http-version")} ${ok.status}") else println("$url failed: $r")
+        // the second time on a new connection, resuming the session (0-RTT when the server allows it)
+        for (round in 1..2) {
+            val r = Http.get(url)
+            val ok = r.getOrNull()
+            if (ok != null) println("$url HTTP/${ok.header("x-nova-http-version")} ${ok.status}") else println("$url failed: $r")
+            Http.closeConnections()
+        }
     }
 }

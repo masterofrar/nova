@@ -67,6 +67,9 @@ fun main() {
     println("HTTP/${r.header("x-nova-http-version")} ${r.status} ${r.body}")
     val big = Http.post("https://localhost:$port/len", "y".repeat(200000))!!
     println("HTTP/${big.header("x-nova-http-version")} ${big.status} ${big.body}")
+    Http.closeConnections()
+    val again = Http.get("https://localhost:$port/hi?n=4")!!
+    println("new connection: HTTP/${again.header("x-nova-http-version")} ${again.status} ${again.body}")
     val missing = Http.get("https://localhost:$port/nope")!!
     println("HTTP/${missing.header("x-nova-http-version")} ${missing.status}")
     val p12 = TlsCertificate.fromPkcs12(ref Base64.decodeBytes(P12)!!, "nova")!!

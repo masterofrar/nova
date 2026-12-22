@@ -1,6 +1,7 @@
 untrusted refused: true
 HTTP/3 200 hi 3
 HTTP/3 200 200000
+new connection: HTTP/3 200 hi 4
 HTTP/3 404
 HTTP/3 from a .p12 certificate
 HTTP/2 alt-svc true

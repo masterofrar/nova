@@ -966,6 +966,8 @@ impl NHttp {
     /// Try HTTP/3 (QUIC) first for https:// URLs; servers that don't answer over UDP get
     /// HTTP/2 or HTTP/1.1 instead. Off by default.
     pub fn setHttp3(on: bool) { HTTP3.store(on, Ordering::Relaxed) }
+    /// Close the HTTP/3 connections kept for reuse.
+    pub fn closeConnections() { crate::stdh3::close_all() }
     /// Skip certificate checks for https:// requests. For local testing only.
     pub fn acceptInvalidCertificates(on: bool) { CLIENT_TLS.lock().unwrap().insecure = on }
     pub fn urlEncode(t: Str) -> Str { s(url_encode(t.as_str())) }

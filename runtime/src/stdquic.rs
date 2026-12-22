@@ -241,7 +241,27 @@ impl Params {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level { Initial = 0, Handshake = 1, App = 2 }
 
-enum TlsEvent { Send(Level, Vec<u8>), Keys(Level, Suite, Vec<u8>, Vec<u8>), Done }
+enum TlsEvent { Send(Level, Vec<u8>), Keys(Level, Suite, Vec<u8>, Vec<u8>), EarlyKeys(Suite, Vec<u8>), Done }
+
+/// A session ticket a server gave: resuming with it skips the certificate and allows 0-RTT.
+#[derive(Clone)]
+struct Resume { ticket: Vec<u8>, psk: Vec<u8>, suite: Suite, issued: Instant, lifetime: u32, age_add: u32, alpn: String, early: bool, params: Params }
+
+fn tickets() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<Resume>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<Resume>>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// A fresh ticket for this server (each ticket is used once).
+fn take_ticket(key: &str, alpn: &[String]) -> Option<Resume> {
+    let mut t = tickets().lock().unwrap();
+    let list = t.get_mut(key)?;
+    list.retain(|r| r.issued.elapsed() < Duration::from_secs(r.lifetime.min(7 * 86400) as u64));
+    let i = list.iter().position(|r| alpn.contains(&r.alpn))?;
+    Some(list.remove(i))
+}
+
+const TICKET_LIFETIME: u32 = 86400;
 
 /// A server's signing key.
 pub enum SignKey { Rsa(crate::stdpk::RsaPriv), Ec(crate::stdpk::EcPriv) }
@@ -265,7 +285,8 @@ impl SignKey {
 }
 
 /// What a server needs for TLS: its certificate chain (leaf first, DER) and key.
-pub struct ServerIdentity { pub chain: Vec<Vec<u8>>, pub key: SignKey }
+/// `ticket_key` seals the session tickets this server hands out (they stay valid while it runs).
+pub struct ServerIdentity { pub chain: Vec<Vec<u8>>, pub key: SignKey, pub ticket_key: [u8; 16] }
 
 impl ServerIdentity {
     /// From a .p12 / .pfx file (as `TlsCertificate.fromPkcs12` takes it).
@@ -275,13 +296,13 @@ impl ServerIdentity {
             crate::stdpk::AnyPriv::Rsa(k) => SignKey::Rsa(k),
             crate::stdpk::AnyPriv::Ec(k) => SignKey::Ec(k),
         };
-        Ok(ServerIdentity { chain, key })
+        Ok(ServerIdentity { chain, key, ticket_key: random_bytes(16).try_into().unwrap() })
     }
 
     pub fn from_pem(chain_pem: &str, key_pem: &str) -> R<ServerIdentity> {
         let chain = crate::stdtls::pem_blocks(chain_pem, "CERTIFICATE");
         if chain.is_empty() { return Err("the certificate PEM has no CERTIFICATE block".into()); }
-        Ok(ServerIdentity { chain, key: SignKey::from_pem(key_pem)? })
+        Ok(ServerIdentity { chain, key: SignKey::from_pem(key_pem)?, ticket_key: random_bytes(16).try_into().unwrap() })
     }
 }
 
@@ -303,18 +324,53 @@ struct TlsClient {
     name: String, opts: ClientOptions, verify: crate::stdtls13::Verifier, share: Share, ch: Vec<u8>, params: Vec<u8>,
     transcript: Vec<u8>, suite: Option<Suite>, hs_secret: Vec<u8>, c_hs: Vec<u8>, s_hs: Vec<u8>,
     chain: Vec<Vec<u8>>, alpn: Option<String>, peer_params: Option<Params>, retried: bool, done: bool, bufs: [MsgBuf; 3],
+    resume: Option<Resume>, cache_key: Option<String>, early_secret: Vec<u8>, psk_accepted: bool, early_accepted: bool, res_master: Vec<u8>,
 }
 
 impl TlsClient {
-    fn new(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, params: Vec<u8>) -> (TlsClient, Vec<u8>) {
+    /// The ClientHello, and with a session ticket that allows it, the 0-RTT secret.
+    fn new(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, params: Vec<u8>, cache_key: Option<String>)
+           -> (TlsClient, Vec<u8>, Option<(Suite, Vec<u8>, Params)>) {
         let share = Share::new(0x001d);
-        let mut extra = Vec::new();
-        ext(&mut extra, 0x39, &params);
-        let ch = client_hello(name, &opts.alpn, &share, &[], None, &extra);
+        let resume = cache_key.as_deref().and_then(|k| take_ticket(k, &opts.alpn));
+        let (ch, early_secret, early) = TlsClient::hello(name, &opts.alpn, &share, &params, resume.as_ref());
         let c = TlsClient { name: name.to_string(), opts, verify, share, ch: ch.clone(), params, transcript: ch.clone(), suite: None,
                             hs_secret: vec![], c_hs: vec![], s_hs: vec![], chain: vec![], alpn: None, peer_params: None,
-                            retried: false, done: false, bufs: Default::default() };
-        (c, ch)
+                            retried: false, done: false, bufs: Default::default(), resume: resume.clone(), cache_key, early_secret,
+                            psk_accepted: false, early_accepted: false, res_master: vec![] };
+        let early = early.map(|(s, k)| (s, k, resume.unwrap().params));
+        (c, ch, early)
+    }
+
+    /// A ClientHello, offering a ticket (pre_shared_key, last, with its binder) when there is one.
+    fn hello(name: &str, alpn: &[String], share: &Share, params: &[u8], resume: Option<&Resume>)
+             -> (Vec<u8>, Vec<u8>, Option<(Suite, Vec<u8>)>) {
+        let mut extra = Vec::new();
+        ext(&mut extra, 0x39, params);
+        let Some(r) = resume else { return (client_hello(name, alpn, share, &[], None, &extra), vec![], None) };
+        if r.early { ext(&mut extra, 42, &[]); }
+        let hl = r.suite.hash_len();
+        let age = (r.issued.elapsed().as_millis() as u32).wrapping_add(r.age_add);
+        let mut ids = Vec::new();
+        put16(&mut ids, r.ticket.len());
+        ids.extend_from_slice(&r.ticket);
+        ids.extend_from_slice(&age.to_be_bytes());
+        let mut body = Vec::new();
+        put16(&mut body, ids.len());
+        body.extend_from_slice(&ids);
+        put16(&mut body, hl + 1);
+        body.push(hl as u8);
+        body.extend(std::iter::repeat(0u8).take(hl));
+        ext(&mut extra, 41, &body);
+        let mut ch = client_hello(name, alpn, share, &[], None, &extra);
+        let es = r.suite.extract(&[], &r.psk);
+        let bk = r.suite.derive(&es, "res binder", b"");
+        let fk = r.suite.expand_label(&bk, "finished", b"", hl);
+        let n = ch.len();
+        let binder = r.suite.hmac(&fk, &r.suite.hash(&ch[..n - (2 + 1 + hl)]));
+        ch[n - hl..].copy_from_slice(&binder);
+        let early = if r.early { Some((r.suite, r.suite.derive(&es, "c e traffic", &ch))) } else { None };
+        (ch, es, early)
     }
 
     fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
@@ -339,6 +395,7 @@ impl TlsClient {
                     let g = sh.share.as_ref().map(|s| s.0).ok_or("the server's retry request has no group")?;
                     if g != 0x0017 && g != 0x001d { return Err("the server wants a key exchange group Nova doesn't have".into()); }
                     self.share = Share::new(g);
+                    self.resume = None;                 // retried hellos don't offer the ticket (no 0-RTT)
                     let mut t = vec![254u8, 0, 0, suite.hash_len() as u8];
                     t.extend_from_slice(&suite.hash(&self.transcript));
                     t.extend_from_slice(&msg);
@@ -354,7 +411,15 @@ impl TlsClient {
                 let (group, peer) = sh.share.ok_or("the server sent no key share")?;
                 if group != self.share.group() { return Err("the server answered with a key share Nova didn't offer".into()); }
                 let ecdhe = self.share.shared(&peer)?;
-                let early = suite.extract(&[], &vec![0u8; suite.hash_len()]);
+                let early = if sh.psk {
+                    // the server took the ticket: no certificate this time
+                    let r = self.resume.as_ref().ok_or("the server accepted a ticket Nova didn't offer")?;
+                    if r.suite.hash_len() != suite.hash_len() { return Err("the server resumed with a different hash".into()); }
+                    self.psk_accepted = true;
+                    self.early_secret.clone()
+                } else {
+                    suite.extract(&[], &vec![0u8; suite.hash_len()])
+                };
                 let derived = suite.derive(&early, "derived", b"");
                 self.hs_secret = suite.extract(&derived, &ecdhe);
                 self.c_hs = suite.derive(&self.hs_secret, "c hs traffic", &self.transcript);
@@ -373,6 +438,12 @@ impl TlsClient {
                         self.alpn = Some(String::from_utf8_lossy(e.get(3..3 + n).ok_or("bad ALPN")?).into_owned());
                     }
                     if id == 0x39 { self.peer_params = Some(Params::decode(e)?); }
+                    if id == 42 {
+                        if !self.psk_accepted || !self.resume.as_ref().is_some_and(|r| r.early) {
+                            return Err("the server accepted early data Nova didn't send".into());
+                        }
+                        self.early_accepted = true;
+                    }
                     p += 4 + l;
                 }
                 self.transcript.extend_from_slice(&msg);
@@ -407,7 +478,7 @@ impl TlsClient {
             }
             (Level::Handshake, 20) => {
                 let suite = self.suite.ok_or("TLS messages out of order")?;
-                if self.chain.is_empty() { return Err("the server sent no certificate".into()); }
+                if self.chain.is_empty() && !self.psk_accepted { return Err("the server sent no certificate".into()); }
                 let fk = suite.expand_label(&self.s_hs, "finished", b"", suite.hash_len());
                 let want = suite.hmac(&fk, &suite.hash(&self.transcript));
                 if !ct_eq(&want, body) { return Err("the server's TLS Finished message is wrong".into()); }
@@ -424,14 +495,49 @@ impl TlsClient {
                     None => return Err("the server didn't agree to HTTP/3 (no ALPN)".into()),
                 }
                 if self.peer_params.is_none() { return Err("the server sent no QUIC transport parameters".into()); }
+                let mut t2 = self.transcript.clone();
+                t2.extend_from_slice(&fin);
+                self.res_master = suite.derive(&master, "res master", &t2);
                 out.push(TlsEvent::Send(Level::Handshake, fin));
                 out.push(TlsEvent::Keys(Level::App, suite, s_ap, c_ap));
                 out.push(TlsEvent::Done);
                 self.done = true;
             }
-            (Level::App, 4) => {}                                            // NewSessionTicket: no resumption
+            (Level::App, 4) => self.new_ticket(body)?,
             (_, k) => return Err(format!("unexpected TLS handshake message {} in QUIC", k)),
         }
+        Ok(())
+    }
+}
+
+impl TlsClient {
+    /// NewSessionTicket: keep it for the next connection to this server.
+    fn new_ticket(&mut self, b: &[u8]) -> R<()> {
+        let (Some(key), Some(suite), Some(alpn), Some(params)) = (self.cache_key.clone(), self.suite, self.alpn.clone(), self.peer_params.clone())
+            else { return Ok(()) };
+        let lifetime = u32::from_be_bytes(b.get(..4).ok_or("bad ticket")?.try_into().unwrap());
+        let age_add = u32::from_be_bytes(b.get(4..8).ok_or("bad ticket")?.try_into().unwrap());
+        let nl = *b.get(8).ok_or("bad ticket")? as usize;
+        let nonce = b.get(9..9 + nl).ok_or("bad ticket")?;
+        let mut p = 9 + nl;
+        let tl = u16be(b, p)?;
+        let ticket = b.get(p + 2..p + 2 + tl).ok_or("bad ticket")?.to_vec();
+        p += 2 + tl;
+        let end = p + 2 + u16be(b, p)?;
+        p += 2;
+        let mut early = false;
+        while p + 4 <= end {
+            let (id, l) = (u16be(b, p)?, u16be(b, p + 2)?);
+            if id == 42 && l == 4 { early = b.get(p + 4..p + 8) == Some(&[0xff, 0xff, 0xff, 0xff][..]); }
+            p += 4 + l;
+        }
+        if lifetime == 0 || ticket.is_empty() { return Ok(()); }
+        let psk = suite.expand_label(&self.res_master, "resumption", nonce, suite.hash_len());
+        let r = Resume { ticket, psk, suite, issued: Instant::now(), lifetime, age_add, alpn, early, params };
+        let mut t = tickets().lock().unwrap();
+        let list = t.entry(key).or_default();
+        list.push(r);
+        if list.len() > 4 { list.remove(0); }
         Ok(())
     }
 }
@@ -439,6 +545,7 @@ impl TlsClient {
 struct TlsServer {
     id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>, params: Params, transcript: Vec<u8>, suite: Option<Suite>,
     c_hs: Vec<u8>, c_ap_pending: Option<Vec<u8>>, peer_params: Option<Params>, alpn_chosen: Option<String>, done: bool, bufs: [MsgBuf; 3],
+    master: Vec<u8>, psk: bool, early: bool,
 }
 
 impl TlsServer {
@@ -454,7 +561,9 @@ impl TlsServer {
                     let want = suite.hmac(&fk, &suite.hash(&self.transcript));
                     if !ct_eq(&want, &msg[4..]) { return Err("the client's TLS Finished message is wrong".into()); }
                     self.done = true;
+                    self.transcript.extend_from_slice(&msg);
                     out.push(TlsEvent::Done);
+                    out.push(TlsEvent::Send(Level::App, self.ticket(suite)));
                 }
                 (_, k) => return Err(format!("unexpected TLS handshake message {} from the client", k)),
             }
@@ -476,6 +585,7 @@ impl TlsServer {
         let end = p + 2 + u16be(b, p)?;
         p += 2;
         let (mut shares, mut alpn, mut v13, mut sigs, mut params) = (Vec::new(), Vec::new(), false, Vec::new(), None);
+        let (mut psk_ext, mut early_offered, mut psk_dhe) = (None, false, false);
         while p + 4 <= end {
             let (id, l) = (u16be(b, p)?, u16be(b, p + 2)?);
             let e = b.get(p + 4..p + 4 + l).ok_or("bad ClientHello")?;
@@ -499,6 +609,9 @@ impl TlsServer {
                 }
                 13 => sigs = e.get(2..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| ((c[0] as u16) << 8) | c[1] as u16).collect(),
                 0x39 => params = Some(Params::decode(e)?),
+                41 => psk_ext = Some(e.to_vec()),
+                42 => early_offered = true,
+                45 => psk_dhe = e.get(1..).unwrap_or(&[]).contains(&1),
                 _ => {}
             }
             p += 4 + l;
@@ -508,8 +621,13 @@ impl TlsServer {
         let chosen = alpn.iter().find(|a| self.alpn.contains(a)).cloned().ok_or("the client doesn't offer HTTP/3 (ALPN h3)")?;
         let scheme = self.id.key.scheme();
         if !sigs.contains(&scheme) { return Err("the client doesn't accept this server's signature algorithm".into()); }
-        let suite = [0x1301u16, 0x1303, 0x1302].iter().find(|s| suites.contains(s)).and_then(|&s| Suite::from(s))
-            .ok_or("the client offers no TLS 1.3 cipher suite Nova has")?;
+        // a ticket from this server (pre_shared_key, which must come last): resume, maybe with 0-RTT
+        let resumed = match (&psk_ext, psk_dhe) { (Some(e), true) => self.check_ticket(e, &msg, &suites, &chosen), _ => None };
+        let suite = match &resumed {
+            Some((s, _, _)) => *s,
+            None => [0x1301u16, 0x1303, 0x1302].iter().find(|s| suites.contains(s)).and_then(|&s| Suite::from(s))
+                .ok_or("the client offers no TLS 1.3 cipher suite Nova has")?,
+        };
         let (group, peer) = shares.iter().find(|s| s.0 == 0x001d).or_else(|| shares.iter().find(|s| s.0 == 0x0017)).cloned()
             .ok_or("the client offers no X25519 or P-256 key share")?;
         let share = Share::new(group);
@@ -524,6 +642,7 @@ impl TlsServer {
         sh.push(0);
         let mut e = Vec::new();
         ext(&mut e, 43, &[3, 4]);
+        if resumed.is_some() { ext(&mut e, 41, &[0, 0]); }
         let pk = share.public();
         let mut ks = Vec::new();
         put16(&mut ks, group as usize);
@@ -535,7 +654,18 @@ impl TlsServer {
         let sh = handshake(2, &sh);
         self.transcript.extend_from_slice(&sh);
         out.push(TlsEvent::Send(Level::Initial, sh));
-        let early = suite.extract(&[], &vec![0u8; suite.hash_len()]);
+        let early = match &resumed {
+            Some((_, es, early_ok)) => {
+                self.psk = true;
+                if *early_ok && early_offered {
+                    self.early = true;
+                    // 0-RTT keys come from the ClientHello alone
+                    out.push(TlsEvent::EarlyKeys(suite, suite.derive(es, "c e traffic", &msg)));
+                }
+                es.clone()
+            }
+            None => suite.extract(&[], &vec![0u8; suite.hash_len()]),
+        };
         let derived = suite.derive(&early, "derived", b"");
         let hs_secret = suite.extract(&derived, &ecdhe);
         let c_hs = suite.derive(&hs_secret, "c hs traffic", &self.transcript);
@@ -547,10 +677,14 @@ impl TlsServer {
         a.extend_from_slice(chosen.as_bytes());
         ext(&mut ee, 16, &a);
         ext(&mut ee, 0x39, &self.params.encode());
+        if self.early { ext(&mut ee, 42, &[]); }
         let mut eeb = Vec::new();
         put16(&mut eeb, ee.len());
         eeb.extend_from_slice(&ee);
         let mut flight = handshake(8, &eeb);
+        if self.psk {
+            self.transcript.extend_from_slice(&flight);
+        } else {
         let mut list = Vec::new();
         for c in &self.id.chain {
             put24(&mut list, c.len());
@@ -573,6 +707,7 @@ impl TlsServer {
         let cv = handshake(15, &cv);
         self.transcript.extend_from_slice(&cv);
         flight.extend_from_slice(&cv);
+        }
         let fk = suite.expand_label(&s_hs, "finished", b"", suite.hash_len());
         let fin = handshake(20, &suite.hmac(&fk, &suite.hash(&self.transcript)));
         self.transcript.extend_from_slice(&fin);
@@ -583,10 +718,86 @@ impl TlsServer {
         let c_ap = suite.derive(&master, "c ap traffic", &self.transcript);
         let s_ap = suite.derive(&master, "s ap traffic", &self.transcript);
         out.push(TlsEvent::Keys(Level::App, suite, c_ap, s_ap));
+        self.master = master;
         self.c_hs = c_hs;
         self.suite = Some(suite);
         self.alpn_chosen = Some(chosen);
         Ok(())
+    }
+}
+
+impl TlsServer {
+    /// A NewSessionTicket. The ticket is the resumption secret, sealed with the server's key.
+    fn ticket(&self, suite: Suite) -> Vec<u8> {
+        let res_master = suite.derive(&self.master, "res master", &self.transcript);
+        let nonce = random_bytes(8);
+        let psk = suite.expand_label(&res_master, "resumption", &nonce, suite.hash_len());
+        let age_add = u32::from_be_bytes(random_bytes(4).try_into().unwrap());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let alpn = self.alpn_chosen.clone().unwrap_or_default();
+        let mut plain = vec![1u8];
+        put16(&mut plain, match suite { Suite::Aes128 => 0x1301, Suite::Aes256 => 0x1302, Suite::Chacha => 0x1303 });
+        plain.extend_from_slice(&now.to_be_bytes());
+        plain.extend_from_slice(&age_add.to_be_bytes());
+        plain.push(alpn.len() as u8);
+        plain.extend_from_slice(alpn.as_bytes());
+        plain.push(psk.len() as u8);
+        plain.extend_from_slice(&psk);
+        let n12: [u8; 12] = random_bytes(12).try_into().unwrap();
+        let mut ticket = n12.to_vec();
+        ticket.extend(gcm_seal(&Aes::new(&self.id.ticket_key).unwrap(), &n12, &plain, b"nova quic ticket"));
+        let mut b = TICKET_LIFETIME.to_be_bytes().to_vec();
+        b.extend_from_slice(&age_add.to_be_bytes());
+        b.push(nonce.len() as u8);
+        b.extend_from_slice(&nonce);
+        put16(&mut b, ticket.len());
+        b.extend_from_slice(&ticket);
+        let mut e = Vec::new();
+        ext(&mut e, 42, &[0xff, 0xff, 0xff, 0xff]);        // QUIC: 0-RTT allowed (no byte limit)
+        put16(&mut b, e.len());
+        b.extend_from_slice(&e);
+        handshake(4, &b)
+    }
+
+    /// The client's pre_shared_key extension: (suite, early secret, 0-RTT allowed) when its first
+    /// ticket is ours, unexpired, and its binder proves the client knows the secret.
+    fn check_ticket(&self, e: &[u8], ch: &[u8], suites: &[u16], alpn: &str) -> Option<(Suite, Vec<u8>, bool)> {
+        let il = u16be(e, 0).ok()?;
+        let ids = e.get(2..2 + il)?;
+        let tl = u16be(ids, 0).ok()?;
+        let ticket = ids.get(2..2 + tl)?;
+        let obf_age = u32::from_be_bytes(ids.get(2 + tl..6 + tl)?.try_into().ok()?);
+        let binders = e.get(2 + il..)?;
+        let bl = u16be(binders, 0).ok()?;
+        if binders.len() != 2 + bl { return None; }
+        let b0l = *binders.get(2)? as usize;
+        let binder = binders.get(3..3 + b0l)?;
+        if ticket.len() < 12 + 16 { return None; }
+        let n12: [u8; 12] = ticket[..12].try_into().ok()?;
+        let plain = gcm_open(&Aes::new(&self.id.ticket_key).unwrap(), &n12, &ticket[12..], b"nova quic ticket")?;
+        let mut r = Rd::new(&plain);
+        if r.u8().ok()? != 1 { return None; }
+        let sid = u16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?);
+        let issued = u64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let age_add = u32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
+        let al = r.u8().ok()? as usize;
+        let talpn = r.bytes(al).ok()?.to_vec();
+        let pl = r.u8().ok()? as usize;
+        let psk = r.bytes(pl).ok()?.to_vec();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        if now < issued || now - issued > TICKET_LIFETIME as u64 || !suites.contains(&sid) { return None; }
+        let suite = Suite::from(sid)?;
+        let hl = suite.hash_len();
+        let es = suite.extract(&[], &psk);
+        let bk = suite.derive(&es, "res binder", b"");
+        let fk = suite.expand_label(&bk, "finished", b"", hl);
+        let want = suite.hmac(&fk, &suite.hash(&ch[..ch.len() - binders.len()]));
+        if !ct_eq(&want, binder) { return None; }
+        // 0-RTT only for the same protocol, and when the client's clock agrees (a replay comes late)
+        let client_age = obf_age.wrapping_sub(age_add) as u64;
+        let real_age = (now - issued) * 1000;
+        let early = talpn == alpn.as_bytes() && client_age.abs_diff(real_age) < 10_000;
+        Some((suite, es, early))
     }
 }
 
@@ -715,6 +926,7 @@ pub struct Conn {
     pub alpn: Option<String>, path_response: Option<Vec<u8>>, rr: u64,
     our_cids: Vec<Vec<u8>>, cids_to_route: Vec<Vec<u8>>, cids_issued: bool, path_challenge: Option<[u8; 8]>,
     path_wait: Option<[u8; 8]>, newest: bool, cid_frames: Vec<Vec<u8>>, cid_pending: Vec<usize>,
+    zero_tx: Option<PKeys>, zero_rx: Option<PKeys>, zero_sent: bool, in_early: bool, early_streams: std::collections::HashSet<u64>,
 }
 
 fn now() -> Instant { Instant::now() }
@@ -734,21 +946,46 @@ impl Conn {
             key_phase: false, next_rx: None, alpn: None, path_response: None, rr: 0,
             our_cids: vec![], cids_to_route: vec![], cids_issued: false, path_challenge: None, path_wait: None, newest: false,
             cid_frames: vec![], cid_pending: vec![],
+            zero_tx: None, zero_rx: None, zero_sent: false, in_early: false, early_streams: Default::default(),
         }
     }
 
-    /// A client connection to `name`, speaking `opts.alpn`.
-    pub fn client(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier) -> Conn {
+    /// A client connection to `name`, speaking `opts.alpn`. With a `cache_key` (host and port),
+    /// session tickets from this server are kept, and the next connection resumes with one:
+    /// no certificate exchange, and requests can go out at once (0-RTT).
+    pub fn client(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, cache_key: Option<String>) -> Conn {
         let dcid = random_bytes(CID_LEN);
         let scid = random_bytes(CID_LEN);
         let ours = Params::ours(&scid);
-        let (tls, ch) = TlsClient::new(name, opts, verify, ours.encode());
+        let (tls, ch, early) = TlsClient::new(name, opts, verify, ours.encode(), cache_key);
         let mut c = Conn::base(false, dcid.clone(), scid, Tls::Client(Box::new(tls)), ours);
         c.spaces[0].tx = Some(PKeys::initial(&dcid, false));
         c.spaces[0].rx = Some(PKeys::initial(&dcid, true));
         c.spaces[0].crypto_tx.write(&ch);
+        if let Some((suite, secret, mut p)) = early {
+            c.zero_tx = Some(PKeys::new(suite, &secret));
+            // until the server says otherwise, the limits it gave last time hold (RFC 9000 7.4.1)
+            p.odcid = None;
+            p.iscid = None;
+            p.retry_scid = None;
+            c.max_send_data = p.max_data;
+            c.peer_bidi = p.max_bidi;
+            c.peer_uni = p.max_uni;
+            c.peer = p;
+        }
         c
     }
+
+    /// Can requests go out now, before the handshake ends (a resumed connection, 0-RTT)?
+    pub fn can_send_early(&self) -> bool { self.zero_tx.is_some() && self.state == State::Handshake }
+    /// For a client that tried 0-RTT: whether the server took it.
+    pub fn early_data(&self) -> Option<bool> {
+        match &self.tls { Tls::Client(c) if self.zero_sent => Some(c.early_accepted), _ => None }
+    }
+    /// Did the handshake resume an earlier session (a ticket)?
+    pub fn resumed(&self) -> bool { match &self.tls { Tls::Client(c) => c.psk_accepted, Tls::Server(s) => s.psk } }
+    /// Did data for this stream arrive as 0-RTT (and so might be a replay)?
+    pub fn stream_was_early(&self, id: u64) -> bool { self.early_streams.contains(&id) }
 
     /// A server connection for a client's first Initial packet (to `dcid`, from `peer_scid`).
     /// After a Retry, `retry` is (the client's original destination id, the id the Retry gave it):
@@ -761,7 +998,8 @@ impl Conn {
         ours.odcid = Some(retry.as_ref().map_or(dcid.to_vec(), |r| r.0.clone()));
         if retry.is_some() { ours.retry_scid = Some(scid.clone()); }
         let tls = TlsServer { id, alpn, params: ours.clone(), transcript: vec![], suite: None, c_hs: vec![], c_ap_pending: None,
-                              peer_params: None, alpn_chosen: None, done: false, bufs: Default::default() };
+                              peer_params: None, alpn_chosen: None, done: false, bufs: Default::default(),
+                              master: vec![], psk: false, early: false };
         let mut c = Conn::base(true, peer_scid.to_vec(), scid, Tls::Server(Box::new(tls)), ours);
         c.odcid = dcid.to_vec();
         c.got_peer_cid = true;
@@ -820,6 +1058,7 @@ impl Conn {
     fn recv_packet(&mut self, pkt: &[u8]) -> R<usize> {
         let first = pkt[0];
         let (level, pn_off, end, long);
+        let mut early_pkt = false;
         if first & 0x80 != 0 {
             let mut r = Rd::new(pkt);
             r.u8()?;
@@ -858,7 +1097,8 @@ impl Conn {
                 s.crypto_tx.lost.insert(0, s.crypto_tx.end());
                 return Ok(pkt.len());
             }
-            level = match ty { 0 => Level::Initial, 2 => Level::Handshake, _ => return Ok(pkt.len()) };
+            early_pkt = ty == 1;
+            level = match ty { 0 => Level::Initial, 1 if self.server => Level::App, 2 => Level::Handshake, _ => return Ok(pkt.len()) };
             if level == Level::Initial {
                 let _token = r.var_bytes()?;
             }
@@ -881,7 +1121,11 @@ impl Conn {
             long = false;
         }
         let space = &self.spaces[level as usize];
-        let keys = match &space.rx { Some(k) => k.clone(), None => return Ok(end) };
+        let keys = if early_pkt {
+            match &self.zero_rx { Some(k) => k.clone(), None => return Ok(end) }
+        } else {
+            match &space.rx { Some(k) => k.clone(), None => return Ok(end) }
+        };
         if end < pn_off + 4 + 16 { return Ok(end); }
         let mask = keys.mask(&pkt[pn_off + 4..pn_off + 20]);
         let mut header = pkt[..pn_off + 4].to_vec();
@@ -923,7 +1167,10 @@ impl Conn {
             s.largest_rx = Some(s.largest_rx.map_or(pn, |l| l.max(pn)));
         }
         if std::env::var("QDEBUG").is_ok() { eprintln!("{} got {:?} pn {} {} bytes first frame {:?}", self.server, level, pn, plain.len(), plain.first()); }
-        let eliciting = self.frames(level, &plain).map_err(|e| if e.starts_with('!') { e } else { format!("!{}", e) })?;
+        self.in_early = early_pkt;
+        let r = self.frames(level, &plain);
+        self.in_early = false;
+        let eliciting = r.map_err(|e| if e.starts_with('!') { e } else { format!("!{}", e) })?;
         if eliciting { self.spaces[level as usize].ack_needed = true; }
         Ok(end)
     }
@@ -981,6 +1228,7 @@ impl Conn {
                     let data = if ty & 2 != 0 { r.var_bytes()? } else { let d = &r.b[r.p..]; r.p = r.b.len(); d };
                     let fin = ty & 1 != 0;
                     if off + data.len() as u64 >= 1 << 62 { return Err("!a stream grew too large".into()); }
+                    if self.in_early { self.early_streams.insert(id); }
                     let before;
                     {
                         let s = match self.stream_rx(id)? { Some(s) => s, None => continue };
@@ -1057,9 +1305,11 @@ impl Conn {
         for ev in events {
             match ev {
                 TlsEvent::Send(l, m) => self.spaces[l as usize].crypto_tx.write(&m),
+                TlsEvent::EarlyKeys(suite, secret) => self.zero_rx = Some(PKeys::new(suite, &secret)),
                 TlsEvent::Keys(l, suite, rx, tx) => {
                     self.spaces[l as usize].rx = Some(PKeys::new(suite, &rx));
                     self.spaces[l as usize].tx = Some(PKeys::new(suite, &tx));
+                    if l == Level::App && !self.server { self.zero_tx = None; }
                     if l == Level::App {
                         let pp = match &self.tls { Tls::Client(c) => c.peer_params.clone(), Tls::Server(s) => s.peer_params.clone() };
                         if let Some(p) = pp { self.apply_peer_params(p)?; }
@@ -1068,8 +1318,19 @@ impl Conn {
                 TlsEvent::Done => {
                     self.state = State::Open;
                     match &self.tls {
-                        Tls::Client(c) => self.alpn = c.alpn.clone(),
+                        Tls::Client(c) => {
+                            self.alpn = c.alpn.clone();
+                            if self.zero_sent && !c.early_accepted {
+                                // the server refused the 0-RTT data: everything in it goes again
+                                let sent = std::mem::take(&mut self.spaces[2].sent);
+                                for (_, p) in sent {
+                                    if p.eliciting { self.in_flight = self.in_flight.saturating_sub(p.size); }
+                                    self.requeue(Level::App, p.frames);
+                                }
+                            }
+                        }
                         Tls::Server(s) => {
+                            self.zero_rx = None;
                             self.alpn = s.alpn_chosen.clone();
                             self.confirmed = true;
                             self.send_hs_done = true;
@@ -1443,35 +1704,42 @@ impl Conn {
                     // an application close in a handshake packet becomes a plain transport close
                     frame = vec![0x1c, 0, 0, 0];
                 }
-                if let Some(pk) = self.build(l, frame, vec![], false, budget.saturating_sub(d.len())) { d.extend_from_slice(&pk.0); }
+                if let Some(pk) = self.build(l, frame, vec![], false, budget.saturating_sub(d.len()), false) { d.extend_from_slice(&pk.0); }
             }
             return if d.is_empty() { None } else { self.tx_bytes += d.len(); Some(d) };
         }
-        let mut parts: Vec<(Level, Vec<u8>, Vec<Fr>, bool)> = Vec::new();
+        let mut parts: Vec<(Level, Vec<u8>, Vec<Fr>, bool, bool)> = Vec::new();
         let mut used = 0usize;
         let mut need_pad = false;
-        for l in [Level::Initial, Level::Handshake, Level::App] {
+        // in the order of their keys: Initial, 0-RTT (a client resuming), Handshake, 1-RTT
+        for (l, early) in [(Level::Initial, false), (Level::App, true), (Level::Handshake, false), (Level::App, false)] {
             let li = l as usize;
-            if self.spaces[li].tx.is_none() { continue; }
-            let room = budget.saturating_sub(used).saturating_sub(self.overhead(l));
+            if early {
+                if self.server || self.zero_tx.is_none() || self.spaces[2].tx.is_some() { continue; }
+            } else if self.spaces[li].tx.is_none() {
+                continue;
+            }
+            let ov = if early { self.overhead(Level::Handshake) } else { self.overhead(l) };
+            let room = budget.saturating_sub(used).saturating_sub(ov);
             if room < 30 { break; }
-            let (payload, frames, eliciting) = self.frames_for(l, room, t);
+            let (payload, frames, eliciting) = self.frames_for(l, room, t, early);
             if payload.is_empty() { continue; }
             if l == Level::Initial && eliciting { need_pad = true; }
-            used += payload.len() + self.overhead(l);
-            parts.push((l, payload, frames, eliciting));
+            if early { self.zero_sent = true; }
+            used += payload.len() + ov;
+            parts.push((l, payload, frames, eliciting, early));
         }
         if parts.is_empty() { return None; }
         if need_pad && (!self.server || budget >= MAX_DATAGRAM) {
-            let total: usize = parts.iter().map(|p| p.1.len() + self.overhead(p.0)).sum();
+            let total: usize = parts.iter().map(|p| p.1.len() + if p.4 { self.overhead(Level::Handshake) } else { self.overhead(p.0) }).sum();
             if total < MAX_DATAGRAM {
                 let last = parts.last_mut().unwrap();
                 last.1.extend(std::iter::repeat(0u8).take(MAX_DATAGRAM - total));
             }
         }
         let mut d = Vec::new();
-        for (l, payload, frames, eliciting) in parts {
-            if let Some((pk, pn)) = self.build(l, payload, frames.clone(), eliciting, usize::MAX) {
+        for (l, payload, frames, eliciting, early) in parts {
+            if let Some((pk, pn)) = self.build(l, payload, frames.clone(), eliciting, usize::MAX, early) {
                 let size = pk.len();
                 d.extend_from_slice(&pk);
                 let s = &mut self.spaces[l as usize];
@@ -1497,7 +1765,7 @@ impl Conn {
     }
 
     /// The frames for one packet at a level, at most `room` bytes.
-    fn frames_for(&mut self, l: Level, room: usize, t: Instant) -> (Vec<u8>, Vec<Fr>, bool) {
+    fn frames_for(&mut self, l: Level, room: usize, t: Instant, early: bool) -> (Vec<u8>, Vec<Fr>, bool) {
         let li = l as usize;
         let mut b = Vec::new();
         let mut frames = Vec::new();
@@ -1505,7 +1773,7 @@ impl Conn {
         let cc_ok = self.in_flight + MAX_DATAGRAM <= self.cwnd || self.spaces[li].probe;
         let ack_exp = self.ours.ack_exp;
         let s = &mut self.spaces[li];
-        if (s.ack_needed || (s.probe && s.largest_rx.is_some())) && !s.rx_pns.0.is_empty() {
+        if !early && (s.ack_needed || (s.probe && s.largest_rx.is_some())) && !s.rx_pns.0.is_empty() {
             let ack = ack_frame(&s.rx_pns, s.largest_rx.unwrap_or(0), ack_exp);
             if ack.len() <= room { b.extend_from_slice(&ack); s.ack_needed = false; }
         }
@@ -1526,7 +1794,8 @@ impl Conn {
                 }
             }
         }
-        if l == Level::App && cc_ok && self.state == State::Open {
+        // stream data: once open; a resuming client in 0-RTT; a server after its own flight (0.5-RTT)
+        if l == Level::App && cc_ok && (self.state == State::Open || early || (self.server && self.state == State::Handshake)) {
             if self.send_hs_done && b.len() < room { b.push(0x1e); frames.push(Fr::HandshakeDone); self.send_hs_done = false; eliciting = true; }
             if let Some(d) = self.path_response.take() { b.push(0x1b); b.extend_from_slice(&d); eliciting = true; }
             if let Some(t) = self.path_challenge.take() { b.push(0x1a); b.extend_from_slice(&t); frames.push(Fr::PathChallenge); eliciting = true; }
@@ -1630,19 +1899,19 @@ impl Conn {
     }
 
     /// Protect one packet. Returns (bytes, packet number).
-    fn build(&mut self, l: Level, mut payload: Vec<u8>, _frames: Vec<Fr>, _eliciting: bool, room: usize) -> Option<(Vec<u8>, u64)> {
+    fn build(&mut self, l: Level, mut payload: Vec<u8>, _frames: Vec<Fr>, _eliciting: bool, room: usize, early: bool) -> Option<(Vec<u8>, u64)> {
         let li = l as usize;
-        let keys = self.spaces[li].tx.clone()?;
+        let keys = if early { self.zero_tx.clone()? } else { self.spaces[li].tx.clone()? };
         if payload.len() < 4 { payload.resize(4, 0); }
         let pn = self.spaces[li].next_pn;
         self.spaces[li].next_pn += 1;
         let mut h = Vec::new();
         let pn_len = 4usize;
-        if l == Level::App {
+        if l == Level::App && !early {
             h.push(0x40 | ((self.key_phase as u8) << 2) | (pn_len as u8 - 1));
             h.extend_from_slice(&self.dcid);
         } else {
-            h.push(0xc0 | (if l == Level::Initial { 0 } else { 2 } << 4) | (pn_len as u8 - 1));
+            h.push(0xc0 | (if l == Level::Initial { 0 } else if early { 1 } else { 2 } << 4) | (pn_len as u8 - 1));
             h.extend_from_slice(&1u32.to_be_bytes());
             h.push(self.dcid.len() as u8);
             h.extend_from_slice(&self.dcid);
@@ -1662,7 +1931,7 @@ impl Conn {
         pkt.extend_from_slice(&sealed);
         if pkt.len() > room { return None; }
         let mask = keys.mask(&pkt[pn_off + 4..pn_off + 20]);
-        pkt[0] ^= mask[0] & if l == Level::App { 0x1f } else { 0x0f };
+        pkt[0] ^= mask[0] & if l == Level::App && !early { 0x1f } else { 0x0f };
         for i in 0..pn_len { pkt[pn_off + i] ^= mask[1 + i]; }
         Some((pkt, pn))
     }
@@ -1861,7 +2130,7 @@ mod tests {
     fn pair(key: &str, cert: &str) -> (Conn, Conn) {
         let id = std::sync::Arc::new(ServerIdentity::from_pem(cert, key).unwrap());
         let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
-        let mut c = Conn::client("localhost", opts, accept_any);
+        let mut c = Conn::client("localhost", opts, accept_any, None);
         let d = c.poll_send().unwrap();
         assert!(d.len() >= MAX_DATAGRAM);
         let (dcid, scid, init) = route(&d).unwrap();

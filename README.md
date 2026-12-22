@@ -1656,7 +1656,11 @@ Standard library limits:
   HTTP/1.1 when a server doesn't answer over UDP. Certificates are checked by the system's
   verifier, as for HTTPS. The server follows clients that change address (a new network, NAT
   rebinding), and under load it checks new clients' addresses with a Retry first (set
-  `NOVA_HTTP3_RETRY=1` to always do so). Not supported yet: 0-RTT and server push.
+  `NOVA_HTTP3_RETRY=1` to always do so). A new connection to a server Nova has talked to
+  resumes the session with a ticket and sends GET, HEAD and OPTIONS requests at once (0-RTT);
+  the server runs other requests that arrive that early only once the handshake has proved the
+  client, so a replayed copy can't repeat them. `Http.closeConnections()` closes the kept
+  HTTP/3 connections. Not supported yet: server push.
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a

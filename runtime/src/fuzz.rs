@@ -259,7 +259,7 @@ fn fuzz_quic_and_http3() {
     let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
     let id = std::sync::Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
     // datagrams of a real handshake, and the TLS messages in them
-    let mut c = Conn::client("localhost", opts.clone(), accept_any);
+    let mut c = Conn::client("localhost", opts.clone(), accept_any, None);
     let first = c.poll_send().unwrap();
     let hello = c.queued_crypto(0);
     let (dcid, scid, _) = route(&first).unwrap();
@@ -272,19 +272,33 @@ fn fuzz_quic_and_http3() {
         let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
         s2.recv(b);
         while s2.poll_send().is_some() {}
-        let mut c2 = Conn::client("localhost", opts.clone(), accept_any);
+        let mut c2 = Conn::client("localhost", opts.clone(), accept_any, None);
         let _ = c2.poll_send();
         c2.recv(b);
         while c2.poll_send().is_some() {}
         let _ = route(b);
         let _ = crate::stdquic::version_negotiation(b);
     });
-    fuzz("quic client hello", &[hello], |b| {
+    // a full handshake that leaves a session ticket, then a resuming ClientHello (PSK and 0-RTT)
+    let mut c1 = Conn::client("localhost", opts.clone(), accept_any, Some("fuzz:1".into()));
+    let d1 = c1.poll_send().unwrap();
+    let (dc, sc, _) = route(&d1).unwrap();
+    let mut s1 = Conn::server(&dc, &sc.unwrap(), id.clone(), vec!["h3".into()], None);
+    s1.recv(&d1);
+    for _ in 0..50 {
+        while let Some(d) = s1.poll_send() { c1.recv(&d); }
+        while let Some(d) = c1.poll_send() { s1.recv(&d); }
+    }
+    assert!(c1.is_open() && s1.is_open());
+    let c2 = Conn::client("localhost", opts.clone(), accept_any, Some("fuzz:1".into()));
+    assert!(c2.can_send_early(), "the second client resumes");
+    let resumed_hello = c2.queued_crypto(0);
+    fuzz("quic client hello", &[hello, resumed_hello], |b| {
         let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
         s2.fuzz_crypto(0, b);
     });
     fuzz("quic server flight", &[server_hello, server_hs], |b| {
-        let mut c2 = Conn::client("localhost", opts.clone(), accept_any);
+        let mut c2 = Conn::client("localhost", opts.clone(), accept_any, None);
         c2.fuzz_crypto(0, b);
         c2.fuzz_crypto(1, b);
     });
