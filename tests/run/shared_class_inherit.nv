@@ -1,0 +1,43 @@
+abstract shared class Account(val owner: String) {
+    var balance = 0
+    abstract fun fee(): Int
+    open fun deposit(n: Int) { balance += n - fee() }
+}
+
+shared class Basic(owner: String) : Account(owner) {
+    override fun fee(): Int = 1
+}
+
+shared class Premium(owner: String) : Account(owner) {
+    var bonus = 0
+    override fun fee(): Int = 0
+    override fun deposit(n: Int) {
+        super.deposit(n)
+        bonus += 1
+    }
+}
+
+open ref class Shape {
+    open val sides: Int = 0
+    open fun area(): Float = 0.0
+}
+
+ref class Square(val side: Float) : Shape() {
+    override val sides: Int = 4
+    override fun area(): Float = side * side
+}
+
+fun main() {
+    val accts: List<Account> = listOf(Basic("a"), Premium("b"))
+    val jobs = accts.map { acct -> spawn { repeat(1000) { acct.deposit(2) } } }
+    for (j in jobs) j.join()
+    for (a in accts) println("${a.owner} ${a.balance}")
+    val p = accts[1] as? Premium
+    println(p?.bonus)
+    val s: Shape = Square(3.0)
+    println("${s.sides} ${s.area()}")
+    val anything: Any = s
+    val back = anything as? Square
+    println(back?.side)
+    println(anything is Shape)
+}

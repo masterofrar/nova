@@ -1,0 +1,4 @@
+// expect: can't be a shared class: its base class 'B' is a ref class
+open ref class B
+shared class C : B()
+fun main() { }

@@ -96,6 +96,11 @@ ASYNC_STATIC = {("NTcpConnection", "connect")}
 WRAP_OPS = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
 
 
+def m_owner_ref_dyn(e):
+    o = getattr(getattr(e, "fun", None), "owner", None)
+    return o is not None and getattr(o, "ref_dyn", False)
+
+
 def has_tvars(t, depth=0):
     """Does the type mention a type parameter anywhere?"""
     if isinstance(t, TVar):
@@ -727,8 +732,230 @@ class Gen:
             return f"({{ let __v = ({code}).clone(); __v }})"
         return code
 
+    # ---------------------------------------------------------------- ref/shared class hierarchies
+    def ref_family(self, root):
+        return [root] + root.descendants()
+
+    def ref_virtuals(self, root):
+        """Methods a subclass can override, by name (the first declaration in the hierarchy)."""
+        out = {}
+        for c in self.ref_family(root):
+            for m in c.methods.values():
+                if m.name not in out and (m.is_open or m.is_abstract):
+                    out[m.name] = m
+        return out
+
+    def ref_dyn_held(self, info):
+        t = f"dyn {info.root().name}__Dyn"
+        return f"NShared<{t}>" if "shared" in info.modifiers else t
+
+    def ref_dyn_args(self, m):
+        return ", ".join(rid(p.name) for p in m.params)
+
+    def gen_ref_dyn_trait(self, root):
+        r = root.name
+        self.emit(f"pub trait {r}__Dyn: Send + Sync + 'static {{")
+        self.emit("    fn __any(&self) -> &dyn ::std::any::Any;")
+        self.emit(f"    fn __show(&self, __h: &{r}) -> String;")
+        for c in self.ref_family(root):
+            self.emit(f"    fn __in_{c.name}(&self) -> &{c.name}__In {{ unreachable!() }}")
+            self.emit(f"    fn __is_{c.name}(&self) -> bool {{ false }}")
+        for m in self.ref_virtuals(root).values():
+            g, ps, ret = self.method_sig(m, None, this_param=f"&self, __h: &{r}", decl_only=True)
+            self.emit(f"    fn __v_{m.name}{g}({ps}){ret};")
+        self.emit("}")
+
+    def gen_ref_dyn(self, info):
+        """One class of a ref/shared hierarchy. A handle is an Arc of the root's trait object; each
+        class's state embeds its base class's (`__base`), and open methods dispatch through the trait."""
+        name = info.name
+        root = info.root()
+        r = root.name
+        shared = "shared" in info.modifiers
+        if info is root:
+            self.gen_ref_dyn_trait(root)
+        self.emit(f"pub struct {name}__In {{")
+        if info.base is not None:
+            self.emit(f"    pub __base: {info.base.name}__In,")
+        for f in self.fields_in_order(info):
+            if getattr(f, "weak", False):
+                self.emit(f"    pub {rid(f.name)}: NField<Option<::std::sync::Weak<{self.ref_held(f.ty.inner)}>>>,")
+            else:
+                self.emit(f"    pub {rid(f.name)}: NField<{self.rty(f.ty)}>,")
+        self.emit("}")
+        self.emit(f"pub struct {name}(pub ::std::sync::Arc<{self.ref_dyn_held(info)}>);")
+        self.emit(f"impl Clone for {name} {{ fn clone(&self) -> Self {{ {name}(self.0.clone()) }} }}")
+        self.emit(f"impl PartialEq for {name} {{ fn eq(&self, o: &Self) -> bool {{ ::std::sync::Arc::ptr_eq(&self.0, &o.0) }} }}")
+        self.emit(f"impl Eq for {name} {{}}")
+        self.emit(f"impl ::std::hash::Hash for {name} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) "
+                  f"{{ (::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize).hash(h); }} }}")
+        peek = ".peek()" if shared else ""
+        lock = "        let __lk = this.0.lock();" if shared else None
+        virt = self.ref_virtuals(root)
+        self.emit(f"impl {name} {{")
+        self.gen_ref_dyn_ctor(info)
+        # the bodies of this class's own methods
+        for m in info.methods.values():
+            if m.is_abstract or m.decl is None or m.decl.body is None:
+                continue
+            own = [tv for tv in m.type_params]
+            gen = ", ".join(self.gp_decl(tv) for tv in own) or None
+            g, ps, ret = self.method_sig(m, None, this_param=f"this: &{name}", generic=gen)
+            self.emit(f"    pub fn __impl_{m.name}{g}({ps}){ret} {{")
+            if lock:
+                self.emit(lock)
+            self.gen_body(m, Ctx(cls=info, ret=m.ret if m.name != "toString" else STRING), indent=2)
+            self.emit("    }")
+        # every method a handle of this type can call
+        seen = set()
+        for c in info.chain():
+            for m in c.methods.values():
+                if m.name in seen:
+                    continue
+                seen.add(m.name)
+                own = [tv for tv in m.type_params]
+                gen = ", ".join(self.gp_decl(tv) for tv in own) or None
+                g, ps, ret = self.method_sig(m, "&self", generic=gen)
+                args = self.ref_dyn_args(m)
+                if m.name in virt:
+                    body = f"self.0{peek}.__v_{m.name}(&{r}(self.0.clone()){', ' if args else ''}{args})"
+                else:
+                    impl = next((k for k in info.chain() if m.name in k.methods and not k.methods[m.name].is_abstract), None)
+                    if impl is None:
+                        continue
+                    body = f"{impl.name}::__impl_{m.name}(&{impl.name}(self.0.clone()){', ' if args else ''}{args})"
+                self.emit(f"    pub fn {rid(m.name)}{g}({ps}){ret} {{ {body} }}")
+        for sm in info.statics.values():
+            if isinstance(sm, FunInfo):
+                g, ps, ret = self.method_sig(sm, None)
+                self.emit(f"    pub fn {rid(sm.name)}{g}({ps}){ret} {{")
+                self.gen_body(sm, Ctx(ret=sm.ret), indent=2)
+                self.emit("    }")
+        self.emit("}")
+        for sname, sm in info.statics.items():
+            if isinstance(sm, A.VarDecl):
+                self.gen_static(f"{info.name}__{sname}", sm)
+        # the trait for this class's state (concrete classes only)
+        if not info.is_abstract:
+            self.emit(f"impl {r}__Dyn for {name}__In {{")
+            self.emit("    fn __any(&self) -> &dyn ::std::any::Any { self }")
+            chain = info.chain()
+            for depth, c in enumerate(chain):
+                self.emit(f"    fn __in_{c.name}(&self) -> &{c.name}__In {{ &self{'.__base' * depth} }}")
+                self.emit(f"    fn __is_{c.name}(&self) -> bool {{ true }}")
+            for m in virt.values():
+                impl = next((k for k in chain if m.name in k.methods and not k.methods[m.name].is_abstract
+                             and k.methods[m.name].decl is not None and k.methods[m.name].decl.body is not None), None)
+                g, ps, ret = self.method_sig(m, None, this_param=f"&self, __h: &{r}")
+                if impl is None:
+                    self.emit(f"    fn __v_{m.name}{g}({ps}){ret} {{ unreachable!(\"abstract method\") }}")
+                    continue
+                args = self.ref_dyn_args(m)
+                self.emit(f"    fn __v_{m.name}{g}({ps}){ret} {{ {impl.name}::__impl_{m.name}(&{impl.name}(__h.0.clone()){', ' if args else ''}{args}) }}")
+            short = getattr(info.decl, "short", name)
+            ts = next((k for k in chain if "toString" in k.methods and k.methods["toString"].decl is not None
+                       and k.methods["toString"].decl.body is not None), None)
+            if ts is not None:
+                body = f"{ts.name}::__impl_toString(&{ts.name}(__h.0.clone())).as_str().to_string()"
+            else:
+                stored = []
+                for depth, c in reversed(list(enumerate(chain))):
+                    for f in c.fields.values():
+                        if f.stored and f.ty is not None and f.ctor_param and not getattr(f, "weak", False):
+                            stored.append((depth, f))
+                parts = [f'"{f.name}=", self{".__base" * d}.{rid(f.name)}.r().show()' for d, f in stored]
+                fmt = ", ".join("{}{}" for _ in parts)
+                inner = f'format!("{short}({fmt})", {", ".join(parts)})' if parts else f'"{short}()".to_string()'
+                body = f'show_object(self as *const Self as *const u8 as usize, "{short}", || {inner})'
+            self.emit(f"    fn __show(&self, __h: &{r}) -> String {{ {body} }}")
+            self.emit("}")
+        self.emit(f"impl Show for {name} {{ fn show(&self) -> String {{ self.0{'.lock()' if shared else ''}.__show(&{r}(self.0.clone())) }} }}")
+        self.gen_novaobj_impl(info)
+        for itf in info.all_interfaces():
+            vi = self.view(info, itf)
+            tref = self.trait_ref(vi)
+            sub = self.c.inst(info.self_ty(), itf)
+            self.emit(f"impl {tref} for {name} {{")
+            self.emit(f"    fn __clone_{itf.name}(&self) -> ::std::boxed::Box<dyn {tref}> {{ ::std::boxed::Box::new(self.clone()) }}")
+            for m in itf.methods.values():
+                if not any(m.name in c.methods for c in info.chain()):
+                    continue        # the interface's default
+                g, ps, ret = self.method_sig(m, "&mut self" if m.is_mut else "&self", subst=sub)
+                self.emit(f"    fn {rid(m.name)}{g}({ps}){ret} {{ {name}::{rid(m.name)}(self{', ' if m.params else ''}{self.ref_dyn_args(m)}) }}")
+            self.emit("}")
+        self.emit()
+
+    def gen_ref_dyn_ctor(self, info):
+        """`__make_in` builds the state (base first) and queues the init blocks; `__make` wraps it
+        in a handle and runs them, base class first."""
+        name, r = info.name, info.root().name
+        d = info.decl
+        ps = []
+        for p in info.ctor_params:
+            ps.append(f"mut {rid(p.name)}: {self.rty(p.ty, 'storage') if isinstance(p.ty, FnTy) else self.rty(p.ty)}")
+        names = ", ".join(rid(p.name) for p in info.ctor_params)
+        sig = ", ".join(ps + [f"__inits: &mut Vec<::std::boxed::Box<dyn FnOnce(&{r})>>"])
+        self.emit(f"    pub fn __make_in({sig}) -> {name}__In {{")
+        saved = self.ctx
+        self.ctx = Ctx(cls=info, ctor=True)
+        self.ctx.ctor_fields = {}
+        inits = []
+        if info.base is not None:
+            args = self.gen_args(d.base_resolved)
+            self.emit(f"        let __b = {info.base.name}::__make_in({args}{', ' if args else ''}__inits);")
+            inits.append("__base: __b")
+        if any(isinstance(m, A.InitBlock) for m in d.members):
+            # the init blocks run on the finished object; they get their own copies of the parameters
+            caps = " ".join(f"let {rid(p.name)} = {rid(p.name)}.clone();" for p in info.ctor_params)
+            self.emit(f"        {{ {caps}")
+            self.emit(f"        __inits.push(::std::boxed::Box::new(move |__r: &{r}| {{")
+            self.emit(f"            let this = &{name}(__r.0.clone());")
+            if "shared" in info.modifiers:
+                self.emit("            let __lk = this.0.lock();")
+            self.ctx = Ctx(cls=info)
+            for m in d.members:
+                if isinstance(m, A.InitBlock):
+                    self.gen_block_stmts(m.body, 3)
+            self.ctx = Ctx(cls=info, ctor=True)
+            self.ctx.ctor_fields = {}
+            self.emit("        })); }")
+        for f in info.fields.values():
+            if f.ctor_param:
+                inits.append(f"{rid(f.name)}: NField::new({rid(f.name)}.clone())" if not is_copy(f.ty) else
+                             f"{rid(f.name)}: NField::new({rid(f.name)})")
+        for m in d.members:
+            if isinstance(m, A.PropDecl):
+                f = info.fields[m.name]
+                if not f.stored or m.init is None:
+                    continue
+                local = f"__f_{m.name}"
+                code = self.coerce(self.gen(m.init), m.init.ty, f.ty)
+                self.emit(f"        let mut {local}: {self.rty(f.ty)} = {code};")
+                self.ctx.ctor_fields[m.name] = local
+                if getattr(f, "weak", False):
+                    inits.append(f"{rid(f.name)}: NField::new({self.weak_of(local, f.ty)})")
+                else:
+                    inits.append(f"{rid(f.name)}: NField::new({local})")
+        self.emit(f"        {name}__In {{ {', '.join(inits)} }}")
+        self.emit("    }")
+        self.ctx = saved
+        if info.is_abstract:
+            return
+        sig = ", ".join(ps)
+        held = "NShared::new(__s)" if "shared" in info.modifiers else "__s"
+        self.emit(f"    pub fn __make({sig}) -> {name} {{")
+        self.emit(f"        let mut __inits: Vec<::std::boxed::Box<dyn FnOnce(&{r})>> = Vec::new();")
+        self.emit(f"        let __s = {name}::__make_in({names}{', ' if names else ''}&mut __inits);")
+        self.emit(f"        let __w = {name}(::std::sync::Arc::new({held}));")
+        self.emit(f"        let __r = {r}(__w.0.clone());")
+        self.emit("        for __i in __inits { __i(&__r); }")
+        self.emit("        __w")
+        self.emit("    }")
+
     def gen_ref_class(self, info):
         """`ref class` / `shared class`: a handle (Arc) to the properties, each in a checked cell."""
+        if info.ref_dyn:
+            return self.gen_ref_dyn(info)
         name = info.name
         shared = "shared" in info.modifiers
         gp, ga = self.gparams(info), self.gparams(info, False)
@@ -1916,6 +2143,8 @@ class Gen:
                                    if di.decl.variance.get(tv.name) == "out")
                     return f"({code}).__upcast({fs})"
                 return code
+            if di.ref_dyn and si.ref_dyn:
+                return f"{di.name}(({code}).0.clone())"        # the same object, seen as its base class
             if di.polymorphic:
                 tn = self.trait_ref(dst)
                 if si.polymorphic or si.boxed:
@@ -2169,7 +2398,14 @@ class Gen:
         if static_info is None:
             return f"({obj}).{rid(f.name)}"
         if is_ref_class(static_info):
-            inner = f"({obj})" if this_obj and getattr(self.ctx, "ref_deinit", False) else self.ref_inner(obj, static_info)
+            if this_obj and getattr(self.ctx, "ref_deinit", False):
+                depth = next((i for i, c in enumerate(static_info.chain()) if c is owner), 0)
+                inner = f"({obj}){'.__base' * depth}"
+            elif static_info.ref_dyn:
+                lock = ".lock()" if "shared" in static_info.modifiers else ""
+                inner = f"({obj}).0{lock}.__in_{owner.name}()"
+            else:
+                inner = self.ref_inner(obj, static_info)
             return f"(*{inner}.{rid(f.name)}.{'w' if mut else 'r'}())"
         if this_obj and self.ctx.trait_this:
             use_accessor = True
@@ -2455,8 +2691,24 @@ class Gen:
         return (f"(match {self.gen(e.expr)} {{ Ok(__v) => __v, Err(__e) => {{ {ds} "
                 f"return Err(::std::convert::From::from(__e)); }} }})")
 
+    def ref_downcast(self, obj_code, si, ti):
+        """Option<Target> for a ref/shared hierarchy class (a new handle to the same object)."""
+        peek = ".peek()" if "shared" in ti.modifiers else ""
+        if si.ref_dyn:
+            return f"(if ({obj_code}).0{peek}.__is_{ti.name}() {{ Some({ti.name}(({obj_code}).0.clone())) }} else {{ None }})"
+        # an interface value: it holds the handle type it was made from
+        alts = [f"({obj_code}).__any().downcast_ref::<{k.name}>().and_then(|__h| if __h.0{peek}.__is_{ti.name}() "
+                f"{{ Some({ti.name}(__h.0.clone())) }} else {{ None }})" for k in self.ref_family(ti.root())]
+        return alts[0] + "".join(f".or_else(|| {a})" for a in alts[1:])
+
     def any_cast(self, obj_code, target, owned):
         """Option<&T> (or Option<T> when owned) from an Any value."""
+        if isinstance(target, ClassTy) and target.info.ref_dyn:
+            ti = target.info
+            peek = ".peek()" if "shared" in ti.modifiers else ""
+            alts = [f"({obj_code}).get::<{k.name}>().and_then(|__h| if __h.0{peek}.__is_{ti.name}() "
+                    f"{{ Some({ti.name}(__h.0.clone())) }} else {{ None }})" for k in self.ref_family(ti.root())]
+            return alts[0] + "".join(f".or_else(|| {a})" for a in alts[1:])
         if isinstance(target, ClassTy) and (target.info.polymorphic or target.info.is_interface):
             q = target.info
             alts = [f"({obj_code}).get::<::std::boxed::Box<dyn {self.trait_ref(target)}>>().map(|__b| &**__b)"]
@@ -2497,6 +2749,8 @@ class Gen:
             return f"({obj_code}).as_ref().and_then(|__dv| {inner})"
         ti = target.info
         si = st.info
+        if ti.ref_dyn and (si.ref_dyn or si.is_interface):
+            return self.ref_downcast(obj_code, si, ti)
         if not si.polymorphic and not si.is_interface:
             # the static type is a final class: the answer is known at compile time
             if si.is_subclass_of(ti):
@@ -3221,6 +3475,11 @@ class Gen:
                 return self.safe_call(e, lambda recv: f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})")
             recv = self.recv_code(e.recv, m.is_mut)
             return f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})"
+        if k == "super" and m_owner_ref_dyn(e):
+            m = e.fun
+            args = self.gen_args(e.resolved)
+            impl = next((c for c in m.owner.chain() if m.name in c.methods and not c.methods[m.name].is_abstract), m.owner)
+            return f"{impl.name}::__impl_{m.name}(&{impl.name}(this.0.clone()){', ' if args else ''}{args})"
         if k == "super":
             m = e.fun
             owner = m.owner

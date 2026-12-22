@@ -1,0 +1,60 @@
+interface Named { fun label(): String }
+
+abstract ref class Animal(val name: String) : Named {
+    var energy = 10
+    abstract fun sound(): String
+    open fun describe(): String = "$name says ${sound()} (energy $energy)"
+    fun eat(n: Int) { energy += n }
+    override fun label(): String = "animal $name"
+
+    init {
+        energy += 1
+    }
+}
+
+open ref class Dog(name: String, val breed: String) : Animal(name) {
+    var tricks: MutableList<String> = mutableListOf()
+    override fun sound(): String = "woof"
+    override fun describe(): String = super.describe() + " [$breed, ${tricks.size} tricks]"
+
+    init {
+        tricks.add("sit")
+    }
+}
+
+ref class Puppy(name: String) : Dog(name, "mixed") {
+    override fun sound(): String = "yip"
+}
+
+ref class Cat(name: String) : Animal(name) {
+    override fun sound(): String = "meow"
+    deinit { println("cat $name gone") }
+}
+
+fun feedAll(zoo: ref List<Animal>) {
+    for (a in zoo) a.eat(5)
+}
+
+fun main() {
+    val d = Dog("rex", "lab")
+    val p = Puppy("bit")
+    val zoo: List<Animal> = listOf(d, p, Cat("tom"))
+    feedAll(ref zoo)
+    for (a in zoo) println(a.describe())
+    val a: Animal = p
+    a.eat(100)
+    println(p.energy)
+    if (a is Dog) println("a dog with ${a.tricks}")
+    val asDog = a as? Dog
+    println(asDog?.breed)
+    println((zoo[2] as? Dog) == null)
+    val n: Named = d
+    println(n.label())
+    val x = zoo[1]
+    when (x) {
+        is Puppy -> println("puppy ${x.name}")
+        else -> println("other")
+    }
+    println(d)
+    println(a)
+}

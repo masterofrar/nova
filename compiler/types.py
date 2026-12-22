@@ -447,7 +447,13 @@ class ClassInfo:
     @property
     def polymorphic(self):
         """Values of this static type are boxed trait objects."""
-        return self.is_open or self.is_abstract
+        return (self.is_open or self.is_abstract) and not ("ref" in self.modifiers or "shared" in self.modifiers)
+
+    @property
+    def ref_dyn(self):
+        """A ref/shared class in a class hierarchy: handles point at any subclass's state."""
+        return ("ref" in self.modifiers or "shared" in self.modifiers) and \
+            (self.is_open or self.is_abstract or self.base is not None)
 
     def ancestors(self):
         """Base classes, nearest first."""

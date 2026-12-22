@@ -799,8 +799,15 @@ fun main() {
   its methods are atomic; one method may call another. Two threads locking two objects in
   opposite orders can still deadlock, as in Java.
 - `weak var p: Node? = null` breaks cycles: it reads as `null` once the object is gone.
-- In this version ref/shared classes can implement interfaces but not extend classes, and
-  `@Reflect`, `@derive` and `deinit` aren't supported on them.
+- Ref and shared classes can be `open` or `abstract` and have subclasses (a subclass of a ref
+  class is a ref class too): open methods dispatch on the real object, `super` calls work, and
+  `is`/`as?` see the real class. Init blocks run once the whole object exists, base class first.
+- `deinit` runs when the last handle goes away. It can use the object's properties, not its
+  methods.
+- `@Reflect` and `@derive(Eq, Hash, Ord, Json, Debug, Default)` work on ref and shared classes.
+  `@derive(Eq)` compares properties; without it `==` means the same object. `toJson()` skips
+  `weak` properties and stops with a clear error if the objects form a cycle.
+- In this version, classes in a ref/shared hierarchy can't be generic or use `@Reflect`/`@derive`.
 
 | Need | Nova type | Notes |
 |---|---|---|

@@ -1,4 +1,4 @@
-// expect: a ref class can't extend a class
+// expect: a ref class can only extend another ref class
 open class Base
 ref class A : Base()
 fun main() { }

@@ -1,0 +1,12 @@
+rex says woof (energy 16) [lab, 1 tricks]
+bit says yip (energy 16) [mixed, 1 tricks]
+tom says meow (energy 16)
+116
+a dog with [sit]
+mixed
+true
+animal rex
+puppy bit
+Dog(name=rex, breed=lab)
+Puppy(name=bit, breed=mixed)
+cat tom gone

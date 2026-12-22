@@ -208,6 +208,21 @@ class Checker:
                     break
                 seen.add(c.name)
                 c = c.base
+        # a subclass of a ref (or shared) class is one too
+        for info in self.classes.values():
+            if info.base is None:
+                continue
+            top = info.root()
+            if is_ref_class(top):
+                kind = "ref" if "ref" in top.modifiers else "shared"
+                other = "shared" if kind == "ref" else "ref"
+                if other in info.modifiers:
+                    self.err(f"'{info.name}' can't be a {other} class: its base class '{top.name}' is a {kind} class", info.decl.loc)
+                    info.modifiers.discard(other)
+                info.modifiers.add(kind)
+            elif is_ref_class(info):
+                kind = "ref" if "ref" in info.modifiers else "shared"
+                self.err(f"a {kind} class can only extend another {kind} class ('{info.base.name}' is a regular class)", info.decl.loc)
         for u in self.unions.values():
             u.members = [self.resolve_type(t) for t in u.decl.members]
         # pass 3: members and functions
@@ -1808,11 +1823,18 @@ class Checker:
                              f"class, like `weak var parent: Node? = null`; '{f.name}' is a {f.ty}", f.loc or d.loc)
         if is_ref_class(info):
             kind = "ref" if "ref" in info.modifiers else "shared"
-            bad = info.modifiers & {"data", "value", "open", "abstract", "sealed", "object", "inner"}
+            bad = info.modifiers & {"data", "value", "object", "inner"}
             if bad:
                 self.err(f"a {kind} class can't also be {' / '.join(sorted(bad))}", d.loc)
-            if d.base:
-                self.err(f"a {kind} class can't extend a class in this version; implement interfaces instead", d.loc)
+            if info.ref_dyn:
+                if info.tparams or any(c.tparams for c in info.chain()):
+                    self.err(f"a {kind} class in a class hierarchy can't be generic in this version", d.loc)
+                if getattr(info, "reflect", False) or getattr(info, "derives", None):
+                    self.err(f"@Reflect and @derive aren't supported on {kind} classes with subclasses yet", d.loc)
+                for m in info.methods.values():
+                    if m.type_params and (m.is_open or m.is_abstract or m.is_override):
+                        self.err(f"an open method of a {kind} class can't have type parameters in this version",
+                                 m.decl.loc if m.decl else d.loc)
             for m in info.methods.values():
                 if m.is_consume:
                     self.err(f"a {kind} object is shared, so its methods can't consume it", m.decl.loc if m.decl else d.loc)
@@ -4565,8 +4587,8 @@ class Checker:
                 self.err(f"`is` checks against the generic type {target} aren't supported", loc)
             elif not (ti.is_subclass_of(si) or si.is_subclass_of(ti)):
                 # an interface can be implemented by any class that isn't final
-                possible = (ti.is_interface and (si.polymorphic or si.is_subclass_of(ti))) or \
-                           (si.is_interface and (ti.polymorphic or ti.is_subclass_of(si) or
+                possible = (ti.is_interface and (si.polymorphic or si.ref_dyn or si.is_subclass_of(ti))) or \
+                           (si.is_interface and (ti.polymorphic or ti.ref_dyn or ti.is_subclass_of(si) or
                                                  any(c.is_subclass_of(si) for c in [ti] + ti.descendants())))
                 if not possible:
                     self.err(f"a {t} can never be a {target}", loc)

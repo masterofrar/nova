@@ -1,0 +1,4 @@
+// expect: can't be generic in this version
+open ref class B<T>(val x: T)
+ref class C : B<Int>(1)
+fun main() { }

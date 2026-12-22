@@ -905,16 +905,16 @@ impl<T: Clone> NField<T> { pub fn get(&self) -> T { self.r().clone() } }
 
 /// The lock of a `shared class` object. A method holds it while it runs, so methods run one
 /// at a time; the same thread may take it again (a method calling another method).
-pub struct NShared<T> { st: std::sync::Mutex<(usize, usize)>, cv: std::sync::Condvar, data: T }
+pub struct NShared<T: ?Sized> { st: std::sync::Mutex<(usize, usize)>, cv: std::sync::Condvar, data: T }
 
 fn nshared_tid() -> usize {
     thread_local!(static T: u8 = const { 0 });
     T.with(|t| t as *const u8 as usize)
 }
 
-pub struct NSharedLock<'a, T>(&'a NShared<T>, ::std::marker::PhantomData<*const ()>);
-impl<T> ::std::ops::Deref for NSharedLock<'_, T> { type Target = T; fn deref(&self) -> &T { &self.0.data } }
-impl<T> Drop for NSharedLock<'_, T> {
+pub struct NSharedLock<'a, T: ?Sized>(&'a NShared<T>, ::std::marker::PhantomData<*const ()>);
+impl<T: ?Sized> ::std::ops::Deref for NSharedLock<'_, T> { type Target = T; fn deref(&self) -> &T { &self.0.data } }
+impl<T: ?Sized> Drop for NSharedLock<'_, T> {
     fn drop(&mut self) {
         let mut s = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
         s.1 -= 1;
@@ -924,6 +924,9 @@ impl<T> Drop for NSharedLock<'_, T> {
 
 impl<T> NShared<T> {
     pub fn new(v: T) -> Self { NShared { st: std::sync::Mutex::new((0, 0)), cv: std::sync::Condvar::new(), data: v } }
+}
+
+impl<T: ?Sized> NShared<T> {
     pub fn lock(&self) -> NSharedLock<'_, T> {
         let me = nshared_tid();
         let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -934,6 +937,8 @@ impl<T> NShared<T> {
         }
         NSharedLock(self, ::std::marker::PhantomData)
     }
+    /// The object without its lock: only for asking what type it is (nothing reads its properties).
+    pub fn peek(&self) -> &T { &self.data }
 }
 
 thread_local!(static SHOWING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
