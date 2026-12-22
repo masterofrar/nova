@@ -33,10 +33,17 @@ fun main() {
     db.execute("insert into nova_t (name, ok) values (?, ?), (?, ?)", Json.of("b"), Json.of(true), Json.of("c"), Json.of(false))!!
     println("updated ${db.execute("update nova_t set ok = ? where ok = ?", Json.of(true), Json.of(false))!!}")
     println("deleted ${db.execute("delete from nova_t where name in (?, ?)", Json.of("b"), Json.of("c"))!!}")
-    println(db.query("selec 1").errorOrNull()!!.contains("(102)"))
+    println(db.query("select from").errorOrNull()!!.contains("Incorrect syntax"))
     println(db.execute("select ?", Json.of(1), Json.of(2)).errorOrNull())
     println("still works: ${db.queryOne("select 1 + 1 as two")!!}")
-    println("long text: ${db.queryOne("select len(?) as n", Json.of("x".repeat(9000)))!!}")
+    for (n in listOf(1000, 3000, 9000)) {
+        val c = Db.connect(url)!!
+        println("long text $n: ${c.queryOne("select len(?) as n", Json.of("x".repeat(n)))}")
+    }
+    for (n in listOf(3000, 9000)) {
+        val c = Db.connect(url + "&encrypt=disable")
+        println("long text $n without TLS: ${c.isOk()} ${c.errorOrNull() ?: c!!.queryOne("select len(?) as n", Json.of("x".repeat(n))).toString()}")
+    }
     println("wrong password: ${Db.connect(withPassword(url, "not-the-password")).errorOrNull()!!.contains("(18456)")}")
     println("tls: " + db.queryOne("select encrypt_option from sys.dm_exec_connections where session_id = @@spid")!!.toString())
     val pool = Db.pool(url, 3)!!
