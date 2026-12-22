@@ -260,6 +260,10 @@ impl Link {
         }
         Err(last)
     }
+    /// A link over a socket that's already connected.
+    pub fn from_stream(what: &'static str, s: TcpStream) -> Link {
+        Link { wire: Wire::Plain(s), buf: vec![], pos: 0, timeout: Duration::from_secs(30), what }
+    }
     /// Start TLS on the open connection (after the database's own "let's use TLS" exchange).
     pub fn start_tls(&mut self, host: &str, opts: &ClientOptions) -> Result<(), String> {
         let sock = match &self.wire { Wire::Plain(s) => s.try_clone().map_err(|e| e.to_string())?, Wire::Tls(_) => return Ok(()) };

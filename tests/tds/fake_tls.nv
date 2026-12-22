@@ -1,0 +1,5 @@
+// Connects to tests/tds_fake.py's made-up SQL Server: TLS inside TDS, a login, one query
+fun main() {
+    val db = Db.connect(Os.env("NOVA_FAKE_TDS")!!)!!
+    println(db.queryOne("select ?", Json.of(1))!!)
+}

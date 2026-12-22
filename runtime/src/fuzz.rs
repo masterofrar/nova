@@ -256,7 +256,7 @@ fn fuzz_quic_and_http3() {
     use crate::stdquic::{Conn, ServerIdentity, route};
     use crate::stdtls::ClientOptions;
     fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
-    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
+    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None, system_tls: false };
     let id = std::sync::Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
     // datagrams of a real handshake, and the TLS messages in them
     let mut c = Conn::client("localhost", opts.clone(), accept_any, None);
@@ -459,4 +459,43 @@ fn fuzz_mysql() {
     });
     let seeds: Vec<Vec<u8>> = vec![my_col("x", 45, 0xfd, 10), vec![11, 0xe8, 7, 5, 6, 7, 8, 9, 0x20, 0xa1, 7, 0], b"\x0512.50".to_vec()];
     fuzz("mysql values", &seeds, crate::stdmysql::fuzz_values);
+}
+
+fn tds_pkt(body: &[u8]) -> Vec<u8> { let mut m = vec![0x04, 1]; m.extend_from_slice(&((body.len() + 8) as u16).to_be_bytes()); m.extend_from_slice(&[0, 0, 1, 0]); m.extend_from_slice(body); m }
+fn u16s(s: &str) -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() }
+
+#[test]
+fn fuzz_sqlserver() {
+    // PRELOGIN answer: version, then encryption "not supported"
+    let pre = tds_pkt(&[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+    let done = |count: u64| { let mut d = vec![0xfd, 0x10, 0, 0xc1, 0]; d.extend_from_slice(&count.to_le_bytes()); d };
+    let mut login = vec![0xad, 4, 0, 1, 2, 3, 4];      // LOGINACK (contents skipped)
+    login.extend(done(0));
+    let mut rows = vec![0x81, 2, 0];
+    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x26, 8]);
+    rows.push(1); rows.extend(u16s("n"));
+    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xe7, 0x40, 0x1f, 0x09, 0x04, 0xd0, 0x00, 0x34]);
+    rows.push(1); rows.extend(u16s("s"));
+    rows.extend_from_slice(&[0xd1, 8]); rows.extend_from_slice(&42i64.to_le_bytes());
+    rows.extend_from_slice(&4u16.to_le_bytes()); rows.extend(u16s("hi"));
+    rows.extend(done(1));
+    let mut conv = pre.clone();
+    conv.extend(tds_pkt(&login));
+    conv.extend(tds_pkt(&rows));
+    let mut err = vec![0xaa];
+    let msg = u16s("Login failed for user 'sa'.");
+    let mut e = 18456u32.to_le_bytes().to_vec(); e.extend_from_slice(&[1, 14]); e.extend_from_slice(&((msg.len() / 2) as u16).to_le_bytes()); e.extend(msg);
+    e.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    err.extend_from_slice(&(e.len() as u16).to_le_bytes()); err.extend(e); err.extend(done(0));
+    let mut bad = pre.clone();
+    bad.extend(tds_pkt(&err));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("sqlserver", &[conv.clone(), conv, bad], |port| {
+        let url = format!("sqlserver://sa:p@127.0.0.1:{}/master?timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"n":42,"s":"hi"}"#);     // the seed itself works
+        }
+    });
+    fuzz("sqlserver tokens", &[rows, err, login], crate::stdtds::fuzz_reply);
 }

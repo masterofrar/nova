@@ -616,7 +616,7 @@ mod tests {
             body: format!("{} {} {}", r.method, r.path, r.body.len()).into_bytes(),
         });
         let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20, retry));
-        let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec![], server_name: None };
+        let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec![], server_name: None, system_tls: false };
         let mut ids = Vec::new();
         for i in 0..3 {
             if retry && i == 2 {

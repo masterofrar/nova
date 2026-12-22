@@ -2129,7 +2129,7 @@ mod tests {
 
     fn pair(key: &str, cert: &str) -> (Conn, Conn) {
         let id = std::sync::Arc::new(ServerIdentity::from_pem(cert, key).unwrap());
-        let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
+        let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None, system_tls: false };
         let mut c = Conn::client("localhost", opts, accept_any, None);
         let d = c.poll_send().unwrap();
         assert!(d.len() >= MAX_DATAGRAM);

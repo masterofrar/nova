@@ -93,7 +93,7 @@ def main():
             failed.append(name)
             print(f"  FAIL  {name}")
             print("    --- expected ---\n" + "\n".join("    " + l for l in want.splitlines()))
-            print("    --- got (stdout) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
+            print(f"    --- got (stdout, exit code {p.returncode}) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
             if p.stderr.strip():
                 print("    --- stderr ---\n" + "\n".join("    " + l for l in p.stderr.splitlines()[:40]))
     for name in sorted(os.listdir(os.path.join(HERE, "fail"))):
@@ -254,6 +254,16 @@ def main():
         else:
             failed.append("zip/interop")
             print("  FAIL  zip/interop\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # SQL Server's TLS inside TDS packets, against a made-up server (Python's ssl module)
+    if not TARGET and (flt == "" or flt in "sqlserver/tls"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tds_fake.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1200)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    sqlserver/tls ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("sqlserver/tls")
+            print("  FAIL  sqlserver/tls\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # HTTP/3 against a real browser (skipped when Chrome isn't installed)
     if not TARGET and (flt == "" or flt in "http3/browser"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,

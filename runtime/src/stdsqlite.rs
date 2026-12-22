@@ -45,7 +45,7 @@ fn try_api() -> Result<&'static Api, Str> {
         #[cfg(target_os = "macos")]
         let names = ["/usr/lib/libsqlite3.dylib", "libsqlite3.dylib", "libsqlite3.0.dylib"];
         #[cfg(windows)]
-        let names = ["sqlite3.dll", "winsqlite3.dll"];
+        let names = ["winsqlite3.dll", "sqlite3.dll"];       // Windows 10 and newer have winsqlite3.dll
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let names = ["libsqlite3.so"];
         let lib = crate::dynlib::Lib::open(&names).ok_or_else(|| MISSING.to_string())?;

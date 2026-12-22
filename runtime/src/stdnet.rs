@@ -918,7 +918,7 @@ pub(crate) fn parse_url(u: &str) -> Result<Url, Str> {
 
 static HTTP2: AtomicBool = AtomicBool::new(true);
 static HTTP3: AtomicBool = AtomicBool::new(false);
-static CLIENT_TLS: Mutex<ClientOptions> = Mutex::new(ClientOptions { roots_pem: Vec::new(), only_these_roots: false, insecure: false, alpn: Vec::new(), server_name: None });
+static CLIENT_TLS: Mutex<ClientOptions> = Mutex::new(ClientOptions { roots_pem: Vec::new(), only_these_roots: false, insecure: false, alpn: Vec::new(), server_name: None, system_tls: false });
 
 type Exchanged = (i64, Vec<(String, String)>, Vec<u8>);
 

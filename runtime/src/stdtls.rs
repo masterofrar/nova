@@ -52,6 +52,7 @@ pub struct ClientOptions {
     pub insecure: bool,                  // don't check the certificate at all (testing only)
     pub alpn: Vec<String>,
     pub server_name: Option<String>,     // check the certificate against this name instead of the host
+    pub system_tls: bool,                // always the system's TLS (never Nova's own TLS 1.3 client)
 }
 
 /// A server's certificate chain and private key.
@@ -90,7 +91,7 @@ impl TlsStream {
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
         let mut sock = sock;
-        if use_tls13() {
+        if use_tls13() && !opts.system_tls {
             // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
             match crate::stdtls13::client(&sock, host, opts, verify13) {
                 Ok(engine) => {

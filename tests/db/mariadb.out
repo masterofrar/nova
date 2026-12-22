@@ -1,1 +1,15 @@
-(filled in from the first CI run)
+kind: mysql
+inserted 1, id 1
+{"small":7,"big":"18446744073709551615","huge":"12345678901234567890123","f":1.5,"ok":true,"name":"سلام 👋 'quoted' ?","at":"2024-05-06T07:08:09.5","raw":"AQL/","doc":"{\"a\": [1, 2]}","maybe":null}
+question mark kept: {"q":"?","p":"x"}
+transaction: undo, rows 1
+[Row(id=1, name=سلام 👋 'quoted' ?, ok=true)]
+updated 1
+deleted 2
+true
+the SQL has 1 '?' parameter(s) but 2 value(s) were given
+still works: {"two":2}
+wrong password: true
+tls: true
+login without TLS: true 
+pool replaced a dropped connection: true
