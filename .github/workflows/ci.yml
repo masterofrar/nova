@@ -169,8 +169,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: PostgreSQL and Redis (tests/db_servers.py starts throwaway servers from these, with TLS)
-        run: sudo apt-get update && sudo apt-get install -y postgresql redis-server
+      - name: PostgreSQL and Redis (tests/db_servers.py starts throwaway servers from these, with TLS); unixODBC with the SQLite driver
+        run: sudo apt-get update && sudo apt-get install -y postgresql redis-server unixodbc odbcinst libsqliteodbc
       - name: Database tests against the servers
         run: python tests/run_tests.py db/
         env:
@@ -178,6 +178,7 @@ jobs:
           NOVA_TEST_MARIADB: mariadb://root:nova@127.0.0.1:3307/nova
           NOVA_TEST_SQLSERVER: sqlserver://sa:Nova-Test-1x@localhost:1433/master?trustServerCertificate=true
           NOVA_TEST_MONGO: mongodb://nova:nova@localhost:27017/?authSource=admin
+          NOVA_TEST_ODBC: odbc:Driver=SQLite3;Database=/tmp/nova-odbc.db
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
