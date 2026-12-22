@@ -24,6 +24,7 @@ system's TLS (Nova's default on Linux and Windows).
 | JSON, TOML, CSV, dates, Base64, hex | `stddata.rs`, `stdtime.rs`, `stdhash.rs` | crashes on hostile files |
 | Regular expressions | `stdregex.rs` | crashes or hangs on hostile text |
 | The random number source | `stdcrypto.rs` | predictable keys |
+| Database drivers: PostgreSQL, MySQL/MariaDB and SQL Server wire protocols, Redis (RESP), MongoDB (BSON, OP_MSG), ODBC; SCRAM-SHA-256, MySQL's password exchanges, TDS's TLS-inside-PRELOGIN | `stdsql.rs`, `stdpg.rs`, `stdmysql.rs`, `stdtds.rs`, `stdredis.rs`, `stdmongo.rs`, `stdodbc.rs` | logging in to an impostor, SQL injection, crashes or memory exhaustion from a hostile server |
 
 ## Problems found and fixed
 
@@ -123,6 +124,20 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **Zip archives** are only read into memory (Nova has no extract-to-folder function), so
   names like `../../etc/passwd` can't write outside a folder.
 
+- **Databases.** Parameters always travel apart from the SQL (PostgreSQL's extended protocol,
+  MySQL's prepared statements, SQL Server's `sp_executesql`, ODBC's bound parameters), so a
+  value can't change the statement; `?` inside quotes and comments is left alone when it is
+  rewritten. Every length and count from a server is checked before it's used, nesting is
+  capped (Redis 64, BSON 100), and a reply that ends early or doesn't parse closes that
+  connection rather than leaving it half-read. SCRAM checks the server's signature, so a
+  server that doesn't know the password can't pretend the login worked; the MySQL RSA
+  exchange uses OAEP. MySQL's `LOAD DATA LOCAL` request is refused. Errors name the
+  database and quote the server's message; URLs in messages have their password hidden.
+- **Database TLS:** the default, `sslmode=prefer`, encrypts when the server offers it but
+  doesn't check the certificate, like PostgreSQL's own default; `verify-full` (or SQL Server's
+  `encrypt=true` without `trustServerCertificate`, MongoDB's `tls=true`) checks it against
+  the system's store or `sslrootcert`.
+
 ## How the checks keep running
 
 - **Comparison with OpenSSL** (`tests/crypto_diff.py`, part of the normal test suite) runs on
@@ -139,8 +154,15 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   decompression-bomb cases are checked directly. Normal CI runs 2,000 inputs per parser. A
   weekly job (`.github/workflows/fuzz.yml`) runs 500,000 per parser and 60 rounds of the
   OpenSSL comparison.
+- **Database drivers** are fuzzed against made-up servers: a local socket sends a damaged
+  copy of a recorded conversation (login, a query and its rows) and the driver must fail
+  cleanly. The `databases` CI job runs every driver against real servers (PostgreSQL 16,
+  MySQL 8.4, MariaDB 11, SQL Server 2022, Redis 7, MongoDB 7, unixODBC), wrong passwords,
+  TLS and a connection the server drops included. `tests/tds_fake.py` checks SQL Server's
+  TLS-inside-TDS handshake with TLS 1.2 and 1.3 on every machine.
 - **Known-answer tests:** RFC 6979 vectors for ECDSA, RFC 8032 for Ed25519, and the NIST and
-  RFC vectors for the hashes, HMAC, HKDF, AES-GCM and ChaCha20-Poly1305 (runtime unit tests).
+  RFC vectors for the hashes, HMAC, HKDF, AES-GCM and ChaCha20-Poly1305, RFC 7677 for
+  SCRAM-SHA-256 (runtime unit tests).
 
 ## Still open
 
@@ -156,5 +178,8 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
   system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
   own TLS 1.3 (QUIC needs it), with the system checking certificates.
+- **Database TLS isn't checked by default** (`sslmode=prefer`), the same trade-off as
+  PostgreSQL's and MySQL's own clients: set `sslmode=verify-full` for servers on networks you
+  don't trust.
 - **HTTP/3 request handlers run on a thread each**, so a flood of requests is limited only by
   the stream and connection limits above.

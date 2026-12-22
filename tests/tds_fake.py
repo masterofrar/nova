@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SQL Server's TLS-inside-TDS, against a made-up server (Python's ssl module) on this machine:
 PRELOGIN, the TLS handshake inside PRELOGIN packets, then LOGIN7 and a query over TLS. Run with
-TLS 1.2 (what SQL Server uses with TDS 7.4) and TLS 1.3. Prints one summary line."""
+TLS 1.2, what SQL Server uses with TDS 7.4 (Nova asks for no more). Prints one summary line."""
 import os
 import socket
 import ssl
@@ -106,7 +106,7 @@ def serve(l, version, result):
 
 def main():
     lines = []
-    for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    for version in (ssl.TLSVersion.TLSv1_2,):
         l = socket.socket()
         l.bind(("127.0.0.1", 0))
         l.listen(1)

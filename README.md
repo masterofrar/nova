@@ -35,7 +35,7 @@ inheritance, and so do the safety checks (ownership, borrowing, `unsafe`, C inte
 concurrency (threads, channels, parallel loops, async/await), and reflection and compile-time
 features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, tagged templates,
 context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
-regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, SQLite and a test
+regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, databases and a test
 runner. One source file builds for Linux, Windows and macOS on x86-64 and ARM64
 (see [Platforms and CPUs](#platforms-and-cpus)). The tools include a project generator, a formatter, a
 package manager and a language server for any editor.
@@ -1331,7 +1331,7 @@ with `!!`.
 | Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
 | Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup`, `TlsListener` / `TlsConnection` (TLS 1.2 and 1.3 with the OS's TLS and certificate store, ALPN), `WebSocket` (`ws://` and `wss://`) |
 | HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`, HTTP/2 for HTTPS clients, HTTP/3 with `setHttp3(true)`), `Http` client (http and https, HTTP/2 when the server offers it, HTTP/3 with `Http.setHttp3(true)`, gzip, get/post/put/delete, JSON, redirects, timeouts) |
-| Databases | the `Database` interface and `Sqlite` (parameters with `?`, rows as `Json`); it links the system SQLite library only when a program uses it |
+| Databases | `Db.connect(url)` for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and any ODBC database, behind one `Database` interface (parameters with `?`, rows as `Json` or your own classes, `transaction { }`, `Db.pool`); `Redis` and `Mongo` clients. See [Databases](#databases) |
 | Testing | `@Test` and `@Bench` functions, `assertEq`, `assertNotEq`, `assertTrue`, `assertClose`, `assertFails` |
 
 A web API in a few lines (see `examples/http_server.nv` for a complete one with its own client tests):
@@ -1442,6 +1442,92 @@ fun main() {
     else println("$file: $words words")
 }
 ```
+
+### Databases
+
+One `Database` interface for every SQL database. PostgreSQL, MySQL/MariaDB and SQL Server
+are spoken by Nova's own drivers, so nothing else needs installing; SQLite uses the system's
+SQLite library, and ODBC reaches everything else (Oracle, DB2, Snowflake...) through an
+installed ODBC driver.
+
+```kotlin
+@derive(Json)
+data class User(val id: Int, val name: String, val active: Bool)
+
+fun main() {
+    val db = Db.connect(Os.env("DATABASE_URL") ?: "sqlite:app.db")!!
+    db.executeScript("create table if not exists users (id integer primary key, name text, active bool)")!!
+    db.execute("insert into users (id, name, active) values (?, ?, ?)", Json.of(1), Json.of("ana"), Json.of(true))!!
+
+    val users = db.queryAs<User>("select id, name, active from users where active = ?", Json.of(true))!!
+    val row = db.queryOne("select count(*) as n from users")!!      // Json? ({"n": 1}), null when there's no row
+
+    // commits when the block returns Ok; rolls back on Err or when it stops with an error
+    val moved = db.transaction { t ->
+        t.execute("update accounts set balance = balance - ? where id = ?", Json.of(50), Json.of(1))?
+        t.execute("update accounts set balance = balance + ? where id = ?", Json.of(50), Json.of(2))?
+        Ok("done")
+    }
+}
+```
+
+| URL | Database |
+|---|---|
+| `postgres://user:password@host:5432/db` (or `postgresql://`) | PostgreSQL 10 and newer (password, MD5 and SCRAM-SHA-256 logins) |
+| `mysql://user:password@host:3306/db`, `mariadb://...` | MySQL 5.7 and 8.x, MariaDB (caching_sha2_password, also without TLS; mysql_native_password) |
+| `sqlserver://user:password@host:1433/db` (or `mssql://`) | SQL Server 2012 and newer, Azure SQL (SQL Server logins) |
+| `sqlite:path/to/app.db`, `sqlite::memory:` | SQLite |
+| `odbc:Driver={...};Server=...;` or `odbc:DSN=name;UID=...;PWD=...` | anything with an ODBC driver |
+
+Options go after `?`: `sslmode=disable|prefer|require|verify-full` (prefer, the default, uses
+TLS when the server offers it without checking the certificate; verify-full checks it, with
+`sslrootcert=ca.pem` for your own CA), `connectTimeout=` and `timeout=` in seconds (30 by
+default). SQL Server also takes `encrypt=true|false` and `trustServerCertificate=true`.
+Special characters in a user name or password are %-escaped (`p%40ss` for `p@ss`).
+
+Write `?` for each parameter whatever the database; Nova rewrites it to `$1` or `@p1` where
+needed, and leaves `?` inside quotes and comments alone. Values go in and come out as `Json`:
+
+| Column | Json |
+|---|---|
+| integers | Int (MySQL `BIGINT UNSIGNED` above Int's range: text) |
+| floating point | Float |
+| `numeric` / `decimal`, `money` | text, so no digits are lost (`"12345678901234567890.50"`) |
+| `bool` / `bit` (MySQL `tinyint(1)`) | Bool |
+| text, `uuid`, `enum` | String |
+| dates and times | ISO 8601 text (`"2024-05-06T07:08:09.5"`, `"2024-05-06T07:08:09+03:00"`) |
+| binary (`bytea`, `blob`, `varbinary`) | Base64 text |
+| PostgreSQL `json`/`jsonb`, MySQL `json` | the Json value itself |
+| NULL | `null` |
+
+For many threads, a pool lends out connections and replaces ones the server dropped:
+
+```kotlin
+val pool = Db.pool(url, size = 10)!!
+val n = pool.use { db -> db.queryOne("select count(*) as n from orders") }!!
+```
+
+Redis and MongoDB have their own clients:
+
+```kotlin
+val cache = Redis.connect("redis://:password@localhost:6379/0")!!     // rediss:// for TLS
+cache.set("session:42", token, ttl = 30.minutes)!!
+println(cache.get("session:42")!!)
+cache.command("ZADD", "scores", "10", "ana")!!                       // any command
+
+val mongo = Mongo.connect("mongodb://user:password@localhost:27017/?authSource=admin")!!
+val people = mongo.collection("shop", "people")
+people.insertOne(Json.parse("""{"name": "ana", "age": 31}""")!!)!!
+val older = people.find(Json.parse("""{"age": {"$gt": 30}}""")!!)!!
+people.updateOne(Json.parse("""{"name": "ana"}""")!!, Json.parse("""{"$set": {"age": 32}}""")!!)!!
+```
+
+MongoDB's own types use its extended JSON: `{"$oid": "..."}`, `{"$date": "2024-05-06T07:08:09Z"}`,
+`{"$binary": {"base64": "...", "subType": "00"}}`, `{"$numberDecimal": "..."}`.
+
+Not there yet: an ORM or query builder, migrations, async database calls, LISTEN/NOTIFY and
+COPY (PostgreSQL), Windows logins for SQL Server, MongoDB transactions, change streams,
+GridFS and `mongodb+srv://` URLs, Redis Cluster, Sentinel and pub/sub subscribing.
 
 ### Code generators (`@macro`)
 
@@ -1680,8 +1766,12 @@ Standard library limits:
   the database's (`+03`).
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
   plain classes, enums, lists, maps and sets can.
-- `Sqlite` needs the SQLite library on the machine that builds the program (`libsqlite3-dev`
-  on Linux; macOS has it built in).
+- SQLite needs the SQLite library on the machine that runs the program (`libsqlite3-0` on
+  Linux; macOS and Windows 10 and newer have it built in). ODBC needs a driver manager
+  (unixODBC on Linux and macOS) and the database's ODBC driver.
+- With MongoDB, a URL with several hosts (a replica set) uses the first one.
+- `executeScript` over ODBC splits the script at `;`, so stored procedure bodies with `;` in
+  them need to go in one `execute` each.
 
 ## License
 

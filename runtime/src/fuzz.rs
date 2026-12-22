@@ -256,7 +256,7 @@ fn fuzz_quic_and_http3() {
     use crate::stdquic::{Conn, ServerIdentity, route};
     use crate::stdtls::ClientOptions;
     fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
-    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None, system_tls: false };
+    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None, system_tls: false, max_tls12: false };
     let id = std::sync::Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
     // datagrams of a real handshake, and the TLS messages in them
     let mut c = Conn::client("localhost", opts.clone(), accept_any, None);

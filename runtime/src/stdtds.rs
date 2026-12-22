@@ -639,6 +639,7 @@ pub fn connect_tds(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
         let sock = match &t.link.wire { Wire::Plain(s) => s.try_clone().map_err(|e| e.to_string())?, Wire::Tls(_) => unreachable!() };
         let mut o = u.tls_options(mode)?;
         o.system_tls = true;     // the handshake can't be started over, so no TLS 1.3 attempt with a fallback (macOS)
+        o.max_tls12 = true;      // TDS 7.4 wraps the handshake for TLS 1.2; TLS 1.3 belongs to TDS 8
         let stream = tls_in_tds(sock, &host, &o, t.link.timeout)?;
         t.link.wire = Wire::Tls(Box::new(stream));
     }

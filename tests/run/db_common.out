@@ -5,6 +5,7 @@ rollback on panic: x, rows 1
 [Item(id=1, name=a)]
 null
 true
+{"b":true,"n":1}
 pool rows: 8
 pool size 2, idle true
 pool after a failed block: worker failed, still works true

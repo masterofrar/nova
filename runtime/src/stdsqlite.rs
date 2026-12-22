@@ -21,6 +21,7 @@ crate::dyn_api! { struct Api ("SQLite") {
         sqlite3_bind_text: fn(*mut Stmt, c_int, *const c_char, c_int, isize) -> c_int;
         sqlite3_column_count: fn(*mut Stmt) -> c_int;
         sqlite3_column_name: fn(*mut Stmt, c_int) -> *const c_char;
+        sqlite3_column_decltype: fn(*mut Stmt, c_int) -> *const c_char;
         sqlite3_column_type: fn(*mut Stmt, c_int) -> c_int;
         sqlite3_column_int64: fn(*mut Stmt, c_int) -> i64;
         sqlite3_column_double: fn(*mut Stmt, c_int) -> f64;
@@ -141,7 +142,14 @@ impl NSqlite {
                 let name = unsafe { CStr::from_ptr((a().sqlite3_column_name)(st, c)) }.to_string_lossy().into_owned();
                 let v = unsafe {
                     match (a().sqlite3_column_type)(st, c) {
-                        1 => NJson::ofInt((a().sqlite3_column_int64)(st, c)),
+                        1 => {
+                            let v = (a().sqlite3_column_int64)(st, c);
+                            // a column declared BOOL/BOOLEAN keeps its 0 and 1 as false and true
+                            let d = (a().sqlite3_column_decltype)(st, c);
+                            if !d.is_null() && CStr::from_ptr(d).to_string_lossy().to_ascii_uppercase().contains("BOOL") && (v == 0 || v == 1) {
+                                NJson::ofBool(v == 1)
+                            } else { NJson::ofInt(v) }
+                        }
                         2 => NJson::ofFloat((a().sqlite3_column_double)(st, c)),
                         3 => {
                             let p = (a().sqlite3_column_text)(st, c);

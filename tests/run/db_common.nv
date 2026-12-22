@@ -27,6 +27,8 @@ fun main() {
     println(db.queryAs<Item>("select id, name from items")!!)
     println(db.queryOneAs<Item>("select id, name from items where id = ?", Json.of(99))!!)
     println(db.queryAs<Item>("select id from items").errorOrNull() != null)
+    db.executeScript("create table flags (b bool, n int); insert into flags values (1, 1)")!!
+    println(db.queryOne("select b, n from flags")!!)
 
     val file = Fs.tempDir() + "/nova-db-common-" + Os.pid().toString() + ".db"
     val _ = Fs.remove(file)

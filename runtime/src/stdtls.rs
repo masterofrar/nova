@@ -53,6 +53,7 @@ pub struct ClientOptions {
     pub alpn: Vec<String>,
     pub server_name: Option<String>,     // check the certificate against this name instead of the host
     pub system_tls: bool,                // always the system's TLS (never Nova's own TLS 1.3 client)
+    pub max_tls12: bool,                 // TLS 1.2 at most (SQL Server's TLS inside TDS 7.4)
 }
 
 /// A server's certificate chain and private key.
@@ -457,6 +458,7 @@ pub mod openssl {
             let ctx = Ctx(ctx);
             unsafe {
                 (a.SSL_CTX_ctrl)(ctx.0, 123, 0x0303, std::ptr::null_mut());     // at least TLS 1.2
+                if opts.max_tls12 { (a.SSL_CTX_ctrl)(ctx.0, 124, 0x0303, std::ptr::null_mut()); }   // and at most
                 (a.SSL_CTX_set_options)(ctx.0, 1 << 7);                         // a missing close_notify is EOF
                 if !opts.only_these_roots { (a.SSL_CTX_set_default_verify_paths)(ctx.0); }
                 (a.SSL_CTX_set_verify)(ctx.0, if opts.insecure { 0 } else { 1 }, std::ptr::null_mut());
@@ -468,7 +470,7 @@ pub mod openssl {
             }
             Ok(ctx)
         };
-        if opts.roots_pem.is_empty() && !opts.insecure && opts.alpn.is_empty() && !opts.only_these_roots {
+        if opts.roots_pem.is_empty() && !opts.insecure && opts.alpn.is_empty() && !opts.only_these_roots && !opts.max_tls12 {
             static DEFAULT: std::sync::OnceLock<Result<Arc<Ctx>, String>> = std::sync::OnceLock::new();
             return DEFAULT.get_or_init(|| make(opts).map(Arc::new)).clone();
         }
