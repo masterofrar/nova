@@ -74,9 +74,9 @@ def main():
             port = srv.stdout.readline().strip()
             log = os.path.join(t, "net.json")
             args = [exe, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--user-data-dir=" + os.path.join(t, "profile"),
-                    "--enable-quic", f"--origin-to-force-quic-on=localhost:{port}",
+                    "--enable-quic", f"--origin-to-force-quic-on=127.0.0.1:{port}",
                     "--ignore-certificate-errors-spki-list=" + spki_hash(os.path.join(d, "cert.pem")),
-                    "--log-net-log=" + log, "--virtual-time-budget=5000", "--dump-dom", f"https://localhost:{port}/"]
+                    "--log-net-log=" + log, "--virtual-time-budget=5000", "--dump-dom", f"https://127.0.0.1:{port}/"]
             r = subprocess.run(args, capture_output=True, text=True, timeout=120)
         finally:
             srv.stdin.close()
