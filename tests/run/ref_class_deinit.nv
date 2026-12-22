@@ -1,0 +1,32 @@
+val log = Shared(mutableListOf<String>())
+
+ref class Res(val name: String) {
+    var uses = 0
+    weak var owner: Res? = null
+
+    fun use() { uses += 1 }
+
+    deinit {
+        log.withLock { it.add("closing $name after $uses uses") }
+        val o = owner
+        if (o != null) o.uses += 100
+    }
+}
+
+shared class Pool(val id: Int) {
+    deinit { log.withLock { it.add("pool $id gone") } }
+}
+
+fun main() {
+    val keep = Res("keep")
+    run {
+        val a = Res("a")
+        a.owner = keep
+        val b = a
+        b.use(); a.use()
+    }
+    println(log.get())
+    println(keep.uses)
+    run { val p = Pool(7) }
+    println(log.get())
+}

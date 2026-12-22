@@ -1813,11 +1813,6 @@ class Checker:
                 self.err(f"a {kind} class can't also be {' / '.join(sorted(bad))}", d.loc)
             if d.base:
                 self.err(f"a {kind} class can't extend a class in this version; implement interfaces instead", d.loc)
-            if getattr(info, "deinit", None) is not None:
-                self.err(f"a {kind} class can't have a deinit in this version", d.loc)
-            for ann in getattr(d, "annotations", []) or []:
-                if ann[0] in ("Reflect", "derive"):
-                    self.err(f"@{ann[0]} isn't supported on {kind} classes yet", d.loc)
             for m in info.methods.values():
                 if m.is_consume:
                     self.err(f"a {kind} object is shared, so its methods can't consume it", m.decl.loc if m.decl else d.loc)
@@ -2303,6 +2298,29 @@ class Checker:
             self.check_fun_body(m)
         if getattr(info, "deinit", None) is not None:
             self.check_fun_body(info.deinit)
+            if is_ref_class(info) and info.deinit.decl is not None:
+                self.check_ref_deinit(info.deinit.decl.body)
+
+    def check_ref_deinit(self, body):
+        """A ref/shared object's deinit runs after its last handle is gone: it may read and change
+        the object's properties, but can't call its methods or hand out `this`."""
+        allowed = set()
+
+        def mark(n):
+            if isinstance(n, A.Member) and isinstance(n.obj, A.This) and getattr(n, "kind", None) == "field":
+                allowed.add(id(n.obj))
+
+        def check(n):
+            if isinstance(n, A.Call) and getattr(n, "kind", None) in ("method", "ext") and \
+                    (isinstance(getattr(n, "recv", None), A.This) or getattr(n, "recv", None) is None):
+                if getattr(n, "recv", None) is not None:
+                    allowed.add(id(n.recv))
+                self.err("a deinit of a ref or shared class can use the object's properties but not its methods "
+                         "(the object is already gone)", n.loc)
+            elif isinstance(n, A.This) and id(n) not in allowed:
+                self.err("`this` can't be passed on from a deinit: the object is being destroyed", n.loc)
+        self.walk(body, mark)
+        self.walk(body, check)
 
     def check_fun_body(self, f: FunInfo):
         if "async" in f.modifiers and f.owner is not None and not getattr(f, "_async_send_checked", False):

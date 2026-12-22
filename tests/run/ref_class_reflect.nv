@@ -1,0 +1,50 @@
+@Reflect
+ref class Node(val name: String, var score: Int) {
+    weak var parent: Node? = null
+    val tags: MutableList<String> = mutableListOf()
+
+    fun describe(): String = "$name:$score"
+    fun bump(by: Int) { score += by }
+}
+
+@derive(Eq, Hash, Ord, Json, Debug)
+ref class Item(val id: Int, var label: String)
+
+@derive(Json, Default)
+shared class Settings(var port: Int = 8080, var host: String = "localhost")
+
+@derive(Json)
+ref class Loop(val name: String) {
+    var next: Loop? = null
+}
+
+fun main() {
+    val root = Node("root", 1)
+    val kid = Node("kid", 2)
+    kid.parent = root
+    var k = kid
+    println(Reflect.get(kid, "name"))
+    println(Reflect.get(kid, "parent"))
+    println(Reflect.set(mut ref k, "score", 40))
+    println(kid.score)
+    println(Reflect.call(kid, "describe"))
+    println(Reflect.call(kid, "bump", listOf<Any>(2)))
+    println(kid.score)
+    println(Reflect.typeOf(kid)?.kind)
+    println(Reflect.toJson(kid))
+
+    val a = Item(1, "x")
+    val b = Item(1, "x")
+    println("${a == b} ${a < Item(2, "a")}")
+    println(setOf(a, b).size)
+    println(a)
+    println(a.toJson())
+    val back = Item.fromJsonText("{\"id\": 5, \"label\": \"z\"}")!!
+    println(back.label)
+    val s = Settings.default()
+    println(s.toJson())
+    s.port = 9000
+    println(Settings.fromJsonText(s.toJson().toString())!!.port)
+    val l = Loop("one")
+    println(l.toJson())
+}

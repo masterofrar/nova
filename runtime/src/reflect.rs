@@ -523,3 +523,16 @@ impl NJson {
     pub fn decodeText<T: NJsonCodec>(text: Str) -> Result<T, Str> { T::from_json(&NJson::parse(text)?, "$") }
     pub fn isNullValue(&self) -> bool { self.isNull() }
 }
+
+thread_local!(static JSON_PATH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
+
+/// While a ref/shared object is turned into JSON: meeting it again means the graph has a cycle.
+pub struct JsonEnter;
+impl Drop for JsonEnter { fn drop(&mut self) { JSON_PATH.with(|p| { p.borrow_mut().pop(); }); } }
+pub fn json_enter(id: usize, ty: &str) -> JsonEnter {
+    if JSON_PATH.with(|p| p.borrow().contains(&id)) {
+        panic!("can't turn this {} into JSON: it contains itself (a cycle); mark the back-reference `weak` or @JsonIgnore", ty);
+    }
+    JSON_PATH.with(|p| p.borrow_mut().push(id));
+    JsonEnter
+}

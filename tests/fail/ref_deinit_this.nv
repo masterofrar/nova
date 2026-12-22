@@ -1,0 +1,7 @@
+// expect: `this` can't be passed on from a deinit
+val keep = Shared(mutableListOf<R>())
+ref class R(var n: Int) {
+    deinit { keep.withLock { it.add(this) } }
+}
+
+fun main() { }

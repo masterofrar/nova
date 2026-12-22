@@ -1,0 +1,7 @@
+// expect: can use the object's properties but not its methods
+ref class R(var n: Int) {
+    fun bump() { n += 1 }
+    deinit { bump() }
+}
+
+fun main() { }

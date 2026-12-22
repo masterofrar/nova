@@ -78,6 +78,8 @@ class ReflectGen:
             return self.boxable(t.inner)
         if isinstance(t, PtrTy):
             return False
+        if is_ref_obj(t):
+            return True         # a handle (Arc): fine inside an Any
         return self.c.not_send(t) is None
 
     def from_any(self, t, src, what):
@@ -113,6 +115,24 @@ class ReflectGen:
         return self.cg.coerce(self.cg.gen(d), d.ty, p.ty)
 
     # ---------------------------------------------------------------- classes
+    def acc(self, info, obj, f, path, mut=False):
+        """Rust code for property f of `obj` (a ref/shared object's property sits in a checked cell)."""
+        if not is_ref_class(info):
+            return f"{obj}.{path}"
+        inner = f"{obj}.0" if "ref" in info.modifiers else f"{obj}.0.lock()"
+        g = f"(*{inner}.{rid_(f.name)}.{'w' if mut else 'r'}())"
+        if getattr(f, "weak", False) and not mut:
+            return f"({g}).as_ref().and_then(|__w| __w.upgrade()).map({f.ty.inner.info.name})"
+        return g
+
+    def set_code(self, info, obj, f, path, value):
+        """Rust statement storing `value` in property f."""
+        if getattr(f, "weak", False):
+            value = f"({value}).map(|__h: {f.ty.inner.info.name}| ::std::sync::Arc::downgrade(&__h.0))"
+        if is_ref_class(info):
+            return f"{self.acc(info, obj, f, path, True)} = {value};"
+        return f"{obj}.{path} = {value};"
+
     def fields_with_paths(self, info):
         out = []
         chain = info.chain()
@@ -165,7 +185,7 @@ class ReflectGen:
         self.emit("    match __f {")
         for f, path, _ in fields:
             if self.boxable(f.ty) or strip_ref(f.ty) is ANY:
-                self.emit(f"        {q(f.name)} => Ok({self.to_any(f.ty, '__o.' + path)}),")
+                self.emit(f"        {q(f.name)} => Ok({self.to_any(f.ty, self.acc(info, '__o', f, path))}),")
             else:
                 self.emit(f"        {q(f.name)} => reflect_not_supported(\"{name}.{f.name} has type {f.ty}, which can't be put into an Any\"),")
         self.emit(f"        _ => reflect_no_field({q(name)}, __f),")
@@ -182,11 +202,12 @@ class ReflectGen:
                 self.emit(f"        {q(f.name)} => reflect_not_supported(\"{name}.{f.name} has type {f.ty}, which can't come from an Any\"),")
             elif isinstance(f.ty, NullableTy):
                 conv = self.from_any(f.ty, "__x", f"{name}.{f.name}")
-                self.emit(f"        {q(f.name)} => {{ __o.{path} = match &__x {{ None => None, Some(__x) => {conv} }}; Ok(()) }}")
+                self.emit(f"        {q(f.name)} => {{ let __n = match &__x {{ None => None, Some(__x) => {conv} }}; "
+                          f"{self.set_code(info, '__o', f, path, '__n')} Ok(()) }}")
             else:
                 conv = self.from_any(f.ty, "__x", f"{name}.{f.name}")
                 self.emit(f"        {q(f.name)} => {{ let __x = match __x {{ Some(x) => x, None => return reflect_null(\"{name}.{f.name}\") }}; "
-                          f"__o.{path} = {conv}; Ok(()) }}")
+                          f"let __n = {conv}; {self.set_code(info, '__o', f, path, '__n')} Ok(()) }}")
         self.emit(f"        _ => reflect_no_field({q(name)}, __f),")
         self.emit("    }")
         self.emit("}")
@@ -248,6 +269,7 @@ class ReflectGen:
         self.gen_class_codec(info, fields, anns)
         # ---- description
         kind = ("data" if info.is_data else "value" if "value" in info.modifiers
+                else "ref class" if "ref" in info.modifiers else "shared class" if "shared" in info.modifiers
                 else "abstract class" if info.is_abstract else "open class" if info.is_open else "class")
         fdesc = []
         for f, _, k in fields:
@@ -312,12 +334,18 @@ class ReflectGen:
         gd, tf, rname = getattr(self, "g", ("", "", name))
         self.emit(f"impl{gd} NJsonCodec for {rname} {{")
         self.emit("    fn to_json(&self) -> NJson {")
+        if is_ref_class(info):
+            # an object graph with a cycle has no JSON form
+            self.emit("        let __id = ::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize;")
+            self.emit(f"        let __g = json_enter(__id, {q(name)});")
         self.emit("        let mut __o: Vec<(String, NJson)> = Vec::new();")
         for f, path, _ in fields:
             a = anns[f.name]
             if D.ann_arg(a, "JsonIgnore") is not None or not self.c.json_codable(f.ty):
                 continue
-            self.emit(f"        __o.push(({q(self.json_name(a, f.name))}.to_string(), NJsonCodec::to_json(&self.{path})));")
+            if getattr(f, "weak", False):
+                continue        # a back-reference: following it would repeat the parent
+            self.emit(f"        __o.push(({q(self.json_name(a, f.name))}.to_string(), NJsonCodec::to_json(&{self.acc(info, 'self', f, path)})));")
         self.emit("        json_object(__o)")
         self.emit("    }")
         self.emit("    fn from_json(__j: &NJson, __path: &str) -> Result<Self, Str> {")
@@ -357,13 +385,14 @@ class ReflectGen:
         # body `var` properties that JSON can set after construction
         ctor_names = {p.name for p in info.ctor_params}
         for f, path, k in fields:
-            if f.name in ctor_names or not f.mutable or k is not info:
+            if f.name in ctor_names or not f.mutable or k is not info or getattr(f, "weak", False):
                 continue
             a = anns[f.name]
             if D.ann_arg(a, "JsonIgnore") is not None or not self.c.json_codable(f.ty):
                 continue
             jn = self.json_name(a, f.name)
-            self.emit(f"        if let Some(__x) = json_field(__o, {q(jn)}) {{ __r.{path} = NJsonCodec::from_json(__x, &json_sub(__path, {q(jn)}))?; }}")
+            self.emit(f"        if let Some(__x) = json_field(__o, {q(jn)}) {{ let __n: {cg.rty(f.ty)} = NJsonCodec::from_json(__x, &json_sub(__path, {q(jn)}))?; "
+                      f"{self.set_code(info, '__r', f, path, '__n')} }}")
         self.emit("        Ok(__r)")
         self.emit("    }")
         self.emit("}")

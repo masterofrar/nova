@@ -326,7 +326,18 @@ class Gen:
             self.gen_fun(f)
         self.gen_exports()
         for info in c.classes.values():
-            if getattr(info, "deinit", None) is not None:
+            if getattr(info, "deinit", None) is not None and is_ref_class(info):
+                # runs when the last handle goes away; `this` is the object's state
+                gp, ga = self.gparams(info), self.gparams(info, False)
+                self.emit(f"impl{gp} Drop for {info.name}__In{ga} {{")
+                self.emit("    fn drop(&mut self) {")
+                self.emit("        let this = &*self;")
+                ctx = Ctx(cls=info, ret=UNIT)
+                ctx.ref_deinit = True
+                self.gen_body(info.deinit, ctx, indent=2)
+                self.emit("    }")
+                self.emit("}")
+            elif getattr(info, "deinit", None) is not None:
                 gp, ga = self.gparams(info), self.gparams(info, False)
                 self.emit(f"impl{gp} Drop for {info.name}{ga} {{")
                 self.emit("    fn drop(&mut self) {")
@@ -733,10 +744,35 @@ class Gen:
         held = f"NShared<{name}__In{ga}>" if shared else f"{name}__In{ga}"
         self.emit(f"pub struct {name}{ga}(pub ::std::sync::Arc<{held}>);")
         self.emit(f"impl{gp} Clone for {name}{ga} {{ fn clone(&self) -> Self {{ {name}(self.0.clone()) }} }}")
-        self.emit(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ ::std::sync::Arc::ptr_eq(&self.0, &o.0) }} }}")
+        derived = getattr(info, "derives", set())
+        st = "self.0.lock()" if shared else "self.0"
+        ot = "o.0.lock()" if shared else "o.0"
+        own = [f for f in self.fields_in_order(info) if not getattr(f, "weak", False)]
+        user_eq = self.c.user_equals(info)
+        if user_eq is not None:
+            pt = strip_ref(user_eq.params[0].ty)
+            arg = "NAny::new(o.clone())" if pt is ANY else ("Some(NAny::new(o.clone()))" if isinstance(pt, NullableTy) and pt.inner is ANY
+                                                            else "Some(o.clone())" if isinstance(pt, NullableTy) else "o.clone()")
+            self.emit(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ "
+                      f"::std::sync::Arc::ptr_eq(&self.0, &o.0) || self.equals({arg}) }} }}")
+        elif "Eq" in derived:
+            # @derive(Eq): equal when the properties are (the same object is always equal to itself)
+            cmp = " && ".join(f"*{st}.{rid(f.name)}.r() == *{ot}.{rid(f.name)}.r()" for f in own) or "true"
+            self.emit(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ "
+                      f"::std::sync::Arc::ptr_eq(&self.0, &o.0) || ({cmp}) }} }}")
+        else:
+            self.emit(f"impl{gp} PartialEq for {name}{ga} {{ fn eq(&self, o: &Self) -> bool {{ ::std::sync::Arc::ptr_eq(&self.0, &o.0) }} }}")
         self.emit(f"impl{gp} Eq for {name}{ga} {{}}")
-        self.emit(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) "
-                  f"{{ (::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize).hash(h); }} }}")
+        if user_eq is not None and self.c.user_hash(info) is not None:
+            hs = "self.hashCode().hash(h);"
+        elif "Hash" in derived or (user_eq is None and "Eq" in derived):
+            hs = " ".join(f"(*{st}.{rid(f.name)}.r()).hash(h);" for f in own)
+        else:
+            hs = "(::std::sync::Arc::as_ptr(&self.0) as *const u8 as usize).hash(h);"
+        self.emit(f"impl{gp} ::std::hash::Hash for {name}{ga} {{ fn hash<H: ::std::hash::Hasher>(&self, h: &mut H) {{ {hs} }} }}")
+        if self.c.has_compare(info):
+            self.emit(f"impl{gp} PartialOrd for {name}{ga} {{ fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> "
+                      f"{{ Some(self.compareTo(o.clone()).cmp(&0)) }} }}")
         lock = "        let __lk = self.0.lock();" if shared else None
         self.emit(f"impl{gp} {name}{ga} {{")
         self.gen_ctor(info)
@@ -774,8 +810,8 @@ class Gen:
         if "toString" in info.methods:
             body = "self.toString().as_str().to_string()"
         else:
-            shown = [f for f in info.fields.values() if f.stored and f.ty is not None and f.ctor_param] or \
-                [f for f in info.fields.values() if f.stored and f.ty is not None]
+            stored = [f for f in info.fields.values() if f.stored and f.ty is not None]
+            shown = stored if "Debug" in getattr(info, "derives", set()) else ([f for f in stored if f.ctor_param] or stored)
             st = "self.0.lock()" if shared else "self.0"
             parts = [f'"{f.name}=", {st}.{rid(f.name)}.r().as_ref().and_then(|__w| __w.upgrade()).map({f.ty.inner.info.name}).show()'
                      if getattr(f, "weak", False) else f'"{f.name}=", {st}.{rid(f.name)}.r().show()' for f in shown]
@@ -2133,7 +2169,8 @@ class Gen:
         if static_info is None:
             return f"({obj}).{rid(f.name)}"
         if is_ref_class(static_info):
-            return f"(*{self.ref_inner(obj, static_info)}.{rid(f.name)}.{'w' if mut else 'r'}())"
+            inner = f"({obj})" if this_obj and getattr(self.ctx, "ref_deinit", False) else self.ref_inner(obj, static_info)
+            return f"(*{inner}.{rid(f.name)}.{'w' if mut else 'r'}())"
         if this_obj and self.ctx.trait_this:
             use_accessor = True
         elif this_obj and (self.ctx.ctor or not static_info.polymorphic):

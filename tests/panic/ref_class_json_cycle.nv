@@ -1,0 +1,11 @@
+// expect-runtime: can't turn this Loop into JSON: it contains itself
+@derive(Json)
+ref class Loop(val name: String) {
+    var next: Loop? = null
+}
+
+fun main() {
+    val a = Loop("a")
+    a.next = a
+    println(a.toJson())
+}
