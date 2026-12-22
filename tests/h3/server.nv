@@ -1,0 +1,14 @@
+// An HTTP/3 server for tests/h3_browser.py: prints its port, serves until stdin closes.
+
+fun main() {
+    val dir = Os.args()[0]
+    val cert = TlsCertificate.fromFiles("$dir/cert.pem", "$dir/key.pem")!!
+    val server = HttpServer()
+    server.get("/") { req -> HttpResponse.html("<html><body><p id='m'>nova h3 ok</p><script>fetch('/data').then(r => r.text()).then(t => document.getElementById('m').textContent += ' ' + t)</script></body></html>") }
+    server.get("/data") { req -> HttpResponse.text("x".repeat(100000).length.toString()) }
+    server.setHttp3(true)
+    val port = server.startTls(0, cert)!!
+    println(port)
+    readLine()
+    server.stop()
+}

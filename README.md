@@ -24,7 +24,7 @@ fun main() {
 
 **Status: version 1.0. All seven stages are done: language, safety, concurrency, compile time,
 standard library, platforms and tools.** The full documentation is on the website,
-<https://masterofrar.github.io/nova/>, with an API reference for every standard library type. The standard library covers HTTPS and HTTP/2, WebSockets, TLS servers,
+<https://masterofrar.github.io/nova/>, with an API reference for every standard library type. The standard library covers HTTPS, HTTP/2 and HTTP/3, WebSockets, TLS servers,
 cryptography, compression and zip archives, and time zones. Programs can span many files (modules), and the language closes the main
 gaps with Kotlin, Rust, C++ and C#: closures that share variables, pattern matching, delegation,
 slices and borrowing classes, variance (also for interfaces and open classes), associated
@@ -1323,7 +1323,7 @@ with `!!`.
 | Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
 | Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
 | Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup`, `TlsListener` / `TlsConnection` (TLS 1.2 and 1.3 with the OS's TLS and certificate store, ALPN), `WebSocket` (`ws://` and `wss://`) |
-| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`, HTTP/2 for HTTPS clients), `Http` client (http and https, HTTP/2 when the server offers it, gzip, get/post/put/delete, JSON, redirects, timeouts) |
+| HTTP | `HttpServer` (routes with `:params` and `*rest`, query strings, headers, JSON bodies, keep-alive, 404/405/500 handling, gzip, WebSocket routes, `start()` on a free port, `listen(8080)` or `listenTls(443, certificate)`, HTTP/2 for HTTPS clients, HTTP/3 with `setHttp3(true)`), `Http` client (http and https, HTTP/2 when the server offers it, HTTP/3 with `Http.setHttp3(true)`, gzip, get/post/put/delete, JSON, redirects, timeouts) |
 | Databases | the `Database` interface and `Sqlite` (parameters with `?`, rows as `Json`); it links the system SQLite library only when a program uses it |
 | Testing | `@Test` and `@Bench` functions, `assertEq`, `assertNotEq`, `assertTrue`, `assertClose`, `assertFails` |
 
@@ -1571,7 +1571,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 2. Safety | ownership and borrow checker (moves, partial moves, borrow lifetimes, loops, lambdas, calls), `consume fun`, `Rc`/`Weak`, `SharedRw`, `AtomicBool`, Send checks, `deinit`, `defer`, `unsafe`, `Ptr<T>`, `extern "C"`, C number types, `@repr(C)`, `@export` + `nova build --lib`, overflow checks | **done** |
 | 3. Concurrency | `spawn`, `Shared`, `AtomicInt`, channels, `select`, `parMap`/`parFor`/`parFilter`, async/await, `taskScope` with cancellation | **done** |
 | 4. Reflection and compile time | `@Reflect` with runtime type information (fields, methods, annotations, enum cases, union members; get/set/call/construct by name), `T : Reflect` and `T::class`, `@derive(Eq, Hash, Ord, Json, Debug, Default)`, `Json.encode`/`decode` with `@Json`/`@JsonIgnore`, `const fun`/`const val`, generators (`seq { yield }`), lazy sequences, tagged templates, context parameters | **done** |
-| 5. Standard library | fs, path, os, process, Cli, time and time zones, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex (with look-around), hashing, Base64/Hex, crypto (AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, HKDF, PBKDF2, passwords, secure random), gzip/zlib/zip, logging, ThreadPool, Once, TCP, UDP, DNS, TLS, HTTP/1.1 and HTTP/2 client, HTTPS server, WebSockets, SQLite, `nova test` / `nova bench` | **done** |
+| 5. Standard library | fs, path, os, process, Cli, time and time zones, math, BigInt, Decimal, Random, Stats, JSON, CSV, TOML, regex (with look-around), hashing, Base64/Hex, crypto (AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, HKDF, PBKDF2, passwords, secure random), gzip/zlib/zip, logging, ThreadPool, Once, TCP, UDP, DNS, TLS, HTTP/1.1, HTTP/2 and HTTP/3 client and server, HTTPS server, WebSockets, SQLite, `nova test` / `nova bench` | **done** |
 | 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | `nova new`, `nova fmt`, packages from Git (`nova add/update/remove`, `nova.lock`), a language server for any editor (`nova lsp`), the VS Code extension, the documentation website | **done** |
@@ -1580,8 +1580,11 @@ Version 1.1 added source-level debugging, faster builds, one-line installers, a 
 P-384 and P-521 keys, password-protected keys and zip entries, a scalable HTTP server, lists in
 `const fun`, and a security review with fuzz and OpenSSL comparison tests.
 
-Still to come: HTTP/3, `@Reflect` on generic classes, reference-type classes (shared objects
-without `Shared`/`Rc`), and a compiler backend of Nova's own instead of Rust.
+Version 1.2 adds HTTP/3 (client and server, on Nova's own QUIC), `ref class` and
+`shared class` (objects with identity, for one thread or many), weak properties, and `@Reflect`
+and `@derive(Json)` on generic classes.
+
+Still to come: a compiler backend of Nova's own instead of Rust.
 
 ### Known limits
 
@@ -1623,8 +1626,11 @@ Platform limits:
 
 Reflection and compile-time limits:
 
-- `@Reflect` isn't available on generic classes, interfaces or objects. Methods with type
-  parameters, function parameters or `mut ref` parameters can't be called through reflection.
+- `@Reflect` works on generic classes (each use, like `Box<Int>`, gets its own type info, and
+  their type parameters must be JSON-friendly types), but not on interfaces or objects.
+  `@derive(Json)` on a generic class gives `toJson()`; decode with `Json.decodeText<Box<Int>>(text)`.
+  Methods with type parameters, function parameters or `mut ref` parameters can't be called
+  through reflection.
 - Values read through reflection are copies placed in an `Any`.
 - `const fun` works with Int, Float, Bool, String and Char values and Lists of them (not maps
   or objects) and must be a top-level function.
@@ -1636,7 +1642,13 @@ Reflection and compile-time limits:
 Standard library limits:
 
 - HTTP/2 works over TLS (client and server); plain `http://` stays HTTP/1.1. WebSockets use
-  HTTP/1.1 connections. There's no HTTP/3.
+  HTTP/1.1 connections.
+- HTTP/3 runs on Nova's own QUIC and TLS 1.3, client and server, and is off by default:
+  `server.setHttp3(true)` serves it on the HTTPS port number over UDP (and advertises it with
+  `Alt-Svc`); `Http.setHttp3(true)` makes the client try it first and fall back to HTTP/2 or
+  HTTP/1.1 when a server doesn't answer over UDP. Certificates are checked by the system's
+  verifier, as for HTTPS. Not supported yet: 0-RTT, connection migration, server push, and
+  PKCS#12 certificates for the HTTP/3 server (use PEM).
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a

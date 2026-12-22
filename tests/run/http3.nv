@@ -1,0 +1,46 @@
+// HTTP/3: the server answers over QUIC next to HTTPS, the client tries HTTP/3 first. The
+// certificate is checked by this OS's own verifier, as for HTTPS.
+
+val CERT = """-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUOCDRLw6sGbVzk1q5P2/yWDD0t90wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyMjA3MjI1MFoYDzIxMjYxMTI4
+MDcyMjUwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASc5mJ8CPS7KQkdlFBj96R4EY2zdF2AEDLYMy/Q+2rqEDbNq6EoS1qF
+6r1tBGRj3U9SN+r/waDUBPNfdy+AhXIuo28wbTAdBgNVHQ4EFgQUlhYwiYGonGBN
+bIQDwIQNdVi5W4EwHwYDVR0jBBgwFoAUlhYwiYGonGBNbIQDwIQNdVi5W4EwDwYD
+VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI
+zj0EAwIDSAAwRQIhALOkqTYEe9ff0Yh2Y5nI4XuTPCAZQd9rCtBW5IzxcGVJAiAS
+f2uHDq60auKrQ13R1x5DPlAp0EVUqX8d63ex0vVa3w==
+-----END CERTIFICATE-----"""
+
+val KEY = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpz9z/qrGvtPZmnRb
+WciYXlHsgYaZwJu0MveO3bOYIA2hRANCAASc5mJ8CPS7KQkdlFBj96R4EY2zdF2A
+EDLYMy/Q+2rqEDbNq6EoS1qF6r1tBGRj3U9SN+r/waDUBPNfdy+AhXIu
+-----END PRIVATE KEY-----"""
+
+fun main() {
+    val cert = TlsCertificate.fromPem(CERT, KEY)!!
+    val server = HttpServer()
+    server.get("/hi") { req -> HttpResponse.text("hi ${req.query("n") ?: ""}") }
+    server.post("/len") { req -> HttpResponse.text("${req.body.length}") }
+    server.setHttp3(true)
+    val port = server.startTls(0, cert)!!
+    Http.setHttp3(true)
+    val bad = Http.get("https://localhost:$port/hi")
+    println("untrusted refused: ${bad.isErr()}")
+    Http.trust(CERT)
+    val r = Http.get("https://localhost:$port/hi?n=3")!!
+    println("HTTP/${r.header("x-nova-http-version")} ${r.status} ${r.body}")
+    val big = Http.post("https://localhost:$port/len", "y".repeat(200000))!!
+    println("HTTP/${big.header("x-nova-http-version")} ${big.status} ${big.body}")
+    val missing = Http.get("https://localhost:$port/nope")!!
+    println("HTTP/${missing.header("x-nova-http-version")} ${missing.status}")
+    Http.setHttp3(false)
+    val t = Http.get("https://localhost:$port/hi")!!
+    println("HTTP/${t.header("x-nova-http-version")} alt-svc ${t.header("alt-svc") == "h3=\":$port\"; ma=86400"}")
+    server.stop()
+    Http.setHttp3(true)
+    val down = Http.get("https://localhost:$port/hi")
+    println("stopped: ${down.isErr()}")
+}

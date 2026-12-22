@@ -238,6 +238,19 @@ def main():
         else:
             failed.append("zip/interop")
             print("  FAIL  zip/interop\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # HTTP/3 against a real browser (skipped when Chrome isn't installed)
+    if not TARGET and (flt == "" or flt in "http3/browser"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.stdout.startswith("skip"):
+            skipped.append("http3/browser")
+            print("  skip  http3/browser (no Chrome or Chromium installed)")
+        elif r.returncode == 0:
+            passed += 1
+            print(f"  ok    http3/browser ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("http3/browser")
+            print("  FAIL  http3/browser\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # debugging: gdb or lldb stop on .nv lines and show Nova values (skipped with no debugger)
     if not TARGET and (flt == "" or flt in "debugger"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "debug_test.py")], capture_output=True, text=True,

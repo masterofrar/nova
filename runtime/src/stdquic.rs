@@ -1,0 +1,1830 @@
+//! QUIC version 1 (RFC 9000, 9001, 9002), the transport under HTTP/3, on Nova's own TLS 1.3.
+//!
+//! `Conn` is one connection as a state machine with no I/O of its own: feed it datagrams with
+//! `recv`, take datagrams to send from `poll_send`, and call `on_timeout` when `timeout()` passes.
+//! It covers the TLS handshake (client and server), packet protection, acknowledgements, loss
+//! recovery with NewReno congestion control, flow control and streams. Not covered: 0-RTT,
+//! connection migration, and sending key updates (a peer's key update is followed).
+
+use crate::stdcrypto::{chacha20_xor, chacha_open, chacha_seal, ct_eq, gcm_open, gcm_seal, random_bytes, Aes};
+use crate::stdtls::ClientOptions;
+use crate::stdtls13::{check_signature, client_hello, ext, handshake, parse_server_hello, put16, put24, u16be, u24be, Share, Suite};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+pub const MAX_DATAGRAM: usize = 1200;
+const INITIAL_SALT: [u8; 20] = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a];
+const RETRY_KEY: [u8; 16] = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e];
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
+const CID_LEN: usize = 8;
+
+type R<T> = Result<T, String>;
+
+// ---------------------------------------------------------------- variable-length integers
+
+pub fn put_var(v: &mut Vec<u8>, x: u64) {
+    if x < 64 { v.push(x as u8) }
+    else if x < 16384 { v.extend_from_slice(&(x as u16 | 0x4000).to_be_bytes()) }
+    else if x < 1 << 30 { v.extend_from_slice(&(x as u32 | 0x8000_0000).to_be_bytes()) }
+    else { v.extend_from_slice(&(x | 0xc000_0000_0000_0000).to_be_bytes()) }
+}
+
+pub fn var_len(x: u64) -> usize { if x < 64 { 1 } else if x < 16384 { 2 } else if x < 1 << 30 { 4 } else { 8 } }
+
+pub struct Rd<'a> { pub b: &'a [u8], pub p: usize }
+
+impl<'a> Rd<'a> {
+    pub fn new(b: &'a [u8]) -> Self { Rd { b, p: 0 } }
+    pub fn left(&self) -> usize { self.b.len() - self.p }
+    pub fn u8(&mut self) -> R<u8> { let x = *self.b.get(self.p).ok_or_else(trunc)?; self.p += 1; Ok(x) }
+    pub fn bytes(&mut self, n: usize) -> R<&'a [u8]> {
+        let s = self.b.get(self.p..self.p.checked_add(n).ok_or_else(trunc)?).ok_or_else(trunc)?;
+        self.p += n;
+        Ok(s)
+    }
+    pub fn var(&mut self) -> R<u64> {
+        let first = self.u8()?;
+        let n = 1usize << (first >> 6);
+        let mut x = (first & 0x3f) as u64;
+        for _ in 1..n { x = (x << 8) | self.u8()? as u64; }
+        Ok(x)
+    }
+    pub fn var_bytes(&mut self) -> R<&'a [u8]> { let n = self.var()?; self.bytes(usize::try_from(n).map_err(|_| trunc())?) }
+}
+
+fn trunc() -> String { "a QUIC packet was cut short".into() }
+
+// ---------------------------------------------------------------- ranges
+
+/// Sorted, non-overlapping half-open ranges [start, end).
+#[derive(Default, Clone, Debug)]
+pub struct Ranges(pub Vec<(u64, u64)>);
+
+impl Ranges {
+    pub fn insert(&mut self, s: u64, e: u64) {
+        if s >= e { return; }
+        let v = &mut self.0;
+        let mut i = v.partition_point(|r| r.1 < s);
+        let (mut s, mut e) = (s, e);
+        while i < v.len() && v[i].0 <= e {
+            s = s.min(v[i].0);
+            e = e.max(v[i].1);
+            v.remove(i);
+        }
+        v.insert(i, (s, e));
+        i += 0;
+    }
+    pub fn contains(&self, x: u64) -> bool { self.0.iter().any(|&(s, e)| s <= x && x < e) }
+    pub fn covers(&self, s: u64, e: u64) -> bool { self.0.iter().any(|&(a, b)| a <= s && e <= b) }
+    /// The end of the range that starts at or before `from` and covers it (how far data is contiguous).
+    pub fn contiguous_from(&self, from: u64) -> u64 {
+        for &(s, e) in &self.0 { if s <= from && from < e { return e; } }
+        from
+    }
+    pub fn remove_below(&mut self, x: u64) {
+        self.0.retain(|r| r.1 > x);
+        if let Some(f) = self.0.first_mut() { if f.0 < x { f.0 = x; } }
+    }
+}
+
+// ---------------------------------------------------------------- packet protection
+
+#[derive(Clone)]
+enum Cipher { Aes(Aes), Chacha([u8; 32]) }
+
+impl Cipher {
+    fn new(suite: Suite, key: &[u8]) -> Cipher {
+        if suite == Suite::Chacha { Cipher::Chacha(key.try_into().unwrap()) } else { Cipher::Aes(Aes::new(key).unwrap()) }
+    }
+}
+
+#[derive(Clone)]
+struct PKeys { suite: Suite, aead: Cipher, iv: [u8; 12], hp: Cipher, secret: Vec<u8> }
+
+impl PKeys {
+    fn new(suite: Suite, secret: &[u8]) -> PKeys {
+        let key = suite.expand_label(secret, "quic key", b"", suite.key_len());
+        let iv: [u8; 12] = suite.expand_label(secret, "quic iv", b"", 12).try_into().unwrap();
+        let hp = suite.expand_label(secret, "quic hp", b"", suite.key_len());
+        PKeys { suite, aead: Cipher::new(suite, &key), iv, hp: Cipher::new(suite, &hp), secret: secret.to_vec() }
+    }
+    fn initial(dcid: &[u8], server: bool) -> PKeys {
+        let s = Suite::Aes128;
+        let init = s.extract(&INITIAL_SALT, dcid);
+        PKeys::new(s, &s.expand_label(&init, if server { "server in" } else { "client in" }, b"", 32))
+    }
+    /// The next generation after a key update (the header protection key stays).
+    fn next(&self) -> PKeys {
+        let secret = self.suite.expand_label(&self.secret, "quic ku", b"", self.suite.hash_len());
+        let mut k = PKeys::new(self.suite, &secret);
+        k.hp = self.hp.clone();
+        k
+    }
+    fn nonce(&self, pn: u64) -> [u8; 12] {
+        let mut n = self.iv;
+        for (i, b) in pn.to_be_bytes().iter().enumerate() { n[4 + i] ^= b; }
+        n
+    }
+    fn seal(&self, pn: u64, header: &[u8], payload: &[u8]) -> Vec<u8> {
+        let n = self.nonce(pn);
+        match &self.aead { Cipher::Aes(a) => gcm_seal(a, &n, payload, header), Cipher::Chacha(k) => chacha_seal(k, &n, payload, header) }
+    }
+    fn open(&self, pn: u64, header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+        let n = self.nonce(pn);
+        match &self.aead { Cipher::Aes(a) => gcm_open(a, &n, payload, header), Cipher::Chacha(k) => chacha_open(k, &n, payload, header) }
+    }
+    fn mask(&self, sample: &[u8]) -> [u8; 5] {
+        match &self.hp {
+            Cipher::Aes(a) => {
+                let mut b: [u8; 16] = sample[..16].try_into().unwrap();
+                a.encrypt_block(&mut b);
+                b[..5].try_into().unwrap()
+            }
+            Cipher::Chacha(k) => {
+                let counter = u32::from_le_bytes(sample[..4].try_into().unwrap());
+                let nonce: [u8; 12] = sample[4..16].try_into().unwrap();
+                let mut m = [0u8; 5];
+                chacha20_xor(k, counter, &nonce, &mut m);
+                m
+            }
+        }
+    }
+}
+
+fn retry_tag(odcid: &[u8], packet: &[u8]) -> Vec<u8> {
+    let mut pseudo = vec![odcid.len() as u8];
+    pseudo.extend_from_slice(odcid);
+    pseudo.extend_from_slice(packet);
+    gcm_seal(&Aes::new(&RETRY_KEY).unwrap(), &RETRY_NONCE, &[], &pseudo)
+}
+
+fn decode_pn(largest: Option<u64>, truncated: u64, bits: u32) -> u64 {
+    let expected = largest.map_or(0, |l| l + 1);
+    let win = 1u64 << bits;
+    let half = win / 2;
+    let cand = (expected & !(win - 1)) | truncated;
+    if cand + half <= expected && cand < (1u64 << 62) - win { cand + win }
+    else if cand > expected + half && cand >= win { cand - win }
+    else { cand }
+}
+
+// ---------------------------------------------------------------- transport parameters
+
+#[derive(Clone, Debug, Default)]
+pub struct Params {
+    pub odcid: Option<Vec<u8>>, pub idle_ms: u64, pub max_udp: u64, pub max_data: u64,
+    pub bidi_local: u64, pub bidi_remote: u64, pub uni: u64, pub max_bidi: u64, pub max_uni: u64,
+    pub ack_exp: u64, pub max_ack_delay: u64, pub iscid: Option<Vec<u8>>, pub retry_scid: Option<Vec<u8>>,
+}
+
+impl Params {
+    fn ours(scid: &[u8]) -> Params {
+        Params { odcid: None, idle_ms: 30_000, max_udp: 1500, max_data: 16 << 20, bidi_local: 4 << 20, bidi_remote: 4 << 20,
+                 uni: 1 << 20, max_bidi: 128, max_uni: 16, ack_exp: 3, max_ack_delay: 25, iscid: Some(scid.to_vec()), retry_scid: None }
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        let mut num = |v: &mut Vec<u8>, id: u64, x: u64| { put_var(v, id); put_var(v, var_len(x) as u64); put_var(v, x); };
+        num(&mut v, 0x01, self.idle_ms);
+        num(&mut v, 0x03, self.max_udp);
+        num(&mut v, 0x04, self.max_data);
+        num(&mut v, 0x05, self.bidi_local);
+        num(&mut v, 0x06, self.bidi_remote);
+        num(&mut v, 0x07, self.uni);
+        num(&mut v, 0x08, self.max_bidi);
+        num(&mut v, 0x09, self.max_uni);
+        put_var(&mut v, 0x0c);
+        put_var(&mut v, 0);                       // disable_active_migration
+        let mut bytes = |v: &mut Vec<u8>, id: u64, b: &[u8]| { put_var(v, id); put_var(v, b.len() as u64); v.extend_from_slice(b); };
+        if let Some(c) = &self.odcid { bytes(&mut v, 0x00, c); }
+        if let Some(c) = &self.iscid { bytes(&mut v, 0x0f, c); }
+        if let Some(c) = &self.retry_scid { bytes(&mut v, 0x10, c); }
+        v
+    }
+    fn decode(b: &[u8]) -> R<Params> {
+        let mut p = Params { max_udp: 65527, ack_exp: 3, max_ack_delay: 25, ..Default::default() };
+        let mut r = Rd::new(b);
+        while r.left() > 0 {
+            let id = r.var()?;
+            let body = r.var_bytes()?;
+            let n = || -> R<u64> { let mut x = Rd::new(body); x.var() };
+            match id {
+                0x00 => p.odcid = Some(body.to_vec()),
+                0x01 => p.idle_ms = n()?,
+                0x03 => p.max_udp = n()?,
+                0x04 => p.max_data = n()?,
+                0x05 => p.bidi_local = n()?,
+                0x06 => p.bidi_remote = n()?,
+                0x07 => p.uni = n()?,
+                0x08 => p.max_bidi = n()?,
+                0x09 => p.max_uni = n()?,
+                0x0a => p.ack_exp = n()?.min(20),
+                0x0b => p.max_ack_delay = n()?.min(1 << 14),
+                0x0f => p.iscid = Some(body.to_vec()),
+                0x10 => p.retry_scid = Some(body.to_vec()),
+                _ => {}
+            }
+        }
+        Ok(p)
+    }
+}
+
+// ---------------------------------------------------------------- the TLS handshake inside QUIC
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level { Initial = 0, Handshake = 1, App = 2 }
+
+enum TlsEvent { Send(Level, Vec<u8>), Keys(Level, Suite, Vec<u8>, Vec<u8>), Done }
+
+/// A server's signing key.
+pub enum SignKey { Rsa(crate::stdpk::RsaPriv), Ec(crate::stdpk::EcPriv) }
+
+impl SignKey {
+    pub fn from_pem(pem: &str) -> R<SignKey> {
+        match crate::stdpk::parse_private(pem)? {
+            crate::stdpk::AnyPriv::Rsa(k) => Ok(SignKey::Rsa(k)),
+            crate::stdpk::AnyPriv::Ec(k) => Ok(SignKey::Ec(k)),
+        }
+    }
+    fn scheme(&self) -> u16 {
+        match self {
+            SignKey::Rsa(_) => 0x0804,
+            SignKey::Ec(k) => match k.curve() { crate::stdpk::CurveId::P256 => 0x0403, crate::stdpk::CurveId::P384 => 0x0503, _ => 0x0603 },
+        }
+    }
+    fn sign(&self, content: &[u8]) -> Vec<u8> {
+        match self { SignKey::Rsa(k) => k.sign_pss(content), SignKey::Ec(k) => k.sign_der(content) }
+    }
+}
+
+/// What a server needs for TLS: its certificate chain (leaf first, DER) and key.
+pub struct ServerIdentity { pub chain: Vec<Vec<u8>>, pub key: SignKey }
+
+impl ServerIdentity {
+    pub fn from_pem(chain_pem: &str, key_pem: &str) -> R<ServerIdentity> {
+        let chain = crate::stdtls::pem_blocks(chain_pem, "CERTIFICATE");
+        if chain.is_empty() { return Err("the certificate PEM has no CERTIFICATE block".into()); }
+        Ok(ServerIdentity { chain, key: SignKey::from_pem(key_pem)? })
+    }
+}
+
+/// Handshake messages arrive in pieces; this gives back whole ones.
+#[derive(Default)]
+struct MsgBuf(Vec<u8>);
+
+impl MsgBuf {
+    fn next(&mut self) -> R<Option<Vec<u8>>> {
+        if self.0.len() < 4 { return Ok(None); }
+        let len = u24be(&self.0, 1)?;
+        if len > 1 << 16 { return Err("a TLS handshake message is too large".into()); }
+        if self.0.len() < 4 + len { return Ok(None); }
+        Ok(Some(self.0.drain(..4 + len).collect()))
+    }
+}
+
+struct TlsClient {
+    name: String, opts: ClientOptions, verify: crate::stdtls13::Verifier, share: Share, ch: Vec<u8>, params: Vec<u8>,
+    transcript: Vec<u8>, suite: Option<Suite>, hs_secret: Vec<u8>, c_hs: Vec<u8>, s_hs: Vec<u8>,
+    chain: Vec<Vec<u8>>, alpn: Option<String>, peer_params: Option<Params>, retried: bool, done: bool, bufs: [MsgBuf; 3],
+}
+
+impl TlsClient {
+    fn new(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, params: Vec<u8>) -> (TlsClient, Vec<u8>) {
+        let share = Share::new(0x001d);
+        let mut extra = Vec::new();
+        ext(&mut extra, 0x39, &params);
+        let ch = client_hello(name, &opts.alpn, &share, &[], None, &extra);
+        let c = TlsClient { name: name.to_string(), opts, verify, share, ch: ch.clone(), params, transcript: ch.clone(), suite: None,
+                            hs_secret: vec![], c_hs: vec![], s_hs: vec![], chain: vec![], alpn: None, peer_params: None,
+                            retried: false, done: false, bufs: Default::default() };
+        (c, ch)
+    }
+
+    fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
+        let mut out = Vec::new();
+        self.bufs[level as usize].0.extend_from_slice(data);
+        while let Some(msg) = self.bufs[level as usize].next()? {
+            self.message(level, msg, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn message(&mut self, level: Level, msg: Vec<u8>, out: &mut Vec<TlsEvent>) -> R<()> {
+        let body = &msg[4..];
+        match (level, msg[0]) {
+            (Level::Initial, 2) => {
+                let sh = parse_server_hello(body)?;
+                if !sh.version13 { return Err("the server doesn't speak TLS 1.3".into()); }
+                let suite = Suite::from(sh.suite).ok_or("the server chose an unknown TLS cipher suite")?;
+                if sh.hrr {
+                    if self.retried { return Err("the server asked twice to retry the TLS handshake".into()); }
+                    self.retried = true;
+                    let g = sh.share.as_ref().map(|s| s.0).ok_or("the server's retry request has no group")?;
+                    if g != 0x0017 && g != 0x001d { return Err("the server wants a key exchange group Nova doesn't have".into()); }
+                    self.share = Share::new(g);
+                    let mut t = vec![254u8, 0, 0, suite.hash_len() as u8];
+                    t.extend_from_slice(&suite.hash(&self.transcript));
+                    t.extend_from_slice(&msg);
+                    let mut extra = Vec::new();
+                    ext(&mut extra, 0x39, &self.params);
+                    let ch2 = client_hello(&self.name, &self.opts.alpn, &self.share, &[], sh.cookie.as_deref(), &extra);
+                    t.extend_from_slice(&ch2);
+                    self.transcript = t;
+                    out.push(TlsEvent::Send(Level::Initial, ch2));
+                    return Ok(());
+                }
+                self.transcript.extend_from_slice(&msg);
+                let (group, peer) = sh.share.ok_or("the server sent no key share")?;
+                if group != self.share.group() { return Err("the server answered with a key share Nova didn't offer".into()); }
+                let ecdhe = self.share.shared(&peer)?;
+                let early = suite.extract(&[], &vec![0u8; suite.hash_len()]);
+                let derived = suite.derive(&early, "derived", b"");
+                self.hs_secret = suite.extract(&derived, &ecdhe);
+                self.c_hs = suite.derive(&self.hs_secret, "c hs traffic", &self.transcript);
+                self.s_hs = suite.derive(&self.hs_secret, "s hs traffic", &self.transcript);
+                self.suite = Some(suite);
+                out.push(TlsEvent::Keys(Level::Handshake, suite, self.s_hs.clone(), self.c_hs.clone()));
+            }
+            (Level::Handshake, 8) => {                                       // EncryptedExtensions
+                let end = 2 + u16be(body, 0)?;
+                let mut p = 2;
+                while p + 4 <= end {
+                    let (id, l) = (u16be(body, p)?, u16be(body, p + 2)?);
+                    let e = body.get(p + 4..p + 4 + l).ok_or("a TLS extension was cut short")?;
+                    if id == 16 {
+                        let n = *e.get(2).ok_or("bad ALPN")? as usize;
+                        self.alpn = Some(String::from_utf8_lossy(e.get(3..3 + n).ok_or("bad ALPN")?).into_owned());
+                    }
+                    if id == 0x39 { self.peer_params = Some(Params::decode(e)?); }
+                    p += 4 + l;
+                }
+                self.transcript.extend_from_slice(&msg);
+            }
+            (Level::Handshake, 13) => return Err("the server asks for a client certificate, which Nova's HTTP/3 doesn't send".into()),
+            (Level::Handshake, 11) => {
+                let ctx = *body.first().ok_or("bad Certificate")? as usize;
+                let mut p = 1 + ctx;
+                let end = p + 3 + u24be(body, p)?;
+                p += 3;
+                while p + 3 <= end {
+                    let l = u24be(body, p)?;
+                    self.chain.push(body.get(p + 3..p + 3 + l).ok_or("bad Certificate")?.to_vec());
+                    p += 3 + l;
+                    p += 2 + u16be(body, p)?;
+                }
+                if self.chain.is_empty() { return Err("the server sent no certificate".into()); }
+                self.transcript.extend_from_slice(&msg);
+            }
+            (Level::Handshake, 15) => {
+                let suite = self.suite.ok_or("TLS messages out of order")?;
+                let scheme = u16be(body, 0)? as u16;
+                let sig = body.get(4..4 + u16be(body, 2)?).ok_or("bad CertificateVerify")?;
+                let mut content = vec![0x20u8; 64];
+                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+                content.extend_from_slice(&suite.hash(&self.transcript));
+                let leaf = self.chain.first().ok_or("the server sent no certificate")?;
+                check_signature(leaf, scheme, sig, &content).map_err(|e| if e == crate::stdtls13::FALLBACK {
+                    "the server's certificate uses a key type Nova's TLS 1.3 doesn't support".to_string() } else { e })?;
+                if !self.opts.insecure { (self.verify)(&self.chain, &self.name, &self.opts)?; }
+                self.transcript.extend_from_slice(&msg);
+            }
+            (Level::Handshake, 20) => {
+                let suite = self.suite.ok_or("TLS messages out of order")?;
+                if self.chain.is_empty() { return Err("the server sent no certificate".into()); }
+                let fk = suite.expand_label(&self.s_hs, "finished", b"", suite.hash_len());
+                let want = suite.hmac(&fk, &suite.hash(&self.transcript));
+                if !ct_eq(&want, body) { return Err("the server's TLS Finished message is wrong".into()); }
+                self.transcript.extend_from_slice(&msg);
+                let derived2 = suite.derive(&self.hs_secret, "derived", b"");
+                let master = suite.extract(&derived2, &vec![0u8; suite.hash_len()]);
+                let c_ap = suite.derive(&master, "c ap traffic", &self.transcript);
+                let s_ap = suite.derive(&master, "s ap traffic", &self.transcript);
+                let fk = suite.expand_label(&self.c_hs, "finished", b"", suite.hash_len());
+                let fin = handshake(20, &suite.hmac(&fk, &suite.hash(&self.transcript)));
+                match &self.alpn {
+                    Some(a) if self.opts.alpn.contains(a) => {}
+                    Some(_) => return Err("the server chose an ALPN protocol Nova didn't offer".into()),
+                    None => return Err("the server didn't agree to HTTP/3 (no ALPN)".into()),
+                }
+                if self.peer_params.is_none() { return Err("the server sent no QUIC transport parameters".into()); }
+                out.push(TlsEvent::Send(Level::Handshake, fin));
+                out.push(TlsEvent::Keys(Level::App, suite, s_ap, c_ap));
+                out.push(TlsEvent::Done);
+                self.done = true;
+            }
+            (Level::App, 4) => {}                                            // NewSessionTicket: no resumption
+            (_, k) => return Err(format!("unexpected TLS handshake message {} in QUIC", k)),
+        }
+        Ok(())
+    }
+}
+
+struct TlsServer {
+    id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>, params: Params, transcript: Vec<u8>, suite: Option<Suite>,
+    c_hs: Vec<u8>, c_ap_pending: Option<Vec<u8>>, peer_params: Option<Params>, alpn_chosen: Option<String>, done: bool, bufs: [MsgBuf; 3],
+}
+
+impl TlsServer {
+    fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
+        let mut out = Vec::new();
+        self.bufs[level as usize].0.extend_from_slice(data);
+        while let Some(msg) = self.bufs[level as usize].next()? {
+            match (level, msg[0]) {
+                (Level::Initial, 1) => self.client_hello(msg, &mut out)?,
+                (Level::Handshake, 20) => {
+                    let suite = self.suite.ok_or("TLS messages out of order")?;
+                    let fk = suite.expand_label(&self.c_hs, "finished", b"", suite.hash_len());
+                    let want = suite.hmac(&fk, &suite.hash(&self.transcript));
+                    if !ct_eq(&want, &msg[4..]) { return Err("the client's TLS Finished message is wrong".into()); }
+                    self.done = true;
+                    out.push(TlsEvent::Done);
+                }
+                (_, k) => return Err(format!("unexpected TLS handshake message {} from the client", k)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn client_hello(&mut self, msg: Vec<u8>, out: &mut Vec<TlsEvent>) -> R<()> {
+        if self.suite.is_some() { return Err("a second ClientHello".into()); }
+        let b = &msg[4..];
+        let mut p = 34;
+        let sid_len = *b.get(p).ok_or("bad ClientHello")? as usize;
+        let sid = b.get(p + 1..p + 1 + sid_len).ok_or("bad ClientHello")?.to_vec();
+        p += 1 + sid_len;
+        let n = u16be(b, p)?;
+        let suites: Vec<u16> = b.get(p + 2..p + 2 + n).ok_or("bad ClientHello")?.chunks_exact(2).map(|c| ((c[0] as u16) << 8) | c[1] as u16).collect();
+        p += 2 + n;
+        p += 1 + *b.get(p).ok_or("bad ClientHello")? as usize;          // compression methods
+        let end = p + 2 + u16be(b, p)?;
+        p += 2;
+        let (mut shares, mut alpn, mut v13, mut sigs, mut params) = (Vec::new(), Vec::new(), false, Vec::new(), None);
+        while p + 4 <= end {
+            let (id, l) = (u16be(b, p)?, u16be(b, p + 2)?);
+            let e = b.get(p + 4..p + 4 + l).ok_or("bad ClientHello")?;
+            match id {
+                43 => v13 = e.get(1..).unwrap_or(&[]).chunks(2).any(|c| c == [3, 4]),
+                51 => {
+                    let mut q = 2;
+                    while q + 4 <= e.len() {
+                        let (g, kl) = (u16be(e, q)? as u16, u16be(e, q + 2)?);
+                        shares.push((g, e.get(q + 4..q + 4 + kl).ok_or("bad key share")?.to_vec()));
+                        q += 4 + kl;
+                    }
+                }
+                16 => {
+                    let mut q = 2;
+                    while q < e.len() {
+                        let n = e[q] as usize;
+                        alpn.push(String::from_utf8_lossy(e.get(q + 1..q + 1 + n).ok_or("bad ALPN")?).into_owned());
+                        q += 1 + n;
+                    }
+                }
+                13 => sigs = e.get(2..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| ((c[0] as u16) << 8) | c[1] as u16).collect(),
+                0x39 => params = Some(Params::decode(e)?),
+                _ => {}
+            }
+            p += 4 + l;
+        }
+        if !v13 { return Err("the client doesn't offer TLS 1.3".into()); }
+        self.peer_params = Some(params.ok_or("the client sent no QUIC transport parameters")?);
+        let chosen = alpn.iter().find(|a| self.alpn.contains(a)).cloned().ok_or("the client doesn't offer HTTP/3 (ALPN h3)")?;
+        let scheme = self.id.key.scheme();
+        if !sigs.contains(&scheme) { return Err("the client doesn't accept this server's signature algorithm".into()); }
+        let suite = [0x1301u16, 0x1303, 0x1302].iter().find(|s| suites.contains(s)).and_then(|&s| Suite::from(s))
+            .ok_or("the client offers no TLS 1.3 cipher suite Nova has")?;
+        let (group, peer) = shares.iter().find(|s| s.0 == 0x001d).or_else(|| shares.iter().find(|s| s.0 == 0x0017)).cloned()
+            .ok_or("the client offers no X25519 or P-256 key share")?;
+        let share = Share::new(group);
+        let ecdhe = share.shared(&peer)?;
+        self.transcript.extend_from_slice(&msg);
+        // ServerHello
+        let mut sh = vec![3u8, 3];
+        sh.extend_from_slice(&random_bytes(32));
+        sh.push(sid.len() as u8);
+        sh.extend_from_slice(&sid);
+        put16(&mut sh, match suite { Suite::Aes128 => 0x1301, Suite::Aes256 => 0x1302, Suite::Chacha => 0x1303 });
+        sh.push(0);
+        let mut e = Vec::new();
+        ext(&mut e, 43, &[3, 4]);
+        let pk = share.public();
+        let mut ks = Vec::new();
+        put16(&mut ks, group as usize);
+        put16(&mut ks, pk.len());
+        ks.extend_from_slice(&pk);
+        ext(&mut e, 51, &ks);
+        put16(&mut sh, e.len());
+        sh.extend_from_slice(&e);
+        let sh = handshake(2, &sh);
+        self.transcript.extend_from_slice(&sh);
+        out.push(TlsEvent::Send(Level::Initial, sh));
+        let early = suite.extract(&[], &vec![0u8; suite.hash_len()]);
+        let derived = suite.derive(&early, "derived", b"");
+        let hs_secret = suite.extract(&derived, &ecdhe);
+        let c_hs = suite.derive(&hs_secret, "c hs traffic", &self.transcript);
+        let s_hs = suite.derive(&hs_secret, "s hs traffic", &self.transcript);
+        out.push(TlsEvent::Keys(Level::Handshake, suite, c_hs.clone(), s_hs.clone()));
+        // EncryptedExtensions, Certificate, CertificateVerify, Finished
+        let mut ee = Vec::new();
+        let mut a = vec![0u8, (chosen.len() + 1) as u8, chosen.len() as u8];
+        a.extend_from_slice(chosen.as_bytes());
+        ext(&mut ee, 16, &a);
+        ext(&mut ee, 0x39, &self.params.encode());
+        let mut eeb = Vec::new();
+        put16(&mut eeb, ee.len());
+        eeb.extend_from_slice(&ee);
+        let mut flight = handshake(8, &eeb);
+        let mut list = Vec::new();
+        for c in &self.id.chain {
+            put24(&mut list, c.len());
+            list.extend_from_slice(c);
+            put16(&mut list, 0);
+        }
+        let mut cb = vec![0u8];
+        put24(&mut cb, list.len());
+        cb.extend_from_slice(&list);
+        flight.extend_from_slice(&handshake(11, &cb));
+        self.transcript.extend_from_slice(&flight);
+        let mut content = vec![0x20u8; 64];
+        content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        content.extend_from_slice(&suite.hash(&self.transcript));
+        let sig = self.id.key.sign(&content);
+        let mut cv = Vec::new();
+        put16(&mut cv, scheme as usize);
+        put16(&mut cv, sig.len());
+        cv.extend_from_slice(&sig);
+        let cv = handshake(15, &cv);
+        self.transcript.extend_from_slice(&cv);
+        flight.extend_from_slice(&cv);
+        let fk = suite.expand_label(&s_hs, "finished", b"", suite.hash_len());
+        let fin = handshake(20, &suite.hmac(&fk, &suite.hash(&self.transcript)));
+        self.transcript.extend_from_slice(&fin);
+        flight.extend_from_slice(&fin);
+        out.push(TlsEvent::Send(Level::Handshake, flight));
+        let derived2 = suite.derive(&hs_secret, "derived", b"");
+        let master = suite.extract(&derived2, &vec![0u8; suite.hash_len()]);
+        let c_ap = suite.derive(&master, "c ap traffic", &self.transcript);
+        let s_ap = suite.derive(&master, "s ap traffic", &self.transcript);
+        out.push(TlsEvent::Keys(Level::App, suite, c_ap, s_ap));
+        self.c_hs = c_hs;
+        self.suite = Some(suite);
+        self.alpn_chosen = Some(chosen);
+        Ok(())
+    }
+}
+
+enum Tls { Client(Box<TlsClient>), Server(Box<TlsServer>) }
+
+// ---------------------------------------------------------------- stream buffers
+
+/// Data received at arbitrary offsets, read in order.
+#[derive(Default)]
+pub struct RecvBuf { chunks: BTreeMap<u64, Vec<u8>>, pub off: u64, pub fin: Option<u64>, pub highest: u64 }
+
+impl RecvBuf {
+    fn insert(&mut self, off: u64, data: &[u8], fin: bool) -> R<()> {
+        let end = off + data.len() as u64;
+        if let Some(f) = self.fin { if end > f || (fin && end != f) { return Err("a peer changed the final size of a stream".into()); } }
+        if fin { self.fin = Some(end); }
+        self.highest = self.highest.max(end);
+        if end <= self.off || data.is_empty() { return Ok(()); }
+        let (off, data) = if off < self.off { (self.off, &data[(self.off - off) as usize..]) } else { (off, data) };
+        match self.chunks.get(&off) {
+            Some(c) if c.len() >= data.len() => {}
+            _ => { self.chunks.insert(off, data.to_vec()); }
+        }
+        Ok(())
+    }
+    /// The data that is now contiguous from the read offset.
+    fn take(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some((&o, _)) = self.chunks.iter().next() {
+            if o > self.off { break; }
+            let c = self.chunks.remove(&o).unwrap();
+            let skip = (self.off - o) as usize;
+            if skip < c.len() {
+                out.extend_from_slice(&c[skip..]);
+                self.off += (c.len() - skip) as u64;
+            }
+        }
+        out
+    }
+    pub fn finished(&self) -> bool { self.fin == Some(self.off) }
+}
+
+/// Data to send: kept until acknowledged, with lost ranges sent again first.
+#[derive(Default)]
+pub struct SendBuf { buf: VecDeque<u8>, base: u64, sent: u64, pub fin: bool, fin_sent: bool, fin_acked: bool, lost: Ranges, acked: Ranges }
+
+impl SendBuf {
+    fn write(&mut self, data: &[u8]) { self.buf.extend(data.iter()); }
+    fn end(&self) -> u64 { self.base + self.buf.len() as u64 }
+    fn has_data(&self) -> bool { !self.lost.0.is_empty() || self.sent < self.end() || (self.fin && !self.fin_sent) }
+    fn slice(&self, s: u64, e: u64) -> Vec<u8> { self.buf.range((s - self.base) as usize..(e - self.base) as usize).copied().collect() }
+    /// The next piece to send: (offset, data, fin). `new_limit` caps how far new data may go (flow control).
+    fn next(&mut self, max: usize, new_limit: u64) -> Option<(u64, Vec<u8>, bool)> {
+        if let Some(&(s, e)) = self.lost.0.first() {
+            let e2 = e.min(s + max as u64);
+            self.lost.0[0].0 = e2;
+            if self.lost.0[0].0 >= self.lost.0[0].1 { self.lost.0.remove(0); }
+            let s = s.max(self.base);
+            if s >= e2 { return self.next(max, new_limit); }
+            let fin = self.fin && e2 == self.end();
+            return Some((s, self.slice(s, e2), fin));
+        }
+        let end = self.end().min(new_limit).min(self.sent + max as u64);
+        if end > self.sent || (self.fin && !self.fin_sent && end == self.end()) {
+            let s = self.sent;
+            self.sent = end;
+            let fin = self.fin && end == self.end();
+            if fin { self.fin_sent = true; }
+            if end == s && !fin { return None; }
+            return Some((s, self.slice(s, end), fin));
+        }
+        None
+    }
+    fn on_ack(&mut self, off: u64, len: u64, fin: bool) {
+        if fin { self.fin_acked = true; }
+        self.acked.insert(off, off + len);
+        let upto = self.acked.contiguous_from(self.base);
+        if upto > self.base {
+            let n = (upto - self.base) as usize;
+            self.buf.drain(..n);
+            self.base = upto;
+            self.acked.remove_below(upto);
+            self.lost.remove_below(upto);
+        }
+    }
+    fn on_lost(&mut self, off: u64, len: u64, fin: bool) {
+        if fin && !self.fin_acked { self.fin_sent = false; if len == 0 && self.sent >= self.end() { self.sent = self.end(); } }
+        let (s, e) = (off.max(self.base), off + len);
+        if s < e && !self.acked.covers(s, e) { self.lost.insert(s, e); }
+    }
+    pub fn all_acked(&self) -> bool { self.buf.is_empty() && (!self.fin || self.fin_acked) }
+}
+
+pub struct Stream {
+    pub send: SendBuf, pub recv: RecvBuf, max_send: u64, max_recv: u64, window: u64, send_msd: bool,
+    pub reset: Option<u64>, pub stopped: Option<u64>, discard: Option<u64>, send_stop: bool,
+}
+
+// ---------------------------------------------------------------- the connection
+
+#[derive(Clone)]
+enum Fr { Crypto(u64, u64), Stream(u64, u64, u64, bool), MaxData, MaxStreamData(u64), MaxStreams(bool), HandshakeDone, Ping, StopSending(u64) }
+
+struct Sent { time: Instant, size: usize, eliciting: bool, frames: Vec<Fr> }
+
+#[derive(Default)]
+struct Space {
+    rx: Option<PKeys>, tx: Option<PKeys>, next_pn: u64, largest_rx: Option<u64>, rx_pns: Ranges, ack_needed: bool,
+    sent: BTreeMap<u64, Sent>, largest_acked: Option<u64>, crypto_tx: SendBuf, crypto_rx: RecvBuf,
+    loss_time: Option<Instant>, last_eliciting: Option<Instant>, discarded: bool, probe: bool,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum State { Handshake, Open, Closing, Closed }
+
+pub struct Conn {
+    pub server: bool, pub dcid: Vec<u8>, pub scid: Vec<u8>, pub odcid: Vec<u8>, token: Vec<u8>, retried: bool, got_peer_cid: bool,
+    spaces: [Space; 3], tls: Tls, pub state: State, confirmed: bool, send_hs_done: bool,
+    pub streams: BTreeMap<u64, Stream>, next_bidi: u64, next_uni: u64, peer_bidi: u64, peer_uni: u64,
+    our_bidi: u64, our_uni: u64, opened_by_peer: [u64; 2], send_max_streams: [bool; 2],
+    peer: Params, ours: Params, max_send_data: u64, sent_data: u64, max_recv_data: u64, recv_data: u64, read_data: u64, send_md: bool,
+    cwnd: usize, in_flight: usize, ssthresh: usize, recovery_start: Option<Instant>,
+    rtt: Duration, srtt: Duration, rttvar: Duration, min_rtt: Duration, has_rtt: bool, pto_count: u32,
+    last_rx: Instant, closing_until: Option<Instant>, close_frame: Option<Vec<u8>>, close_sent: bool, pub error: Option<String>,
+    rx_bytes: usize, tx_bytes: usize, validated: bool, pub new_streams: VecDeque<u64>, key_phase: bool, next_rx: Option<PKeys>,
+    pub alpn: Option<String>, path_response: Option<Vec<u8>>, rr: u64,
+}
+
+fn now() -> Instant { Instant::now() }
+
+impl Conn {
+    fn base(server: bool, dcid: Vec<u8>, scid: Vec<u8>, tls: Tls, ours: Params) -> Conn {
+        Conn {
+            server, odcid: dcid.clone(), dcid, scid, token: vec![], retried: false, got_peer_cid: false,
+            spaces: Default::default(), tls, state: State::Handshake, confirmed: false, send_hs_done: false,
+            streams: BTreeMap::new(), next_bidi: 0, next_uni: 0, peer_bidi: 0, peer_uni: 0,
+            our_bidi: ours.max_bidi, our_uni: ours.max_uni, opened_by_peer: [0, 0], send_max_streams: [false, false],
+            max_recv_data: ours.max_data, ours, peer: Params::default(), max_send_data: 0, sent_data: 0, recv_data: 0, read_data: 0, send_md: false,
+            cwnd: 10 * MAX_DATAGRAM, in_flight: 0, ssthresh: usize::MAX, recovery_start: None,
+            rtt: Duration::from_millis(333), srtt: Duration::from_millis(333), rttvar: Duration::from_millis(166),
+            min_rtt: Duration::MAX, has_rtt: false, pto_count: 0, last_rx: now(), closing_until: None, close_frame: None,
+            close_sent: false, error: None, rx_bytes: 0, tx_bytes: 0, validated: !server, new_streams: VecDeque::new(),
+            key_phase: false, next_rx: None, alpn: None, path_response: None, rr: 0,
+        }
+    }
+
+    /// A client connection to `name`, speaking `opts.alpn`.
+    pub fn client(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier) -> Conn {
+        let dcid = random_bytes(CID_LEN);
+        let scid = random_bytes(CID_LEN);
+        let ours = Params::ours(&scid);
+        let (tls, ch) = TlsClient::new(name, opts, verify, ours.encode());
+        let mut c = Conn::base(false, dcid.clone(), scid, Tls::Client(Box::new(tls)), ours);
+        c.spaces[0].tx = Some(PKeys::initial(&dcid, false));
+        c.spaces[0].rx = Some(PKeys::initial(&dcid, true));
+        c.spaces[0].crypto_tx.write(&ch);
+        c
+    }
+
+    /// A server connection for a client's first Initial packet (to `dcid`, from `peer_scid`).
+    pub fn server(dcid: &[u8], peer_scid: &[u8], id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>) -> Conn {
+        let scid = random_bytes(CID_LEN);
+        let mut ours = Params::ours(&scid);
+        ours.odcid = Some(dcid.to_vec());
+        let tls = TlsServer { id, alpn, params: ours.clone(), transcript: vec![], suite: None, c_hs: vec![], c_ap_pending: None,
+                              peer_params: None, alpn_chosen: None, done: false, bufs: Default::default() };
+        let mut c = Conn::base(true, peer_scid.to_vec(), scid, Tls::Server(Box::new(tls)), ours);
+        c.odcid = dcid.to_vec();
+        c.got_peer_cid = true;
+        c.spaces[0].rx = Some(PKeys::initial(dcid, false));
+        c.spaces[0].tx = Some(PKeys::initial(dcid, true));
+        c
+    }
+
+    pub fn is_closed(&self) -> bool { self.state == State::Closed }
+    pub fn is_open(&self) -> bool { self.state == State::Open }
+
+    // ------------------------------------------------------------ receiving
+
+    /// Handle one UDP datagram (it may hold several coalesced packets).
+    pub fn recv(&mut self, dgram: &[u8]) {
+        if self.state == State::Closed { return; }
+        self.rx_bytes += dgram.len();
+        let mut p = 0;
+        while p < dgram.len() {
+            match self.recv_packet(&dgram[p..]) {
+                Ok(n) => p += n.max(1),
+                Err(e) => { if self.error.is_none() && e.starts_with('!') { self.fail(0x0a, &e[1..]); } break; }
+            }
+            if self.state == State::Closed { return; }
+        }
+    }
+
+    /// One packet; returns its length. An error starting with '!' closes the connection.
+    fn recv_packet(&mut self, pkt: &[u8]) -> R<usize> {
+        let first = pkt[0];
+        let (level, pn_off, end, long);
+        if first & 0x80 != 0 {
+            let mut r = Rd::new(pkt);
+            r.u8()?;
+            let version = u32::from_be_bytes(r.bytes(4)?.try_into().unwrap());
+            let dl = r.u8()? as usize;
+            let dcid = r.bytes(dl)?.to_vec();
+            let sl = r.u8()? as usize;
+            let scid = r.bytes(sl)?.to_vec();
+            if dl > 20 || sl > 20 { return Ok(pkt.len()); }
+            if dcid != self.scid && !(self.server && dcid == self.odcid) { return Ok(pkt.len()); }
+            if version == 0 {
+                // Version Negotiation: only believed before the server has answered at all
+                let mut vs = Rd::new(&pkt[r.p..]);
+                let mut has_v1 = false;
+                while vs.left() >= 4 { if vs.bytes(4)? == [0, 0, 0, 1] { has_v1 = true; } }
+                if !self.server && !self.got_peer_cid && scid == self.dcid && !has_v1 {
+                    return Err("!the server doesn't support QUIC version 1".into());
+                }
+                return Ok(pkt.len());
+            }
+            if version != 1 { return Ok(pkt.len()); }
+            let ty = (first >> 4) & 3;
+            if ty == 3 {
+                // Retry (client only, once, before any server Initial)
+                if self.server || self.retried || self.got_peer_cid || pkt.len() < r.p + 16 { return Ok(pkt.len()); }
+                let tag = &pkt[pkt.len() - 16..];
+                if !ct_eq(&retry_tag(&self.dcid, &pkt[..pkt.len() - 16]), tag) { return Ok(pkt.len()); }
+                self.retried = true;
+                self.token = pkt[r.p..pkt.len() - 16].to_vec();
+                self.dcid = scid.clone();
+                self.spaces[0].tx = Some(PKeys::initial(&scid, false));
+                self.spaces[0].rx = Some(PKeys::initial(&scid, true));
+                // send the ClientHello again
+                let s = &mut self.spaces[0];
+                for (_, sent) in std::mem::take(&mut s.sent) { if sent.eliciting { self.in_flight = self.in_flight.saturating_sub(sent.size); } }
+                s.crypto_tx.lost.insert(0, s.crypto_tx.end());
+                return Ok(pkt.len());
+            }
+            level = match ty { 0 => Level::Initial, 2 => Level::Handshake, _ => return Ok(pkt.len()) };
+            if level == Level::Initial {
+                let _token = r.var_bytes()?;
+            }
+            let len = r.var()? as usize;
+            pn_off = r.p;
+            end = pn_off.checked_add(len).filter(|&e| e <= pkt.len()).ok_or_else(trunc)?;
+            long = true;
+            if level == Level::Initial && !self.server && !self.got_peer_cid {
+                self.dcid = scid;
+                self.got_peer_cid = true;
+            }
+        } else {
+            if pkt.len() < 1 + self.scid.len() || pkt[1..1 + self.scid.len()] != self.scid[..] { return Ok(pkt.len()); }
+            level = Level::App;
+            pn_off = 1 + self.scid.len();
+            end = pkt.len();
+            long = false;
+        }
+        let space = &self.spaces[level as usize];
+        let keys = match &space.rx { Some(k) => k.clone(), None => return Ok(end) };
+        if end < pn_off + 4 + 16 { return Ok(end); }
+        let mask = keys.mask(&pkt[pn_off + 4..pn_off + 20]);
+        let mut header = pkt[..pn_off + 4].to_vec();
+        header[0] ^= mask[0] & if long { 0x0f } else { 0x1f };
+        let pn_len = (header[0] & 3) as usize + 1;
+        header.truncate(pn_off + pn_len);
+        let mut trunc_pn = 0u64;
+        for i in 0..pn_len { header[pn_off + i] ^= mask[1 + i]; trunc_pn = (trunc_pn << 8) | header[pn_off + i] as u64; }
+        let pn = decode_pn(space.largest_rx, trunc_pn, 8 * pn_len as u32);
+        let body = &pkt[pn_off + pn_len..end];
+        let plain = if !long && ((header[0] >> 2) & 1 == 1) != self.key_phase {
+            // the peer updated its keys
+            let next = self.next_rx.clone().unwrap_or_else(|| keys.next());
+            match next.open(pn, &header, body) {
+                Some(p) => {
+                    self.key_phase = !self.key_phase;
+                    self.spaces[2].rx = Some(next.clone());
+                    self.next_rx = Some(next.next());
+                    if let Some(t) = &self.spaces[2].tx { self.spaces[2].tx = Some(t.next()); }
+                    p
+                }
+                None => return Ok(end),
+            }
+        } else {
+            match keys.open(pn, &header, body) { Some(p) => p, None => { if std::env::var("QDEBUG").is_ok() { eprintln!("{} drop {:?} pn {}", self.server, level, pn); } return Ok(end) } }
+        };
+        if header[0] & if long { 0x0c } else { 0x18 } != 0 { return Err("!a QUIC packet had reserved bits set".into()); }
+        self.last_rx = now();
+        if self.server && level == Level::Handshake && !self.validated {
+            self.validated = true;
+            self.discard(Level::Initial);
+        }
+        {
+            let s = &mut self.spaces[level as usize];
+            if s.rx_pns.contains(pn) { return Ok(end); }
+            s.rx_pns.insert(pn, pn + 1);
+            if s.rx_pns.0.len() > 64 { s.rx_pns.0.remove(0); }
+            s.largest_rx = Some(s.largest_rx.map_or(pn, |l| l.max(pn)));
+        }
+        if std::env::var("QDEBUG").is_ok() { eprintln!("{} got {:?} pn {} {} bytes first frame {:?}", self.server, level, pn, plain.len(), plain.first()); }
+        let eliciting = self.frames(level, &plain).map_err(|e| if e.starts_with('!') { e } else { format!("!{}", e) })?;
+        if eliciting { self.spaces[level as usize].ack_needed = true; }
+        Ok(end)
+    }
+
+    /// Process a packet's frames; returns whether any asks for an acknowledgement.
+    fn frames(&mut self, level: Level, b: &[u8]) -> R<bool> {
+        let mut r = Rd::new(b);
+        let mut eliciting = false;
+        while r.left() > 0 {
+            let ty = r.var()?;
+            if !matches!(ty, 0x00 | 0x02 | 0x03 | 0x1c | 0x1d) { eliciting = true; }
+            if level != Level::App && !matches!(ty, 0x00 | 0x01 | 0x02 | 0x03 | 0x06 | 0x1c | 0x1d) {
+                return Err("!a frame arrived in the wrong packet type".into());
+            }
+            match ty {
+                0x00 | 0x01 => {}
+                0x02 | 0x03 => {
+                    let largest = r.var()?;
+                    let delay = r.var()?;
+                    let count = r.var()?;
+                    let first = r.var()?;
+                    let mut ranges = vec![(largest.checked_sub(first).ok_or("!a bad ACK frame")?, largest + 1)];
+                    let mut lo = ranges[0].0;
+                    for _ in 0..count {
+                        let gap = r.var()?;
+                        let len = r.var()?;
+                        let hi = lo.checked_sub(gap + 2).ok_or("!a bad ACK frame")?;
+                        let l2 = hi.checked_sub(len).ok_or("!a bad ACK frame")?;
+                        ranges.push((l2, hi + 1));
+                        lo = l2;
+                    }
+                    if ty == 0x03 { r.var()?; r.var()?; r.var()?; }
+                    self.on_ack(level, largest, delay, &ranges)?;
+                }
+                0x04 => {
+                    let id = r.var()?;
+                    let err = r.var()?;
+                    let fin = r.var()?;
+                    if let Some(s) = self.stream_rx(id)? { s.reset = Some(err); let _ = s.recv.insert(fin, &[], true); }
+                }
+                0x05 => {
+                    let id = r.var()?;
+                    let err = r.var()?;
+                    if let Some(s) = self.streams.get_mut(&id) { s.stopped = Some(err); }
+                }
+                0x06 => {
+                    let off = r.var()?;
+                    let data = r.var_bytes()?;
+                    self.crypto(level, off, data)?;
+                }
+                0x07 => { r.var_bytes()?; }
+                0x08..=0x0f => {
+                    let id = r.var()?;
+                    let off = if ty & 4 != 0 { r.var()? } else { 0 };
+                    let data = if ty & 2 != 0 { r.var_bytes()? } else { let d = &r.b[r.p..]; r.p = r.b.len(); d };
+                    let fin = ty & 1 != 0;
+                    if off + data.len() as u64 >= 1 << 62 { return Err("!a stream grew too large".into()); }
+                    let before;
+                    {
+                        let s = match self.stream_rx(id)? { Some(s) => s, None => continue };
+                        if off + data.len() as u64 > s.max_recv { return Err("!the peer sent more than the stream allows (flow control)".into()); }
+                        before = s.recv.highest;
+                        if s.discard.is_some() {
+                            // we asked the peer to stop: count the data, don't keep it
+                            s.recv.highest = s.recv.highest.max(off + data.len() as u64);
+                            if fin { s.recv.fin = Some(off + data.len() as u64); s.recv.off = off + data.len() as u64; }
+                        } else {
+                            s.recv.insert(off, data, fin)?;
+                        }
+                    }
+                    let after = self.streams[&id].recv.highest;
+                    self.recv_data += after - before;
+                    if self.recv_data > self.max_recv_data { return Err("!the peer sent more than the connection allows (flow control)".into()); }
+                }
+                0x10 => { let m = r.var()?; if m > self.max_send_data { self.max_send_data = m; } }
+                0x11 => {
+                    let id = r.var()?;
+                    let m = r.var()?;
+                    if let Some(s) = self.streams.get_mut(&id) { if m > s.max_send { s.max_send = m; } }
+                }
+                0x12 => { let m = r.var()?; self.peer_bidi = self.peer_bidi.max(m); }
+                0x13 => { let m = r.var()?; self.peer_uni = self.peer_uni.max(m); }
+                0x14 => { r.var()?; }
+                0x15 => { r.var()?; r.var()?; }
+                0x16 | 0x17 => { r.var()?; }
+                0x18 => {
+                    r.var()?; r.var()?;
+                    let n = r.u8()? as usize;
+                    r.bytes(n)?;
+                    r.bytes(16)?;
+                }
+                0x19 => { r.var()?; }
+                0x1a => { let d = r.bytes(8)?.to_vec(); self.path_response = Some(d); }
+                0x1b => { r.bytes(8)?; }
+                0x1c | 0x1d => {
+                    let code = r.var()?;
+                    if ty == 0x1c { r.var()?; }
+                    let reason = String::from_utf8_lossy(r.var_bytes()?).into_owned();
+                    let what = if ty == 0x1c { "the connection was closed" } else { "the peer closed the connection" };
+                    if self.error.is_none() && !(ty == 0x1d && code == 0x100) {
+                        self.error = Some(if reason.is_empty() { format!("{} (error {:#x})", what, code) } else { format!("{}: {} (error {:#x})", what, reason, code) });
+                    }
+                    self.state = State::Closed;
+                    return Ok(false);
+                }
+                0x1e => {
+                    if self.server { return Err("!a client sent HANDSHAKE_DONE".into()); }
+                    self.confirmed = true;
+                    self.discard(Level::Handshake);
+                }
+                0x30 | 0x31 => { if ty == 0x31 { r.var_bytes()?; } else { r.p = r.b.len(); } }
+                _ => return Err(format!("!an unknown QUIC frame type {:#x}", ty)),
+            }
+        }
+        Ok(eliciting)
+    }
+
+    fn crypto(&mut self, level: Level, off: u64, data: &[u8]) -> R<()> {
+        let s = &mut self.spaces[level as usize];
+        if off + data.len() as u64 > s.crypto_rx.off + (1 << 16) { return Err("!too much TLS data at once".into()); }
+        s.crypto_rx.insert(off, data, false)?;
+        let bytes = s.crypto_rx.take();
+        if bytes.is_empty() { return Ok(()); }
+        let events = match &mut self.tls {
+            Tls::Client(c) => c.feed(level, &bytes),
+            Tls::Server(sv) => sv.feed(level, &bytes),
+        }.map_err(|e| format!("!{}", e))?;
+        for ev in events {
+            match ev {
+                TlsEvent::Send(l, m) => self.spaces[l as usize].crypto_tx.write(&m),
+                TlsEvent::Keys(l, suite, rx, tx) => {
+                    self.spaces[l as usize].rx = Some(PKeys::new(suite, &rx));
+                    self.spaces[l as usize].tx = Some(PKeys::new(suite, &tx));
+                    if l == Level::App {
+                        let pp = match &self.tls { Tls::Client(c) => c.peer_params.clone(), Tls::Server(s) => s.peer_params.clone() };
+                        if let Some(p) = pp { self.apply_peer_params(p)?; }
+                    }
+                }
+                TlsEvent::Done => {
+                    self.state = State::Open;
+                    match &self.tls {
+                        Tls::Client(c) => self.alpn = c.alpn.clone(),
+                        Tls::Server(s) => {
+                            self.alpn = s.alpn_chosen.clone();
+                            self.confirmed = true;
+                            self.send_hs_done = true;
+                            self.discard(Level::Handshake);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_peer_params(&mut self, p: Params) -> R<()> {
+        if !self.server {
+            if p.odcid.as_deref() != Some(&self.odcid[..]) { return Err("!the server's transport parameters don't match the connection".into()); }
+            if p.iscid.as_deref() != Some(&self.dcid[..]) { return Err("!the server's connection id doesn't match its parameters".into()); }
+            if self.retried && p.retry_scid.as_deref() != Some(&self.dcid[..]) { return Err("!the server's retry doesn't match its parameters".into()); }
+        } else if p.iscid.as_deref() != Some(&self.dcid[..]) {
+            return Err("!the client's connection id doesn't match its parameters".into());
+        }
+        self.max_send_data = p.max_data;
+        self.peer_bidi = p.max_bidi;
+        self.peer_uni = p.max_uni;
+        for (&id, s) in self.streams.iter_mut() {
+            if s.max_send == 0 { s.max_send = Self::send_limit(&p, self.server, id); }
+        }
+        self.peer = p;
+        Ok(())
+    }
+
+    fn send_limit(p: &Params, server: bool, id: u64) -> u64 {
+        let ours = (id & 1 == 1) == server;
+        if id & 2 != 0 { p.uni } else if ours { p.bidi_remote } else { p.bidi_local }
+    }
+
+    /// The stream a received frame is for (created when the peer opens it), or None if gone/ours-closed.
+    fn stream_rx(&mut self, id: u64) -> R<Option<&mut Stream>> {
+        let ours = (id & 1 == 1) == self.server;
+        if ours && id & 2 != 0 { return Err("!the peer sent data on a stream it can't write".into()); }
+        if !self.streams.contains_key(&id) {
+            if ours { return Ok(None); }
+            let n = id / 4 + 1;
+            let k = ((id >> 1) & 1) as usize;
+            let limit = if k == 0 { self.our_bidi } else { self.our_uni };
+            if n > limit { return Err("!the peer opened more streams than allowed".into()); }
+            while self.opened_by_peer[k] < n {
+                let sid = self.opened_by_peer[k] * 4 + (id & 3);
+                self.opened_by_peer[k] += 1;
+                let win = if k == 0 { self.ours.bidi_remote } else { self.ours.uni };
+                let max_send = if k == 0 { Self::send_limit(&self.peer, self.server, sid) } else { 0 };
+                self.streams.insert(sid, Stream { send: SendBuf::default(), recv: RecvBuf::default(), max_send, max_recv: win, window: win,
+                                                  send_msd: false, reset: None, stopped: None, discard: None, send_stop: false });
+                self.new_streams.push_back(sid);
+            }
+        }
+        Ok(self.streams.get_mut(&id))
+    }
+
+    fn on_ack(&mut self, level: Level, largest: u64, delay: u64, ranges: &[(u64, u64)]) -> R<()> {
+        let t = now();
+        let li = level as usize;
+        if largest >= self.spaces[li].next_pn { return Err("!the peer acknowledged a packet that was never sent".into()); }
+        let mut acked = Vec::new();
+        for &(s, e) in ranges {
+            let keys: Vec<u64> = self.spaces[li].sent.range(s..e).map(|(k, _)| *k).collect();
+            for k in keys { acked.push((k, self.spaces[li].sent.remove(&k).unwrap())); }
+        }
+        if acked.is_empty() { return Ok(()); }
+        let sp = &mut self.spaces[li];
+        sp.largest_acked = Some(sp.largest_acked.map_or(largest, |l| l.max(largest)));
+        if let Some((_, p)) = acked.iter().find(|(k, _)| *k == largest) {
+            if p.eliciting {
+                let latest = t.duration_since(p.time);
+                let mut ack_delay = Duration::from_micros(delay << self.peer.ack_exp.min(20));
+                if level != Level::App { ack_delay = Duration::ZERO; }
+                ack_delay = ack_delay.min(Duration::from_millis(self.peer.max_ack_delay));
+                self.rtt_sample(latest, ack_delay);
+            }
+        }
+        for (_, p) in acked {
+            if p.eliciting {
+                self.in_flight = self.in_flight.saturating_sub(p.size);
+                if self.recovery_start.map_or(true, |r| p.time > r) {
+                    if self.cwnd < self.ssthresh { self.cwnd += p.size; }
+                    else { self.cwnd += MAX_DATAGRAM * p.size / self.cwnd; }
+                }
+            }
+            for f in p.frames {
+                match f {
+                    Fr::Crypto(o, l) => self.spaces[li].crypto_tx.on_ack(o, l, false),
+                    Fr::Stream(id, o, l, fin) => if let Some(s) = self.streams.get_mut(&id) { s.send.on_ack(o, l, fin); },
+                    _ => {}
+                }
+            }
+        }
+        self.pto_count = 0;
+        self.detect_lost(level, t);
+        self.gc_streams();
+        Ok(())
+    }
+
+    fn rtt_sample(&mut self, latest: Duration, ack_delay: Duration) {
+        self.min_rtt = self.min_rtt.min(latest);
+        let adj = if latest >= self.min_rtt + ack_delay { latest - ack_delay } else { latest };
+        self.rtt = latest;
+        if !self.has_rtt {
+            self.has_rtt = true;
+            self.srtt = adj;
+            self.rttvar = adj / 2;
+        } else {
+            let diff = if self.srtt > adj { self.srtt - adj } else { adj - self.srtt };
+            self.rttvar = (self.rttvar * 3 + diff) / 4;
+            self.srtt = (self.srtt * 7 + adj) / 8;
+        }
+    }
+
+    fn detect_lost(&mut self, level: Level, t: Instant) {
+        let li = level as usize;
+        let largest = match self.spaces[li].largest_acked { Some(l) => l, None => return };
+        let delay = (self.rtt.max(self.srtt) * 9 / 8).max(Duration::from_millis(1));
+        let mut lost = Vec::new();
+        let mut loss_time: Option<Instant> = None;
+        for (&pn, p) in self.spaces[li].sent.range(..largest) {
+            if p.time + delay <= t || largest >= pn + 3 { lost.push(pn); }
+            else {
+                let lt = p.time + delay;
+                loss_time = Some(loss_time.map_or(lt, |x| x.min(lt)));
+            }
+        }
+        self.spaces[li].loss_time = loss_time;
+        let mut newest = None;
+        for pn in lost {
+            let p = self.spaces[li].sent.remove(&pn).unwrap();
+            if p.eliciting { self.in_flight = self.in_flight.saturating_sub(p.size); newest = Some(newest.map_or(p.time, |n: Instant| n.max(p.time))); }
+            self.requeue(level, p.frames);
+        }
+        if let Some(sent_time) = newest {
+            if self.recovery_start.map_or(true, |r| sent_time > r) {
+                self.recovery_start = Some(t);
+                self.cwnd = (self.cwnd / 2).max(2 * MAX_DATAGRAM);
+                self.ssthresh = self.cwnd;
+            }
+        }
+    }
+
+    fn requeue(&mut self, level: Level, frames: Vec<Fr>) {
+        for f in frames {
+            match f {
+                Fr::Crypto(o, l) => self.spaces[level as usize].crypto_tx.on_lost(o, l, false),
+                Fr::Stream(id, o, l, fin) => if let Some(s) = self.streams.get_mut(&id) { if s.reset.is_none() { s.send.on_lost(o, l, fin); } },
+                Fr::MaxData => self.send_md = true,
+                Fr::MaxStreamData(id) => if let Some(s) = self.streams.get_mut(&id) { s.send_msd = true; },
+                Fr::MaxStreams(uni) => self.send_max_streams[uni as usize] = true,
+                Fr::HandshakeDone => self.send_hs_done = true,
+                Fr::StopSending(id) => if let Some(s) = self.streams.get_mut(&id) { s.send_stop = true; },
+                Fr::Ping => {}
+            }
+        }
+    }
+
+    fn discard(&mut self, level: Level) {
+        let s = &mut self.spaces[level as usize];
+        if s.discarded { return; }
+        s.discarded = true;
+        for (_, p) in std::mem::take(&mut s.sent) { if p.eliciting { self.in_flight = self.in_flight.saturating_sub(p.size); } }
+        let s = &mut self.spaces[level as usize];
+        s.tx = None;
+        s.rx = None;
+        s.loss_time = None;
+        s.ack_needed = false;
+        s.crypto_tx = SendBuf::default();
+    }
+
+    /// Forget streams both sides have finished with (and let the peer open new ones).
+    fn gc_streams(&mut self) {
+        let server = self.server;
+        let done: Vec<u64> = self.streams.iter().filter(|&(&id, s)| {
+            let ours = (id & 1 == 1) == server;
+            let uni = id & 2 != 0;
+            // both directions over: everything we wrote (with its end) acknowledged, everything sent to us read
+            let send_done = (uni && !ours) || (s.send.fin && s.send.all_acked()) || s.stopped.is_some();
+            let recv_done = (uni && ours) || s.recv.finished() || s.reset.is_some() || (s.discard.is_some() && !s.send_stop);
+            send_done && recv_done
+        }).map(|(&id, _)| id).collect();
+        for id in done {
+            let s = self.streams.remove(&id).unwrap();
+            let ours = (id & 1 == 1) == server;
+            if !ours {
+                let k = ((id >> 1) & 1) as usize;
+                if k == 0 { self.our_bidi += 1; } else { self.our_uni += 1; }
+                self.send_max_streams[k] = true;
+                let _ = s;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the application's side
+
+    /// Open a stream: bidirectional, or unidirectional when `uni`.
+    pub fn open(&mut self, uni: bool) -> R<u64> {
+        let (n, limit) = if uni { (self.next_uni, self.peer_uni) } else { (self.next_bidi, self.peer_bidi) };
+        if n >= limit { return Err("the peer doesn't allow more streams yet".into()); }
+        let id = n * 4 + if uni { 2 } else { 0 } + self.server as u64;
+        if uni { self.next_uni += 1 } else { self.next_bidi += 1 }
+        let win = if uni { 0 } else { self.ours.bidi_local };
+        self.streams.insert(id, Stream { send: SendBuf::default(), recv: RecvBuf::default(), max_send: Self::send_limit(&self.peer, self.server, id),
+                                         max_recv: win, window: win, send_msd: false, reset: None, stopped: None, discard: None, send_stop: false });
+        Ok(id)
+    }
+
+    pub fn write(&mut self, id: u64, data: &[u8], fin: bool) {
+        if let Some(s) = self.streams.get_mut(&id) {
+            if s.send.fin { return; }
+            s.send.write(data);
+            if fin { s.send.fin = true; }
+        }
+    }
+
+    /// Data that arrived in order on a stream, and whether the stream has ended.
+    pub fn read(&mut self, id: u64) -> (Vec<u8>, bool) {
+        let s = match self.streams.get_mut(&id) {
+            Some(s) => s,
+            None => {
+                // a stream the peer hasn't opened yet, or one that is finished and forgotten
+                let ours = (id & 1 == 1) == self.server;
+                let uni = id & 2 != 0;
+                let opened = if ours { if uni { self.next_uni } else { self.next_bidi } } else { self.opened_by_peer[uni as usize] };
+                return (vec![], id / 4 < opened);
+            }
+        };
+        let data = s.recv.take();
+        self.read_data += data.len() as u64;
+        if s.recv.off + s.window / 2 > s.max_recv && s.recv.fin.is_none() {
+            s.max_recv = s.recv.off + s.window;
+            s.send_msd = true;
+        }
+        let fin = s.recv.finished() || s.reset.is_some();
+        if self.read_data + self.ours.max_data / 2 > self.max_recv_data {
+            self.max_recv_data = self.read_data + self.ours.max_data;
+            self.send_md = true;
+        }
+        if fin { self.gc_streams(); }
+        (data, fin)
+    }
+
+    /// Ask the peer to stop sending on a stream (the rest of what it sends is dropped).
+    pub fn stop_sending(&mut self, id: u64, code: u64) {
+        if let Some(s) = self.streams.get_mut(&id) {
+            if s.discard.is_none() && !s.recv.finished() {
+                s.discard = Some(code);
+                s.send_stop = true;
+                s.recv.chunks.clear();
+                s.recv.off = s.recv.highest;
+            }
+        }
+    }
+
+    pub fn stream_error(&self, id: u64) -> Option<u64> { self.streams.get(&id).and_then(|s| s.reset) }
+
+    /// Close the connection (an application error code when `app`).
+    pub fn close(&mut self, code: u64, reason: &str, app: bool) {
+        if matches!(self.state, State::Closing | State::Closed) { return; }
+        let mut f = Vec::new();
+        put_var(&mut f, if app { 0x1d } else { 0x1c });
+        put_var(&mut f, code);
+        if !app { put_var(&mut f, 0); }
+        put_var(&mut f, reason.len() as u64);
+        f.extend_from_slice(reason.as_bytes());
+        self.close_frame = Some(f);
+        self.state = State::Closing;
+        self.closing_until = Some(now() + self.pto() * 3);
+    }
+
+    fn fail(&mut self, code: u64, msg: &str) {
+        if self.error.is_none() { self.error = Some(msg.to_string()); }
+        self.close(code, msg, false);
+    }
+
+    // ------------------------------------------------------------ timers
+
+    fn pto(&self) -> Duration {
+        let base = self.srtt + (self.rttvar * 4).max(Duration::from_millis(1));
+        base * (1u32 << self.pto_count.min(8))
+    }
+
+    /// When `on_timeout` should run next.
+    pub fn timeout(&self) -> Option<Instant> {
+        match self.state {
+            State::Closed => return None,
+            State::Closing => return self.closing_until,
+            _ => {}
+        }
+        let idle = Duration::from_millis(if self.peer.idle_ms > 0 { self.peer.idle_ms.min(self.ours.idle_ms) } else { self.ours.idle_ms });
+        let mut t = self.last_rx + idle;
+        for s in &self.spaces {
+            if let Some(lt) = s.loss_time { t = t.min(lt); }
+        }
+        if let Some(pt) = self.pto_time() { t = t.min(pt); }
+        Some(t)
+    }
+
+    fn pto_time(&self) -> Option<Instant> {
+        let mut best: Option<Instant> = None;
+        for (i, s) in self.spaces.iter().enumerate() {
+            if s.discarded || s.tx.is_none() { continue; }
+            let has = s.sent.values().any(|p| p.eliciting);
+            let waiting = !self.server && self.state == State::Handshake && i < 2;
+            if !has && !waiting { continue; }
+            if i == 2 && !self.confirmed { continue; }
+            let from = s.last_eliciting.unwrap_or(self.last_rx);
+            let mut d = self.pto();
+            if i == 2 { d += Duration::from_millis(self.peer.max_ack_delay) * (1u32 << self.pto_count.min(8)); }
+            let at = from + d;
+            best = Some(best.map_or(at, |b| b.min(at)));
+        }
+        best
+    }
+
+    pub fn on_timeout(&mut self) {
+        let t = now();
+        match self.state {
+            State::Closed => return,
+            State::Closing => { if self.closing_until.map_or(true, |c| t >= c) { self.state = State::Closed; } return; }
+            _ => {}
+        }
+        let idle = Duration::from_millis(if self.peer.idle_ms > 0 { self.peer.idle_ms.min(self.ours.idle_ms) } else { self.ours.idle_ms });
+        if t >= self.last_rx + idle {
+            if self.error.is_none() { self.error = Some("the QUIC connection timed out (no answer from the peer)".into()); }
+            self.state = State::Closed;
+            return;
+        }
+        for l in [Level::Initial, Level::Handshake, Level::App] {
+            if self.spaces[l as usize].loss_time.map_or(false, |lt| t >= lt) { self.detect_lost(l, t); return; }
+        }
+        if self.pto_time().map_or(false, |p| t >= p) {
+            self.pto_count += 1;
+            for l in [Level::Initial, Level::Handshake, Level::App] {
+                let s = &mut self.spaces[l as usize];
+                if s.discarded || s.tx.is_none() { continue; }
+                // send the unacknowledged data again (or a PING)
+                let frames: Vec<Fr> = s.sent.values().filter(|p| p.eliciting).flat_map(|p| p.frames.clone()).collect();
+                s.probe = true;
+                self.requeue(l, frames);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ sending
+
+    /// The next datagram to send, if any.
+    pub fn poll_send(&mut self) -> Option<Vec<u8>> {
+        if self.state == State::Closed { return None; }
+        let t = now();
+        let mut budget = MAX_DATAGRAM;
+        if self.server && !self.validated {
+            let allowed = (self.rx_bytes * 3).saturating_sub(self.tx_bytes);
+            if allowed < budget { if allowed < 100 { return None; } budget = allowed; }
+        }
+        if self.state == State::Closing {
+            if self.close_sent { return None; }
+            self.close_sent = true;
+            let f = self.close_frame.clone().unwrap_or_default();
+            let mut d = Vec::new();
+            for l in [Level::Initial, Level::Handshake, Level::App] {
+                if self.spaces[l as usize].tx.is_none() { continue; }
+                if l == Level::App && self.state != State::Closing { continue; }
+                let mut frame = f.clone();
+                if l != Level::App && frame[0] == 0x1d {
+                    // an application close in a handshake packet becomes a plain transport close
+                    frame = vec![0x1c, 0, 0, 0];
+                }
+                if let Some(pk) = self.build(l, frame, vec![], false, budget.saturating_sub(d.len())) { d.extend_from_slice(&pk.0); }
+            }
+            return if d.is_empty() { None } else { self.tx_bytes += d.len(); Some(d) };
+        }
+        let mut parts: Vec<(Level, Vec<u8>, Vec<Fr>, bool)> = Vec::new();
+        let mut used = 0usize;
+        let mut need_pad = false;
+        for l in [Level::Initial, Level::Handshake, Level::App] {
+            let li = l as usize;
+            if self.spaces[li].tx.is_none() { continue; }
+            let room = budget.saturating_sub(used).saturating_sub(self.overhead(l));
+            if room < 30 { break; }
+            let (payload, frames, eliciting) = self.frames_for(l, room, t);
+            if payload.is_empty() { continue; }
+            if l == Level::Initial && eliciting { need_pad = true; }
+            used += payload.len() + self.overhead(l);
+            parts.push((l, payload, frames, eliciting));
+        }
+        if parts.is_empty() { return None; }
+        if need_pad && (!self.server || budget >= MAX_DATAGRAM) {
+            let total: usize = parts.iter().map(|p| p.1.len() + self.overhead(p.0)).sum();
+            if total < MAX_DATAGRAM {
+                let last = parts.last_mut().unwrap();
+                last.1.extend(std::iter::repeat(0u8).take(MAX_DATAGRAM - total));
+            }
+        }
+        let mut d = Vec::new();
+        for (l, payload, frames, eliciting) in parts {
+            if let Some((pk, pn)) = self.build(l, payload, frames.clone(), eliciting, usize::MAX) {
+                let size = pk.len();
+                d.extend_from_slice(&pk);
+                let s = &mut self.spaces[l as usize];
+                if eliciting {
+                    s.last_eliciting = Some(t);
+                    self.in_flight += size;
+                }
+                self.spaces[l as usize].sent.insert(pn, Sent { time: t, size, eliciting, frames });
+            }
+        }
+        // the client stops using Initial keys once it sends a Handshake packet
+        if !self.server && self.spaces[1].tx.is_some() && self.spaces[1].next_pn > 0 { self.discard(Level::Initial); }
+        self.tx_bytes += d.len();
+        Some(d)
+    }
+
+    fn overhead(&self, l: Level) -> usize {
+        match l {
+            Level::App => 1 + self.dcid.len() + 4 + 16,
+            Level::Handshake => 1 + 4 + 1 + self.dcid.len() + 1 + self.scid.len() + 2 + 4 + 16,
+            Level::Initial => 1 + 4 + 1 + self.dcid.len() + 1 + self.scid.len() + var_len(self.token.len() as u64) + self.token.len() + 2 + 4 + 16,
+        }
+    }
+
+    /// The frames for one packet at a level, at most `room` bytes.
+    fn frames_for(&mut self, l: Level, room: usize, t: Instant) -> (Vec<u8>, Vec<Fr>, bool) {
+        let li = l as usize;
+        let mut b = Vec::new();
+        let mut frames = Vec::new();
+        let mut eliciting = false;
+        let cc_ok = self.in_flight + MAX_DATAGRAM <= self.cwnd || self.spaces[li].probe;
+        let ack_exp = self.ours.ack_exp;
+        let s = &mut self.spaces[li];
+        if (s.ack_needed || (s.probe && s.largest_rx.is_some())) && !s.rx_pns.0.is_empty() {
+            let ack = ack_frame(&s.rx_pns, s.largest_rx.unwrap_or(0), ack_exp);
+            if ack.len() <= room { b.extend_from_slice(&ack); s.ack_needed = false; }
+        }
+        if cc_ok {
+            // TLS data
+            while b.len() + 20 < room {
+                let max = room - b.len() - 16;
+                match s.crypto_tx.next(max, u64::MAX) {
+                    Some((off, data, _)) => {
+                        put_var(&mut b, 0x06);
+                        put_var(&mut b, off);
+                        put_var(&mut b, data.len() as u64);
+                        b.extend_from_slice(&data);
+                        frames.push(Fr::Crypto(off, data.len() as u64));
+                        eliciting = true;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if l == Level::App && cc_ok && self.state == State::Open {
+            if self.send_hs_done && b.len() < room { b.push(0x1e); frames.push(Fr::HandshakeDone); self.send_hs_done = false; eliciting = true; }
+            if let Some(d) = self.path_response.take() { b.push(0x1b); b.extend_from_slice(&d); eliciting = true; }
+            if self.send_md && b.len() + 10 < room {
+                put_var(&mut b, 0x10);
+                put_var(&mut b, self.max_recv_data);
+                frames.push(Fr::MaxData);
+                self.send_md = false;
+                eliciting = true;
+            }
+            for k in 0..2 {
+                if self.send_max_streams[k] && b.len() + 10 < room {
+                    put_var(&mut b, 0x12 + k as u64);
+                    put_var(&mut b, if k == 0 { self.our_bidi } else { self.our_uni });
+                    frames.push(Fr::MaxStreams(k == 1));
+                    self.send_max_streams[k] = false;
+                    eliciting = true;
+                }
+            }
+            let ids: Vec<u64> = self.streams.iter().filter(|(_, s)| s.send_msd).map(|(&id, _)| id).collect();
+            for id in ids {
+                if b.len() + 20 >= room { break; }
+                let s = self.streams.get_mut(&id).unwrap();
+                put_var(&mut b, 0x11);
+                put_var(&mut b, id);
+                put_var(&mut b, s.max_recv);
+                s.send_msd = false;
+                frames.push(Fr::MaxStreamData(id));
+                eliciting = true;
+            }
+            let ids: Vec<u64> = self.streams.iter().filter(|(_, s)| s.send_stop).map(|(&id, _)| id).collect();
+            for id in ids {
+                if b.len() + 20 >= room { break; }
+                let s = self.streams.get_mut(&id).unwrap();
+                put_var(&mut b, 0x05);
+                put_var(&mut b, id);
+                put_var(&mut b, s.discard.unwrap_or(0));
+                s.send_stop = false;
+                frames.push(Fr::StopSending(id));
+                eliciting = true;
+            }
+            // stream data, round robin from where the last packet stopped
+            let ids: Vec<u64> = self.streams.iter().filter(|(_, s)| s.send.has_data() && s.stopped.is_none()).map(|(&id, _)| id).collect();
+            let start = ids.iter().position(|&id| id > self.rr).unwrap_or(0);
+            for &id in ids[start..].iter().chain(ids[..start].iter()) {
+                if b.len() + 30 >= room { break; }
+                let conn_left = self.max_send_data.saturating_sub(self.sent_data);
+                let s = self.streams.get_mut(&id).unwrap();
+                let header = 1 + var_len(id) + 8 + 2;
+                let max = room - b.len() - header;
+                let limit = s.max_send.min(s.send.sent + conn_left);
+                let before = s.send.sent;
+                if let Some((off, data, fin)) = s.send.next(max, limit) {
+                    self.sent_data += s.send.sent - before;
+                    put_var(&mut b, 0x08 | 0x04 | 0x02 | fin as u64);
+                    put_var(&mut b, id);
+                    put_var(&mut b, off);
+                    put_var(&mut b, data.len() as u64);
+                    b.extend_from_slice(&data);
+                    frames.push(Fr::Stream(id, off, data.len() as u64, fin));
+                    eliciting = true;
+                    self.rr = id;
+                }
+            }
+        }
+        let s = &mut self.spaces[li];
+        if s.probe && !eliciting && b.len() < room {
+            b.push(0x01);
+            frames.push(Fr::Ping);
+            eliciting = true;
+        }
+        if eliciting { s.probe = false; }
+        let _ = t;
+        // a packet needs 4 bytes after the packet number for the header protection sample
+        if !b.is_empty() && b.len() < 4 { b.resize(4, 0); }
+        (b, frames, eliciting)
+    }
+
+    /// Protect one packet. Returns (bytes, packet number).
+    fn build(&mut self, l: Level, mut payload: Vec<u8>, _frames: Vec<Fr>, _eliciting: bool, room: usize) -> Option<(Vec<u8>, u64)> {
+        let li = l as usize;
+        let keys = self.spaces[li].tx.clone()?;
+        if payload.len() < 4 { payload.resize(4, 0); }
+        let pn = self.spaces[li].next_pn;
+        self.spaces[li].next_pn += 1;
+        let mut h = Vec::new();
+        let pn_len = 4usize;
+        if l == Level::App {
+            h.push(0x40 | ((self.key_phase as u8) << 2) | (pn_len as u8 - 1));
+            h.extend_from_slice(&self.dcid);
+        } else {
+            h.push(0xc0 | (if l == Level::Initial { 0 } else { 2 } << 4) | (pn_len as u8 - 1));
+            h.extend_from_slice(&1u32.to_be_bytes());
+            h.push(self.dcid.len() as u8);
+            h.extend_from_slice(&self.dcid);
+            h.push(self.scid.len() as u8);
+            h.extend_from_slice(&self.scid);
+            if l == Level::Initial {
+                put_var(&mut h, self.token.len() as u64);
+                h.extend_from_slice(&self.token);
+            }
+            let len = pn_len + payload.len() + 16;
+            h.extend_from_slice(&(len as u16 | 0x4000).to_be_bytes());
+        }
+        let pn_off = h.len();
+        h.extend_from_slice(&(pn as u32).to_be_bytes());
+        let sealed = keys.seal(pn, &h, &payload);
+        let mut pkt = h;
+        pkt.extend_from_slice(&sealed);
+        if pkt.len() > room { return None; }
+        let mask = keys.mask(&pkt[pn_off + 4..pn_off + 20]);
+        pkt[0] ^= mask[0] & if l == Level::App { 0x1f } else { 0x0f };
+        for i in 0..pn_len { pkt[pn_off + i] ^= mask[1 + i]; }
+        Some((pkt, pn))
+    }
+}
+
+#[cfg(test)]
+impl Conn {
+    /// For the fuzz tests: frames as if they arrived in a 1-RTT packet.
+    pub fn fuzz_frames(&mut self, b: &[u8]) { let _ = self.frames(Level::App, b); let _ = self.poll_send(); }
+    /// For the fuzz tests: TLS handshake bytes at a level (0, 1, 2).
+    pub fn fuzz_crypto(&mut self, level: u8, b: &[u8]) {
+        let l = [Level::Initial, Level::Handshake, Level::App][level as usize % 3];
+        let _ = self.crypto(l, 0, b);
+    }
+    /// The TLS bytes queued at a level.
+    pub fn queued_crypto(&self, level: usize) -> Vec<u8> { let c = &self.spaces[level].crypto_tx; c.slice(c.base, c.end()) }
+    pub fn mark_open(&mut self) { self.state = State::Open; self.confirmed = true; self.peer.max_bidi = 100; self.peer_bidi = 100; self.max_send_data = 1 << 20; }
+}
+
+fn ack_frame(rx: &Ranges, largest: u64, _exp: u64) -> Vec<u8> {
+    let mut f = Vec::new();
+    let ranges: Vec<&(u64, u64)> = rx.0.iter().rev().take(32).collect();
+    put_var(&mut f, 0x02);
+    put_var(&mut f, largest);
+    put_var(&mut f, 0);
+    put_var(&mut f, ranges.len() as u64 - 1);
+    let (s0, e0) = *ranges[0];
+    put_var(&mut f, e0 - 1 - s0);
+    let mut lo = s0;
+    for &&(s, e) in &ranges[1..] {
+        put_var(&mut f, lo - e - 1);
+        put_var(&mut f, e - 1 - s);
+        lo = s;
+    }
+    f
+}
+
+/// The destination connection id of a datagram's first packet (for routing on a server), and
+/// whether it is a client's Initial packet that may start a connection.
+pub fn route(dgram: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>, bool)> {
+    let first = *dgram.first()?;
+    if first & 0x80 != 0 {
+        let mut r = Rd::new(dgram);
+        r.u8().ok()?;
+        let version = u32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
+        let dl = r.u8().ok()? as usize;
+        let dcid = r.bytes(dl).ok()?.to_vec();
+        let sl = r.u8().ok()? as usize;
+        let scid = r.bytes(sl).ok()?.to_vec();
+        let initial = version == 1 && (first >> 4) & 3 == 0;
+        Some((dcid, Some(scid), initial))
+    } else {
+        Some((dgram.get(1..1 + CID_LEN)?.to_vec(), None, false))
+    }
+}
+
+/// A Version Negotiation packet for a client that spoke an unknown version.
+pub fn version_negotiation(dgram: &[u8]) -> Option<Vec<u8>> {
+    let (dcid, scid, _) = route(dgram)?;
+    let version = u32::from_be_bytes(dgram.get(1..5)?.try_into().ok()?);
+    if version == 1 || version == 0 || dgram.len() < MAX_DATAGRAM { return None; }
+    let scid = scid?;
+    let mut v = vec![0x80 | (random_bytes(1)[0] & 0x7f)];
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.push(scid.len() as u8);
+    v.extend_from_slice(&scid);
+    v.push(dcid.len() as u8);
+    v.extend_from_slice(&dcid);
+    v.extend_from_slice(&1u32.to_be_bytes());
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varints() {
+        for x in [0u64, 63, 64, 16383, 16384, (1 << 30) - 1, 1 << 30, (1 << 62) - 1] {
+            let mut v = Vec::new();
+            put_var(&mut v, x);
+            assert_eq!(v.len(), var_len(x));
+            assert_eq!(Rd::new(&v).var().unwrap(), x);
+        }
+        // RFC 9000 A.1 examples
+        assert_eq!(Rd::new(&[0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c]).var().unwrap(), 151288809941952652);
+        assert_eq!(Rd::new(&[0x9d, 0x7f, 0x3e, 0x7d]).var().unwrap(), 494878333);
+        assert_eq!(Rd::new(&[0x7b, 0xbd]).var().unwrap(), 15293);
+    }
+
+    #[test]
+    fn packet_numbers() {
+        // RFC 9000 A.3
+        assert_eq!(decode_pn(Some(0xa82f30ea), 0x9b32, 16), 0xa82f9b32);
+    }
+
+    #[test]
+    fn initial_keys_rfc9001() {
+        // RFC 9001 A.1: client initial keys for DCID 8394c8f03e515708
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let k = PKeys::initial(&dcid, false);
+        assert_eq!(k.iv, [0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c]);
+        // A.2: header protection sample d1b1c98dd7689fb8ec11d242b123dc9b -> mask 437b9aec36
+        let sample = [0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8, 0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23, 0xdc, 0x9b];
+        assert_eq!(k.mask(&sample), [0x43, 0x7b, 0x9a, 0xec, 0x36]);
+        let s = PKeys::initial(&dcid, true);
+        assert_eq!(s.iv, [0x0a, 0xc1, 0x49, 0x3c, 0xa1, 0x90, 0x58, 0x53, 0xb0, 0xbb, 0xa0, 0x3e]);
+    }
+
+    #[test]
+    fn chacha_header_protection_rfc9001() {
+        // RFC 9001 A.5
+        let secret = [0x9a, 0xc3, 0x12, 0xa7, 0xf8, 0x77, 0x46, 0x8e, 0xbe, 0x69, 0x42, 0x27, 0x48, 0xad, 0x00, 0xa1,
+                      0x54, 0x43, 0xf1, 0x82, 0x03, 0xa0, 0x7d, 0x60, 0x60, 0xf6, 0x88, 0xf3, 0x0f, 0x21, 0x63, 0x2b];
+        let k = PKeys::new(Suite::Chacha, &secret);
+        assert_eq!(k.iv, [0xe0, 0x45, 0x9b, 0x34, 0x74, 0xbd, 0xd0, 0xe4, 0x4a, 0x41, 0xc1, 0x44]);
+        let sample = [0x5e, 0x5c, 0xd5, 0x5c, 0x41, 0xf6, 0x90, 0x80, 0x57, 0x5d, 0x79, 0x99, 0xc2, 0x5a, 0x5b, 0xfb];
+        assert_eq!(k.mask(&sample), [0xae, 0xfe, 0xfe, 0x7d, 0x03]);
+        let sealed = k.seal(654360564, &[0x42, 0x00, 0xbf, 0xf4], &[0x01]);
+        assert_eq!(sealed, [0x65, 0x5e, 0x5c, 0xd5, 0x5c, 0x41, 0xf6, 0x90, 0x80, 0x57, 0x5d, 0x79, 0x99, 0xc2, 0x5a, 0x5b, 0xfb]);
+        // key update
+        let next = k.next();
+        assert_eq!(next.secret, vec![0x12, 0x23, 0x50, 0x47, 0x55, 0x03, 0x6d, 0x55, 0x63, 0x42, 0xee, 0x93, 0x61, 0xd2, 0x53, 0x42,
+                                     0x1a, 0x82, 0x6c, 0x9e, 0xcd, 0xf3, 0xc7, 0x14, 0x86, 0x84, 0xb3, 0x6b, 0x71, 0x48, 0x81, 0xf9]);
+    }
+
+    #[test]
+    fn retry_integrity_rfc9001() {
+        // RFC 9001 A.4
+        let odcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let pkt = [0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x74, 0x6f, 0x6b, 0x65, 0x6e];
+        assert_eq!(retry_tag(&odcid, &pkt), [0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d, 0x82, 0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba]);
+    }
+
+    #[test]
+    fn ranges_merge() {
+        let mut r = Ranges::default();
+        r.insert(5, 7);
+        r.insert(1, 2);
+        r.insert(2, 5);
+        assert_eq!(r.0, vec![(1, 7)]);
+        r.insert(10, 12);
+        assert!(r.contains(11) && !r.contains(8));
+        assert_eq!(r.contiguous_from(1), 7);
+    }
+
+    #[test]
+    fn send_buffer_retransmits() {
+        let mut s = SendBuf::default();
+        s.write(b"hello world");
+        s.fin = true;
+        let (o, d, f) = s.next(5, u64::MAX).unwrap();
+        assert_eq!((o, &d[..], f), (0, &b"hello"[..], false));
+        let (o2, d2, f2) = s.next(100, u64::MAX).unwrap();
+        assert_eq!((o2, &d2[..], f2), (5, &b" world"[..], true));
+        s.on_lost(0, 5, false);
+        let (o3, d3, _) = s.next(100, u64::MAX).unwrap();
+        assert_eq!((o3, &d3[..]), (0, &b"hello"[..]));
+        s.on_ack(0, 5, false);
+        s.on_ack(5, 6, true);
+        assert!(s.all_acked());
+    }
+
+    fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
+
+    fn pair(key: &str, cert: &str) -> (Conn, Conn) {
+        let id = std::sync::Arc::new(ServerIdentity::from_pem(cert, key).unwrap());
+        let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
+        let mut c = Conn::client("localhost", opts, accept_any);
+        let d = c.poll_send().unwrap();
+        assert!(d.len() >= MAX_DATAGRAM);
+        let (dcid, scid, init) = route(&d).unwrap();
+        assert!(init);
+        let mut s = Conn::server(&dcid, &scid.unwrap(), id, vec!["h3".into()]);
+        s.recv(&d);
+        (c, s)
+    }
+
+    /// Move datagrams both ways (dropping some when `drop` says so) until `done` or a time limit.
+    fn pump(c: &mut Conn, s: &mut Conn, mut drop: impl FnMut(usize) -> bool, done: impl Fn(&mut Conn, &mut Conn) -> bool) {
+        let start = Instant::now();
+        let mut n = 0;
+        while !done(c, s) {
+            if start.elapsed() > Duration::from_secs(5) {
+                eprintln!("client: flight {} cwnd {} sent_data {} max_send_data {} streams {:?}", c.in_flight, c.cwnd, c.sent_data, c.max_send_data,
+                          c.streams.iter().map(|(id, st)| (*id, st.send.sent, st.send.end(), st.max_send, st.send.fin, st.send.fin_sent)).collect::<Vec<_>>());
+                eprintln!("server: flight {} streams {:?} confirmed {} sent {:?}", s.in_flight, s.streams.iter().map(|(id, st)| (*id, st.recv.off, st.recv.fin, st.recv.highest)).collect::<Vec<_>>(), s.confirmed,
+                          s.spaces.iter().map(|x| (x.tx.is_some(), x.sent.len(), x.next_pn)).collect::<Vec<_>>());
+                eprintln!("client spaces {:?}", c.spaces.iter().map(|x| (x.tx.is_some(), x.sent.len(), x.next_pn, x.rx_pns.0.clone())).collect::<Vec<_>>());
+                panic!("timed out: {:?} {:?} {:?} {:?}", c.state, s.state, c.error, s.error);
+            }
+            let mut moved = false;
+            while let Some(d) = c.poll_send() { n += 1; moved = true; if !drop(n) { s.recv(&d); } }
+            while let Some(d) = s.poll_send() { n += 1; moved = true; if !drop(n) { c.recv(&d); } }
+            if !moved {
+                let t = [c.timeout(), s.timeout()].into_iter().flatten().min().unwrap();
+                let now = Instant::now();
+                if t > now { std::thread::sleep((t - now).min(Duration::from_millis(50))); }
+                if c.timeout().map_or(false, |x| x <= Instant::now()) { c.on_timeout(); }
+                if s.timeout().map_or(false, |x| x <= Instant::now()) { s.on_timeout(); }
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_ec_and_rsa() {
+        for (k, c) in [(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem")),
+                       (include_str!("../testdata/quic_rsa_key.pem"), include_str!("../testdata/quic_rsa_cert.pem"))] {
+            let (mut cl, mut sv) = pair(k, c);
+            echo(&mut cl, &mut sv, 3000, |_| false);
+        }
+    }
+
+    #[test]
+    fn loopback_with_loss() {
+        let (mut cl, mut sv) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        echo(&mut cl, &mut sv, 300_000, |n| n % 4 == 2);
+    }
+
+    /// The client sends `size` bytes; the server sends them back reversed.
+    fn echo(c: &mut Conn, s: &mut Conn, size: usize, drop: impl FnMut(usize) -> bool + Clone) {
+        pump(c, s, drop.clone(), |c, s| c.is_open() && s.is_open() && c.confirmed);
+        assert_eq!(c.alpn.as_deref(), Some("h3"));
+        assert_eq!(s.alpn.as_deref(), Some("h3"));
+        let id = c.open(false).unwrap();
+        let req: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+        c.write(id, &req, true);
+        let got = std::cell::RefCell::new(Vec::new());
+        pump(c, s, drop.clone(), |_, s| {
+            let (d, f) = s.read(id);
+            got.borrow_mut().extend_from_slice(&d);
+            f
+        });
+        assert_eq!(got.borrow().len(), req.len());
+        assert!(*got.borrow() == req);
+        let mut back = req.clone();
+        back.reverse();
+        s.write(id, &back, true);
+        let got2 = std::cell::RefCell::new(Vec::new());
+        pump(c, s, drop.clone(), |c, _| {
+            let (d, f) = c.read(id);
+            got2.borrow_mut().extend_from_slice(&d);
+            f
+        });
+        assert_eq!(got2.borrow().len(), back.len());
+        assert!(*got2.borrow() == back);
+        c.close(0x100, "", true);
+        pump(c, s, |_| false, |c, s| c.is_closed() || (c.state == State::Closing && s.is_closed()));
+        assert!(s.error.is_none(), "{:?}", s.error);
+    }
+}
+

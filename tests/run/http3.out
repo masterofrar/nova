@@ -1,0 +1,6 @@
+untrusted refused: true
+HTTP/3 200 hi 3
+HTTP/3 200 200000
+HTTP/3 404
+HTTP/2 alt-svc true
+stopped: true

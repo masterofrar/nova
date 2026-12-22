@@ -22,14 +22,20 @@ fn use_tls13() -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn verify13(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> { apple::verify_chain(chain, host, opts) }
-
-#[cfg(not(target_os = "macos"))]
-fn verify13(_chain: &[Vec<u8>], _host: &str, _opts: &ClientOptions) -> Result<(), String> {
-    Err("NOVA_TLS13=1 is for testing: outside macOS this client can't check certificates, so only \
-         acceptInvalidCertificates connections work with it".into())
+/// Check a server's certificate chain (leaf first) for a host name with the system's trust store
+/// (plus any extra roots): SecTrust on macOS, CertGetCertificateChain on Windows, OpenSSL elsewhere.
+/// Nova's own TLS 1.3 (macOS, HTTP/3) uses it.
+pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
+    if chain.is_empty() { return Err("the server sent no certificate".into()); }
+    #[cfg(target_os = "macos")]
+    { apple::verify_chain(chain, host, opts) }
+    #[cfg(windows)]
+    { schannel::verify_chain(chain, host, opts) }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    { openssl::verify_chain(chain, host, opts) }
 }
+
+fn verify13(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> { verify_chain(chain, host, opts) }
 
 pub trait Engine: Send {
     fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String>;   // Done(0): the peer closed
@@ -313,6 +319,64 @@ pub mod openssl {
         ERR_get_error: fn() -> c_ulong;
         ERR_error_string_n: fn(c_ulong, *mut c_char, usize) -> ();
         ERR_clear_error: fn() -> ();
+        d2i_X509: fn(P, *mut *const u8, c_long) -> P;
+        X509_STORE_new: fn() -> P;
+        X509_STORE_free: fn(P) -> ();
+        X509_STORE_set_default_paths: fn(P) -> c_int;
+        X509_STORE_CTX_new: fn() -> P;
+        X509_STORE_CTX_free: fn(P) -> ();
+        X509_STORE_CTX_init: fn(P, P, P, P) -> c_int;
+        X509_STORE_CTX_get0_param: fn(P) -> P;
+        X509_STORE_CTX_set_purpose: fn(P, c_int) -> c_int;
+        X509_STORE_CTX_get_error: fn(P) -> c_int;
+        X509_VERIFY_PARAM_set1_host: fn(P, *const c_char, usize) -> c_int;
+        X509_verify_cert: fn(P) -> c_int;
+        OPENSSL_sk_new_null: fn() -> P;
+        OPENSSL_sk_push: fn(P, P) -> c_int;
+    }
+
+    fn d2i(a: &Api, der: &[u8]) -> P {
+        let mut p = der.as_ptr();
+        unsafe { (a.d2i_X509)(std::ptr::null_mut(), &mut p, der.len() as c_long) }
+    }
+
+    /// Check a certificate chain (leaf first, DER) for a host with OpenSSL's verifier.
+    #[allow(dead_code)]
+    pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
+        let a = api()?;
+        unsafe {
+            let store = (a.X509_STORE_new)();
+            if !opts.only_these_roots { (a.X509_STORE_set_default_paths)(store); }
+            for pem in &opts.roots_pem {
+                for der in pem_blocks(pem, "CERTIFICATE") {
+                    let x = d2i(a, &der);
+                    if !x.is_null() { (a.X509_STORE_add_cert)(store, x); (a.X509_free)(x); }
+                }
+            }
+            let certs: Vec<P> = chain.iter().map(|d| d2i(a, d)).collect();
+            let free_all = |certs: &[P]| { for &c in certs { if !c.is_null() { (a.X509_free)(c) } } (a.X509_STORE_free)(store); };
+            if certs.iter().any(|c| c.is_null()) { free_all(&certs); return Err("the server's certificate is damaged".into()); }
+            let untrusted = (a.OPENSSL_sk_new_null)();
+            for &c in &certs[1..] { (a.OPENSSL_sk_push)(untrusted, c); }
+            let ctx = (a.X509_STORE_CTX_new)();
+            (a.X509_STORE_CTX_init)(ctx, store, certs[0], untrusted);
+            (a.X509_STORE_CTX_set_purpose)(ctx, 2);                      // X509_PURPOSE_SSL_SERVER
+            let param = (a.X509_STORE_CTX_get0_param)(ctx);
+            let name = CString::new(host.trim_start_matches('[').trim_end_matches(']')).unwrap_or_default();
+            if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
+                (a.X509_VERIFY_PARAM_set1_ip_asc)(param, name.as_ptr());
+            } else {
+                (a.X509_VERIFY_PARAM_set1_host)(param, name.as_ptr(), 0);
+            }
+            let ok = (a.X509_verify_cert)(ctx);
+            let err = (a.X509_STORE_CTX_get_error)(ctx);
+            (a.X509_STORE_CTX_free)(ctx);
+            (a.OPENSSL_sk_free)(untrusted);
+            free_all(&certs);
+            if ok == 1 { return Ok(()); }
+            let why = std::ffi::CStr::from_ptr((a.X509_verify_cert_error_string)(err as c_long)).to_string_lossy().into_owned();
+            Err(format!("the server's certificate isn't trusted: {}", why))
+        }
     }
 
     const RTLD_NOW: c_int = 2;
@@ -669,6 +733,7 @@ pub mod schannel {
         fn CertCloseStore(store: P, flags: u32) -> i32;
         fn CertAddEncodedCertificateToStore(store: P, enc: u32, data: *const u8, len: u32, disp: u32, out: *mut P) -> i32;
         fn CertFreeCertificateContext(c: P) -> i32;
+        fn CertCreateCertificateContext(enc: u32, data: *const u8, len: u32) -> P;
         fn CertFindCertificateInStore(store: P, enc: u32, flags: u32, find: u32, para: P, prev: P) -> P;
         fn PFXImportCertStore(pfx: *const CryptBlob, password: *const u16, flags: u32) -> P;
         fn CertCreateCertificateChainEngine(config: *const ChainEngineConfig, engine: *mut P) -> i32;
@@ -859,12 +924,30 @@ pub mod schannel {
         Some(String::from_utf8_lossy(&ap.id[..ap.size as usize]).into_owned())
     }
 
+    /// Check a certificate chain (leaf first, DER) for a host: the system's roots and the extra ones.
+    pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
+        let leaf = unsafe { CertCreateCertificateContext(ENC, chain[0].as_ptr(), chain[0].len() as u32) };
+        if leaf.is_null() { return Err("the server's certificate is damaged".into()); }
+        let extra = unsafe { CertOpenStore(2, 0, 0, 0, std::ptr::null_mut()) };
+        for der in &chain[1..] {
+            unsafe { CertAddEncodedCertificateToStore(extra, ENC, der.as_ptr(), der.len() as u32, 4, std::ptr::null_mut()) };
+        }
+        let r = check_cert(leaf, extra, host, opts);
+        unsafe { CertCloseStore(extra, 0) };
+        r
+    }
+
     /// Check the server's certificate against extra roots (CertGetCertificateChain + the SSL policy).
     fn verify_with_roots(ctx: &mut SecHandle, host: &str, opts: &ClientOptions) -> Result<(), String> {
         let mut cert: P = std::ptr::null_mut();
         let st = unsafe { QueryContextAttributesW(ctx, 0x53, &mut cert as *mut P as P) };
         if st != SEC_E_OK || cert.is_null() { return Err("the server sent no certificate".into()); }
         let extra = unsafe { (*(cert as *const CertContext)).store };
+        check_cert(cert, extra, host, opts)
+    }
+
+    /// Takes over `cert` (freed here).
+    fn check_cert(cert: P, extra: P, host: &str, opts: &ClientOptions) -> Result<(), String> {
         let roots = unsafe { CertOpenStore(2, 0, 0, 0, std::ptr::null_mut()) };          // in-memory store
         for pem in &opts.roots_pem {
             for der in pem_blocks(pem, "CERTIFICATE") {

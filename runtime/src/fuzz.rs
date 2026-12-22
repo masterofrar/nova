@@ -250,3 +250,63 @@ fn fuzz_text_formats() {
     fuzz("hex", &seeds, |b| { let _ = crate::stdhash::NHex::decode(text(b)); });
     fuzz("datetime", &seeds, |b| { let _ = crate::stdtime::NDateTime::parse(text(b)); });
 }
+
+#[test]
+fn fuzz_quic_and_http3() {
+    use crate::stdquic::{Conn, ServerIdentity, route};
+    use crate::stdtls::ClientOptions;
+    fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
+    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
+    let id = std::sync::Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
+    // datagrams of a real handshake, and the TLS messages in them
+    let mut c = Conn::client("localhost", opts.clone(), accept_any);
+    let first = c.poll_send().unwrap();
+    let hello = c.queued_crypto(0);
+    let (dcid, scid, _) = route(&first).unwrap();
+    let mut sv = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+    sv.recv(&first);
+    let reply = sv.poll_send().unwrap();
+    let server_hs = sv.queued_crypto(1);
+    let server_hello = sv.queued_crypto(0);
+    fuzz("quic datagrams", &[first.clone(), reply.clone()], |b| {
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        s2.recv(b);
+        while s2.poll_send().is_some() {}
+        let mut c2 = Conn::client("localhost", opts.clone(), accept_any);
+        let _ = c2.poll_send();
+        c2.recv(b);
+        while c2.poll_send().is_some() {}
+        let _ = route(b);
+        let _ = crate::stdquic::version_negotiation(b);
+    });
+    fuzz("quic client hello", &[hello], |b| {
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        s2.fuzz_crypto(0, b);
+    });
+    fuzz("quic server flight", &[server_hello, server_hs], |b| {
+        let mut c2 = Conn::client("localhost", opts.clone(), accept_any);
+        c2.fuzz_crypto(0, b);
+        c2.fuzz_crypto(1, b);
+    });
+    // 1-RTT frames: ACK, STREAM, MAX_*, CONNECTION_CLOSE, NEW_CONNECTION_ID ...
+    let frames: Vec<Vec<u8>> = vec![
+        vec![0x02, 0x05, 0x00, 0x01, 0x02, 0x00, 0x01],
+        vec![0x0e, 0x00, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0x0f, 0x00, 0x05, 0x01, b'!'],
+        vec![0x10, 0x44, 0x00, 0x11, 0x00, 0x40, 0x80, 0x12, 0x10, 0x13, 0x05, 0x01, 0x00],
+        vec![0x18, 0x01, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8],
+        vec![0x04, 0x00, 0x01, 0x05, 0x05, 0x04, 0x00, 0x1c, 0x00, 0x00, 0x03, b'b', b'y', b'e'],
+    ];
+    fuzz("quic frames", &frames, |b| {
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        s2.mark_open();
+        s2.fuzz_frames(b);
+        let _ = s2.read(0);
+    });
+    // HTTP/3 frames and QPACK
+    let mut msg = vec![0x01, 0x0b, 0x00, 0x00, 0xd1, 0xc1, 0x51, 0x02, b'/', b'x', 0x23, b'a', b'b', b'c'];
+    msg.extend_from_slice(&[0x00, 0x03, b'b', b'o', b'd', 0x21, 0x00]);
+    fuzz("http3 frames", &[msg], |b| {
+        crate::stdh3::fuzz_message(b);
+        let _ = crate::stdh3::decode_fields(b);
+    });
+}

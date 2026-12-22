@@ -27,6 +27,12 @@ fn connect_any(host: &str, port: i64, timeout: Option<std::time::Duration>) -> R
     Err(s(format!("can't connect to {}:{}: {}", host, port, last.unwrap())))
 }
 
+/// The first address for a host (IPv4 first: UDP to IPv6 often isn't routed).
+pub(crate) fn resolve_any(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map_err(|e| format!("can't resolve '{}': {}", host, e))?.collect();
+    addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().ok_or_else(|| format!("'{}' has no address", host))
+}
+
 // ---------------------------------------------------------------- DNS
 
 pub struct NDns;
@@ -426,6 +432,9 @@ struct Server {
     log: AtomicBool,
     gzip: AtomicBool,
     h2: AtomicBool,
+    h3: AtomicBool,
+    h3_port: AtomicI64,                   // the UDP port HTTP/3 is served on (0: not)
+    h3_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     idle: Mutex<Option<Arc<Idle>>>,       // keep-alive connections waiting for their next request
 }
 
@@ -565,7 +574,8 @@ impl NHttpServer {
         NHttpServer(Arc::new(Server {
             routes: Mutex::new(vec![]), running: AtomicBool::new(false), port: AtomicI64::new(0),
             accept: Mutex::new(None), active: AtomicUsize::new(0), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
-            gzip: AtomicBool::new(false), h2: AtomicBool::new(true), idle: Mutex::new(None),
+            gzip: AtomicBool::new(false), h2: AtomicBool::new(true), h3: AtomicBool::new(false), h3_port: AtomicI64::new(0),
+            h3_thread: Mutex::new(None), idle: Mutex::new(None),
         }))
     }
     pub fn route(&self, method: Str, path: Str, handler: Handler) -> NHttpServer {
@@ -605,6 +615,9 @@ impl NHttpServer {
     pub fn setCompression(&self, on: bool) { self.0.gzip.store(on, Ordering::Relaxed) }
     /// Offer HTTP/2 to HTTPS clients (on by default; browsers and curl use it when offered).
     pub fn setHttp2(&self, on: bool) { self.0.h2.store(on, Ordering::Relaxed) }
+    /// Also serve HTTP/3 (QUIC, on the same port number over UDP) when serving HTTPS, and tell
+    /// HTTP/1.1 and HTTP/2 clients about it with an Alt-Svc header. Off by default.
+    pub fn setHttp3(&self, on: bool) { self.0.h3.store(on, Ordering::Relaxed) }
 
     /// After the handler: gzip and the access log, the same for HTTP/1.1 and HTTP/2.
     fn finish(&self, mut resp: NHttpResponse, method: &str, path: &str, started: std::time::Instant, gzip_ok: bool) -> NHttpResponse {
@@ -616,10 +629,44 @@ impl NHttpServer {
             r2.headers.push(("Vary".into(), "Accept-Encoding".into()));
             resp = NHttpResponse(Arc::new(r2));
         }
+        let h3 = self.0.h3_port.load(Ordering::Relaxed);
+        if h3 > 0 && find(&resp.0.headers, "alt-svc").is_none() {
+            let mut r2 = (*resp.0).clone();
+            r2.headers.push(("Alt-Svc".into(), format!("h3=\":{}\"; ma=86400", h3)));
+            resp = NHttpResponse(Arc::new(r2));
+        }
         if self.0.log.load(Ordering::Relaxed) {
             crate::NLogger::new(s("http")).info(s(format!("{} {} -> {} ({} µs)", method, path, resp.0.status, started.elapsed().as_micros())));
         }
         resp
+    }
+
+    /// HTTP/3 on UDP port `port` next to the HTTPS server.
+    fn start_h3(&self, port: i64, cert: &ServerCert, host: &str) -> Result<(), Str> {
+        let id = match cert {
+            ServerCert::Pem { chain, key } => crate::stdquic::ServerIdentity::from_pem(chain, key).map_err(|e| s(format!("HTTP/3: {}", e)))?,
+            ServerCert::Pkcs12 { .. } => return Err(s("HTTP/3 needs the certificate as PEM (TlsCertificate.fromPem or fromFiles)")),
+        };
+        let sock = std::net::UdpSocket::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, port, e)))?;
+        let me = self.clone();
+        let handler: crate::stdh3::Handler = Arc::new(move |r: crate::stdh3::H3Request| {
+            let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
+            let started = std::time::Instant::now();
+            let gzip_ok = me.0.gzip.load(Ordering::Relaxed)
+                && find(&r.headers, "accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+            let method = r.method.to_ascii_uppercase();
+            let head = method == "HEAD";
+            let req = Req { method: method.clone(), path: path.clone(), query, headers: r.headers, body: r.body, params: vec![], remote: r.remote };
+            let resp = me.finish(me.dispatch(req), &method, &path, started, gzip_ok);
+            crate::stdh3::H3Response { status: resp.0.status as u16, headers: resp.0.headers.clone(), body: if head { vec![] } else { resp.0.body.clone() } }
+        });
+        let me = self.clone();
+        let max_body = self.0.max_body.load(Ordering::Relaxed);
+        let h = std::thread::Builder::new().name("nova-http3".into())
+            .spawn(move || crate::stdh3::serve(sock, Arc::new(id), handler, Box::new(move || me.isRunning()), max_body)).map_err(e2s)?;
+        *self.0.h3_thread.lock().unwrap() = Some(h);
+        self.0.h3_port.store(port, Ordering::Relaxed);
+        Ok(())
     }
 
     fn serve_h2(&self, t: Arc<TlsStream>, remote: String) {
@@ -795,7 +842,11 @@ impl NHttpServer {
     pub fn startTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<i64, Str> {
         let alpn: Vec<String> = if self.0.h2.load(Ordering::Relaxed) { vec!["h2".into(), "http/1.1".into()] } else { vec!["http/1.1".into()] };
         let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
-        self.start_with(port, host, Some(Arc::new(ctx)))
+        let p = self.start_with(port, host.clone(), Some(Arc::new(ctx)))?;
+        if self.0.h3.load(Ordering::Relaxed) {
+            if let Err(e) = self.start_h3(p, &certificate.0, host.as_str()) { self.stop(); return Err(e); }
+        }
+        Ok(p)
     }
     pub fn listenTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<(), Str> {
         let p = self.startTls(port, certificate, host.clone())?;
@@ -836,6 +887,9 @@ impl NHttpServer {
         let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port as u16)), std::time::Duration::from_secs(1));
         let h = self.0.accept.lock().unwrap().take();
         if let Some(h) = h { let _ = h.join(); }
+        let h = self.0.h3_thread.lock().unwrap().take();
+        if let Some(h) = h { let _ = h.join(); }
+        self.0.h3_port.store(0, Ordering::Relaxed);
     }
 }
 
@@ -862,6 +916,7 @@ pub(crate) fn parse_url(u: &str) -> Result<Url, Str> {
 }
 
 static HTTP2: AtomicBool = AtomicBool::new(true);
+static HTTP3: AtomicBool = AtomicBool::new(false);
 static CLIENT_TLS: Mutex<ClientOptions> = Mutex::new(ClientOptions { roots_pem: Vec::new(), only_these_roots: false, insecure: false, alpn: Vec::new(), server_name: None });
 
 type Exchanged = (i64, Vec<(String, String)>, Vec<u8>);
@@ -885,12 +940,31 @@ fn exchange<R: Read, W: Write>(r: R, mut w: W, req: &str, body: Option<&[u8]>, m
     Ok((status, hdrs, rbody))
 }
 
+/// Request headers for HTTP/2 and HTTP/3 (lowercase names; the host goes in :authority).
+fn h2_headers(headers: &NMap<Str, Str>, body: Option<&[u8]>) -> Vec<(String, String)> {
+    let mut hs: Vec<(String, String)> = vec![("user-agent".into(), "nova".into()), ("accept".into(), "*/*".into()), ("accept-encoding".into(), "gzip".into())];
+    let mut has_type = false;
+    for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
+        if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
+        hs.retain(|(n, _)| !n.eq_ignore_ascii_case(k.as_str()));
+        hs.push((k.as_str().to_ascii_lowercase(), v.as_str().replace(['\r', '\n'], " ")));
+    }
+    if let Some(b) = body {
+        if !has_type { hs.push(("content-type".into(), "text/plain; charset=utf-8".into())); }
+        hs.push(("content-length".into(), b.len().to_string()));
+    }
+    hs
+}
+
 impl NHttp {
     pub fn setTimeout(d: NDuration) { TIMEOUT_MS.store(d.millis().max(1), Ordering::Relaxed) }
     /// Also trust these certificates (PEM) for https:// requests.
     pub fn trust(pem: Str) { CLIENT_TLS.lock().unwrap().roots_pem.push(pem.as_str().into()) }
     /// Use HTTP/2 for https:// when the server offers it (on by default).
     pub fn setHttp2(on: bool) { HTTP2.store(on, Ordering::Relaxed) }
+    /// Try HTTP/3 (QUIC) first for https:// URLs; servers that don't answer over UDP get
+    /// HTTP/2 or HTTP/1.1 instead. Off by default.
+    pub fn setHttp3(on: bool) { HTTP3.store(on, Ordering::Relaxed) }
     /// Skip certificate checks for https:// requests. For local testing only.
     pub fn acceptInvalidCertificates(on: bool) { CLIENT_TLS.lock().unwrap().insecure = on }
     pub fn urlEncode(t: Str) -> Str { s(url_encode(t.as_str())) }
@@ -903,8 +977,6 @@ impl NHttp {
         for _ in 0..6 {
             let u = parse_url(&url)?;
             let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
-            let sock = connect_any(&u.host, u.port as i64, Some(timeout))?;
-            let _ = sock.set_nodelay(true);
             let default_port = if u.tls { 443 } else { 80 };
             let host_hdr = if u.port == default_port { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
             let scheme = if u.tls { "https" } else { "http" };
@@ -920,7 +992,30 @@ impl NHttp {
                 req += &format!("Content-Length: {}\r\n", b.len());
             }
             req += "\r\n";
-            let (status, hdrs, rbody) = if u.tls {
+            let h3 = if u.tls && HTTP3.load(Ordering::Relaxed) {
+                let opts = CLIENT_TLS.lock().unwrap().clone();
+                let hs = h2_headers(headers, body.as_deref());
+                match crate::stdh3::request(&u.host, u.port, &method, &host_hdr, &u.target, &hs, body.as_deref(), &opts, timeout,
+                                            crate::stdtls::verify_chain) {
+                    Ok((status, mut hdrs, mut rbody)) => {
+                        if find(&hdrs, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip")) && !rbody.is_empty() {
+                            rbody = crate::stdcompress::gzip_decompress(&rbody, 1 << 30).map_err(|e| s(format!("{}: {}", u.host, e)))?;
+                            hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
+                        }
+                        hdrs.push(("x-nova-http-version".into(), "3".into()));
+                        Some((status as i64, hdrs, rbody))
+                    }
+                    Err(e) if e.no_answer => None,
+                    Err(e) => return Err(s(format!("{}: {}", u.host, e.message))),
+                }
+            } else { None };
+            let connect = || -> Result<TcpStream, Str> {
+                let sock = connect_any(&u.host, u.port as i64, Some(timeout))?;
+                let _ = sock.set_nodelay(true);
+                Ok(sock)
+            };
+            let (status, hdrs, rbody) = if let Some(r) = h3 { r } else if u.tls {
+                let sock = connect()?;
                 let mut opts = CLIENT_TLS.lock().unwrap().clone();
                 if HTTP2.load(Ordering::Relaxed) { opts.alpn = vec!["h2".into(), "http/1.1".into()]; }
                 let t = TlsStream::connect(sock, &u.host, &opts, timeout).map_err(|e| s(format!("{}: {}", u.host, e)))?;
@@ -955,6 +1050,7 @@ impl NHttp {
                 t.close();
                 r?
             } else {
+                let sock = connect()?;
                 let _ = sock.set_read_timeout(Some(timeout));
                 let _ = sock.set_write_timeout(Some(timeout));
                 let w = sock.try_clone().map_err(e2s)?;

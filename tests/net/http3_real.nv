@@ -1,0 +1,10 @@
+// HTTP/3 against public servers (QUIC over UDP). Runs only when NOVA_NET_TESTS=1 (CI sets it).
+
+fun main() {
+    Http.setHttp3(true)
+    for (url in listOf("https://cloudflare-quic.com/", "https://www.google.com/robots.txt")) {
+        val r = Http.get(url)
+        val ok = r.getOrNull()
+        if (ok != null) println("$url HTTP/${ok.header("x-nova-http-version")} ${ok.status}") else println("$url failed: $r")
+    }
+}

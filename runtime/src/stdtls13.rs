@@ -15,20 +15,20 @@ pub const FALLBACK: &str = "\u{1}tls12";
 pub type Verifier = fn(&[Vec<u8>], &str, &ClientOptions) -> Result<(), String>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Suite { Aes128, Aes256, Chacha }
+pub(crate) enum Suite { Aes128, Aes256, Chacha }
 
 impl Suite {
-    fn from(id: u16) -> Option<Suite> { match id { 0x1301 => Some(Suite::Aes128), 0x1302 => Some(Suite::Aes256), 0x1303 => Some(Suite::Chacha), _ => None } }
-    fn sha384(self) -> bool { self == Suite::Aes256 }
-    fn hash_len(self) -> usize { if self.sha384() { 48 } else { 32 } }
-    fn key_len(self) -> usize { if self == Suite::Aes128 { 16 } else { 32 } }
-    fn hash(self, data: &[u8]) -> Vec<u8> { if self.sha384() { Sha384::hash(data) } else { Sha256::hash(data) } }
-    fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> { if self.sha384() { Hmac::<Sha384>::mac(key, data) } else { Hmac::<Sha256>::mac(key, data) } }
-    fn extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    pub(crate) fn from(id: u16) -> Option<Suite> { match id { 0x1301 => Some(Suite::Aes128), 0x1302 => Some(Suite::Aes256), 0x1303 => Some(Suite::Chacha), _ => None } }
+    pub(crate) fn sha384(self) -> bool { self == Suite::Aes256 }
+    pub(crate) fn hash_len(self) -> usize { if self.sha384() { 48 } else { 32 } }
+    pub(crate) fn key_len(self) -> usize { if self == Suite::Aes128 { 16 } else { 32 } }
+    pub(crate) fn hash(self, data: &[u8]) -> Vec<u8> { if self.sha384() { Sha384::hash(data) } else { Sha256::hash(data) } }
+    pub(crate) fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> { if self.sha384() { Hmac::<Sha384>::mac(key, data) } else { Hmac::<Sha256>::mac(key, data) } }
+    pub(crate) fn extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
         let zeros = vec![0u8; self.hash_len()];
         self.hmac(if salt.is_empty() { &zeros } else { salt }, ikm)
     }
-    fn expand(self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    pub(crate) fn expand(self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
         let mut out = Vec::new();
         let mut t = Vec::new();
         let mut i = 1u8;
@@ -43,7 +43,7 @@ impl Suite {
         out.truncate(len);
         out
     }
-    fn expand_label(self, secret: &[u8], label: &str, ctx: &[u8], len: usize) -> Vec<u8> {
+    pub(crate) fn expand_label(self, secret: &[u8], label: &str, ctx: &[u8], len: usize) -> Vec<u8> {
         let full = format!("tls13 {}", label);
         let mut info = (len as u16).to_be_bytes().to_vec();
         info.push(full.len() as u8);
@@ -52,7 +52,7 @@ impl Suite {
         info.extend_from_slice(ctx);
         self.expand(secret, &info, len)
     }
-    fn derive(self, secret: &[u8], label: &str, transcript: &[u8]) -> Vec<u8> {
+    pub(crate) fn derive(self, secret: &[u8], label: &str, transcript: &[u8]) -> Vec<u8> {
         self.expand_label(secret, label, &self.hash(transcript), self.hash_len())
     }
 }
@@ -101,18 +101,18 @@ impl Keys {
 
 // ---------------------------------------------------------------- byte helpers
 
-fn u16be(b: &[u8], p: usize) -> Result<usize, String> { b.get(p..p + 2).map(|x| ((x[0] as usize) << 8) | x[1] as usize).ok_or_else(short) }
-fn u24be(b: &[u8], p: usize) -> Result<usize, String> { b.get(p..p + 3).map(|x| ((x[0] as usize) << 16) | ((x[1] as usize) << 8) | x[2] as usize).ok_or_else(short) }
-fn short() -> String { "the server sent a truncated TLS message".into() }
-fn put16(v: &mut Vec<u8>, x: usize) { v.extend_from_slice(&(x as u16).to_be_bytes()); }
-fn put24(v: &mut Vec<u8>, x: usize) { v.extend_from_slice(&(x as u32).to_be_bytes()[1..]); }
-fn ext(v: &mut Vec<u8>, id: u16, body: &[u8]) { put16(v, id as usize); put16(v, body.len()); v.extend_from_slice(body); }
-fn handshake(kind: u8, body: &[u8]) -> Vec<u8> { let mut m = vec![kind]; put24(&mut m, body.len()); m.extend_from_slice(body); m }
+pub(crate) fn u16be(b: &[u8], p: usize) -> Result<usize, String> { b.get(p..p + 2).map(|x| ((x[0] as usize) << 8) | x[1] as usize).ok_or_else(short) }
+pub(crate) fn u24be(b: &[u8], p: usize) -> Result<usize, String> { b.get(p..p + 3).map(|x| ((x[0] as usize) << 16) | ((x[1] as usize) << 8) | x[2] as usize).ok_or_else(short) }
+pub(crate) fn short() -> String { "the server sent a truncated TLS message".into() }
+pub(crate) fn put16(v: &mut Vec<u8>, x: usize) { v.extend_from_slice(&(x as u16).to_be_bytes()); }
+pub(crate) fn put24(v: &mut Vec<u8>, x: usize) { v.extend_from_slice(&(x as u32).to_be_bytes()[1..]); }
+pub(crate) fn ext(v: &mut Vec<u8>, id: u16, body: &[u8]) { put16(v, id as usize); put16(v, body.len()); v.extend_from_slice(body); }
+pub(crate) fn handshake(kind: u8, body: &[u8]) -> Vec<u8> { let mut m = vec![kind]; put24(&mut m, body.len()); m.extend_from_slice(body); m }
 
-const HRR_RANDOM: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+pub(crate) const HRR_RANDOM: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
                               0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c];
 
-fn alert_text(code: u8) -> String {
+pub(crate) fn alert_text(code: u8) -> String {
     let m = match code {
         40 => "the server couldn't agree on TLS settings (handshake failure)",
         42 | 43 | 44 | 45 | 46 => "a certificate problem was reported by the server",
@@ -156,16 +156,16 @@ impl<'a> Conn<'a> {
     fn send(&self, data: &[u8]) -> Result<(), String> { (&*self.sock).write_all(data).map_err(|e| format!("the TLS handshake failed: {}", e)) }
 }
 
-enum Share { X25519([u8; 32]), P256(crate::stdpk::EcPriv) }
+pub(crate) enum Share { X25519([u8; 32]), P256(crate::stdpk::EcPriv) }
 
 impl Share {
-    fn new(group: u16) -> Share {
+    pub(crate) fn new(group: u16) -> Share {
         if group == 0x0017 { Share::P256(crate::stdpk::EcPriv::generate(crate::stdpk::CurveId::P256)) }
         else { Share::X25519(random_bytes(32).try_into().unwrap()) }
     }
-    fn group(&self) -> u16 { match self { Share::X25519(_) => 0x001d, Share::P256(_) => 0x0017 } }
-    fn public(&self) -> Vec<u8> { match self { Share::X25519(k) => crate::stdcurve::x25519_base(k).to_vec(), Share::P256(k) => k.pub_.point() } }
-    fn shared(&self, peer: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn group(&self) -> u16 { match self { Share::X25519(_) => 0x001d, Share::P256(_) => 0x0017 } }
+    pub(crate) fn public(&self) -> Vec<u8> { match self { Share::X25519(k) => crate::stdcurve::x25519_base(k).to_vec(), Share::P256(k) => k.pub_.point() } }
+    pub(crate) fn shared(&self, peer: &[u8]) -> Result<Vec<u8>, String> {
         match self {
             Share::X25519(k) => {
                 let p: [u8; 32] = peer.try_into().map_err(|_| "bad X25519 key share")?;
@@ -178,7 +178,7 @@ impl Share {
     }
 }
 
-fn client_hello(host: &str, alpn: &[String], share: &Share, session_id: &[u8], cookie: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn client_hello(host: &str, alpn: &[String], share: &Share, session_id: &[u8], cookie: Option<&[u8]>, extra: &[u8]) -> Vec<u8> {
     let mut b = vec![3u8, 3];
     b.extend_from_slice(&random_bytes(32));
     b.push(session_id.len() as u8);
@@ -213,12 +213,13 @@ fn client_hello(host: &str, alpn: &[String], share: &Share, session_id: &[u8], c
         ext(&mut e, 16, &a);
     }
     if let Some(c) = cookie { ext(&mut e, 44, c); }
+    e.extend_from_slice(extra);
     put16(&mut b, e.len());
     b.extend_from_slice(&e);
     handshake(1, &b)
 }
 
-pub(crate) struct ServerHello { suite: u16, version13: bool, share: Option<(u16, Vec<u8>)>, cookie: Option<Vec<u8>>, hrr: bool }
+pub(crate) struct ServerHello { pub(crate) suite: u16, pub(crate) version13: bool, pub(crate) share: Option<(u16, Vec<u8>)>, pub(crate) cookie: Option<Vec<u8>>, pub(crate) hrr: bool, pub(crate) quic_params: Option<Vec<u8>> }
 
 pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
     let random = m.get(2..34).ok_or_else(short)?;
@@ -226,7 +227,7 @@ pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
     let mut p = 35 + sid;
     let suite = u16be(m, p)? as u16;
     p += 3;
-    let mut sh = ServerHello { suite, version13: false, share: None, cookie: None, hrr: random == HRR_RANDOM };
+    let mut sh = ServerHello { suite, version13: false, share: None, cookie: None, hrr: random == HRR_RANDOM, quic_params: None };
     if p >= m.len() { return Ok(sh); }
     let end = p + 2 + u16be(m, p)?;
     p += 2;
@@ -248,7 +249,7 @@ pub(crate) fn parse_server_hello(m: &[u8]) -> Result<ServerHello, String> {
 }
 
 /// Check the server's CertificateVerify signature over the transcript.
-fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u8]) -> Result<(), String> {
+pub(crate) fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u8]) -> Result<(), String> {
     use crate::stdpk::{parse_spki, spki_of_cert, AnyPub, OID_ED25519};
     let spki = spki_of_cert(cert)?;
     let ok = match scheme {
@@ -280,7 +281,7 @@ pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifi
     let mut c = Conn { sock, buf: Vec::new() };
     let session_id = random_bytes(32);
     let mut share = Share::new(0x001d);
-    let ch1 = client_hello(&name, &opts.alpn, &share, &session_id, None);
+    let ch1 = client_hello(&name, &opts.alpn, &share, &session_id, None, &[]);
     c.send(&[&[22u8, 3, 1][..], &(ch1.len() as u16).to_be_bytes(), &ch1].concat())?;
     let mut transcript = ch1.clone();
     let mut hs = Vec::new();             // handshake bytes not yet parsed
@@ -312,7 +313,7 @@ pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifi
             let mut t = vec![254u8, 0, 0, suite.hash_len() as u8];
             t.extend_from_slice(&suite.hash(&transcript));
             t.extend_from_slice(&msg);
-            let ch2 = client_hello(&name, &opts.alpn, &share, &session_id, sh.cookie.as_deref());
+            let ch2 = client_hello(&name, &opts.alpn, &share, &session_id, sh.cookie.as_deref(), &[]);
             t.extend_from_slice(&ch2);
             transcript = t;
             c.send(&[&[20u8, 3, 3, 0, 1, 1][..], &[22u8, 3, 3], &(ch2.len() as u16).to_be_bytes(), &ch2].concat())?;
