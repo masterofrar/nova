@@ -67,23 +67,23 @@ def serve(l, version, result):
         data = out.read()
         if data:
             s.sendall(pkt(0x12, data))
-        buf = [b""]
-
         def recv_msg():
+            # like SQL Server: each TLS record must hold exactly one TDS packet
+            body = b""
             while True:
                 try:
-                    buf[0] += tls.read(65536)
+                    rec = tls.read(65536)
                 except ssl.SSLWantReadError:
                     c = s.recv(65536)
                     if not c:
                         raise EOFError
                     inc.write(c)
                     continue
-                b = buf[0]
-                if len(b) >= 8 and len(b) >= struct.unpack(">H", b[2:4])[0]:
-                    n = struct.unpack(">H", b[2:4])[0]
-                    buf[0] = b[n:]
-                    return b[0], b[8:n]
+                n = struct.unpack(">H", rec[2:4])[0]
+                assert len(rec) == n, f"a TLS record held {len(rec)} bytes, not one TDS packet of {n}"
+                body += rec[8:]
+                if rec[1] & 1:
+                    return rec[0], body
 
         def send(b):
             tls.write(b)
@@ -92,8 +92,9 @@ def serve(l, version, result):
         ty, login = recv_msg()
         assert ty == 0x10, f"expected LOGIN7, got type {ty}"
         send(pkt(4, bytes([0xad, 4, 0, 1, 2, 3, 4]) + done(0)))
-        ty, _ = recv_msg()
+        ty, req = recv_msg()
         assert ty == 3, f"expected an RPC request, got type {ty}"
+        assert len(req) > 6000, "the request should be several packets long"
         text = f"tls {tls.version()}".encode("utf-16-le")
         rows = bytes([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0xe7, 0x40, 0x1f, 0x09, 0x04, 0xd0, 0x00, 0x34, 1]) + "s".encode("utf-16-le")
         rows += bytes([0xd1]) + struct.pack("<H", len(text)) + text + done(1)

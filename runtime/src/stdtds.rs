@@ -367,7 +367,15 @@ impl Tds {
     fn send(&mut self, ty: u8, body: &[u8]) -> Result<(), String> {
         if self.broken { return Err("sqlserver: the connection was lost; open a new one".into()); }
         let p = packets(ty, body, self.packet);
-        self.link.write_all(&p)
+        if !self.link.is_tls() { return self.link.write_all(&p); }
+        // over TLS, SQL Server wants each TDS packet in TLS records of its own
+        let mut rest = &p[..];
+        while rest.len() >= 8 {
+            let n = (u16::from_be_bytes([rest[2], rest[3]]) as usize).min(rest.len());
+            self.link.write_all(&rest[..n])?;
+            rest = &rest[n..];
+        }
+        Ok(())
     }
     fn recv(&mut self) -> Result<Vec<u8>, String> {
         let mut out = vec![];

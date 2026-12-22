@@ -1,1 +1,19 @@
-(filled in from the first CI run)
+kind: sqlserver
+inserted 1, id 1
+{"small":7,"big":9007199254740993,"huge":"12345678901234567890123","f":1.5,"ok":true,"name":"سلام 👋 'quoted' ?","at":"2024-05-06T07:08:09.5","raw":"AQL/","uid":"00112233-4455-6677-8899-AABBCCDDEEFF","maybe":null}
+question mark kept: {"q":"?","p":"x"}
+transaction: undo, rows 1
+[Row(id=1, name=سلام 👋 'quoted' ?, ok=true)]
+updated 1
+deleted 2
+true
+the SQL has 1 '?' parameter(s) but 2 value(s) were given
+still works: {"two":2}
+long text 1000: Ok({"n":1000})
+long text 3000: Ok({"n":3000})
+long text 9000: Ok({"n":9000})
+long text 3000 without TLS: true Ok({"n":3000})
+long text 9000 without TLS: true Ok({"n":9000})
+wrong password: true
+tls: {"encrypt_option":"TRUE"}
+pool works after a dropped connection: true
