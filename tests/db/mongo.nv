@@ -34,7 +34,7 @@ fun main() {
     val many = m.collection("nova", "many")
     many.drop()!!
     var docs: List<Json> = []
-    for (i in 1..250) docs.add(j("""{"i": $i}"""))
+    for (i in 1..250) docs.add(Json.obj().set("i", i))
     many.insertMany(docs)!!
     println("cursor: ${many.find()!!.size}")
     many.drop()!!

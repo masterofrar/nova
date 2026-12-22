@@ -1,1 +1,10 @@
-(filled in from the first CI run)
+kind: odbc
+inserted 1
+{"id":1,"name":"سلام 👋 'quoted' ?","f":1.5,"maybe":null}
+transaction: undo, rows 1
+committed: true, rows 2
+[Row(id=1, name=سلام 👋 'quoted' ?), Row(id=3, name=kept)]
+long text: {"n":20000}
+true
+the SQL has 1 '?' parameter(s) but 2 value(s) were given
+true
