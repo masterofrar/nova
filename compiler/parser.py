@@ -1515,36 +1515,70 @@ data class MapEntry<K, V>(val key: K, val value: V) {
 }
 """
 
-_prelude_cache = None
+_prelude_blob = None      # the parsed prelude and standard library, pickled (a fresh copy per use)
+
+
+def _load_prelude():
+    """Parse the prelude and stdlib/*.nv once; later runs load the result from a disk cache.
+
+    The cache key covers the library sources and the lexer, parser and AST code, so any change
+    to them makes a new cache. Each use unpickles a fresh copy, which is faster than deepcopy.
+    """
+    global _prelude_blob
+    if _prelude_blob is not None:
+        return
+    import hashlib
+    import os
+    import pickle
+    from .diagnostics import register_source
+    here = os.path.dirname(os.path.abspath(__file__))
+    std = os.path.join(os.path.dirname(here), "stdlib")
+    sources = []
+    if os.path.isdir(std):
+        for fn in sorted(os.listdir(std)):
+            if fn.endswith(".nv"):
+                with open(os.path.join(std, fn), encoding="utf-8") as fh:
+                    sources.append((fn, fh.read()))
+    h = hashlib.sha256(PRELUDE.encode())
+    for fn, text in sources:
+        register_source(f"<std/{fn}>", text)
+        h.update(fn.encode() + b"\0" + text.encode() + b"\0")
+    for mod in ("lexer.py", "parser.py", "ast.py"):
+        with open(os.path.join(here, mod), "rb") as fh:
+            h.update(fh.read())
+    root = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
+    cache = os.path.join(root, "prelude", h.hexdigest()[:24] + ".pickle")
+    try:
+        with open(cache, "rb") as fh:
+            _prelude_blob = fh.read()
+        return
+    except OSError:
+        pass
+    decls = Parser(tokenize(PRELUDE, "<prelude>")).parse_program().decls
+    for fn, text in sources:
+        decls += Parser(tokenize(text, f"<std/{fn}>")).parse_program().decls
+    _prelude_blob = pickle.dumps(decls, protocol=pickle.HIGHEST_PROTOCOL)
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        tmp = f"{cache}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(_prelude_blob)
+        os.replace(tmp, cache)       # atomic: two builds at once never see half a file
+    except OSError:
+        pass
 
 
 def prelude_decls():
     """A fresh copy of the prelude and standard-library declarations."""
-    global _prelude_cache
-    if _prelude_cache is None:
-        parse("", "<empty>", prelude=True)
-    import copy
-    return copy.deepcopy(_prelude_cache)
+    import pickle
+    _load_prelude()
+    return pickle.loads(_prelude_blob)
 
 
 def parse(src: str, file: str = "<input>", prelude=True):
-    global _prelude_cache
     p = Parser(tokenize(src, file))
     prog = p.parse_program()
     if prelude:
-        if _prelude_cache is None:
-            _prelude_cache = Parser(tokenize(PRELUDE, "<prelude>")).parse_program().decls
-            import os
-            std = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
-            if os.path.isdir(std):
-                for fn in sorted(os.listdir(std)):
-                    if fn.endswith(".nv"):
-                        with open(os.path.join(std, fn), encoding="utf-8") as fh:
-                            text = fh.read()
-                        from .diagnostics import register_source
-                        register_source(f"<std/{fn}>", text)
-                        _prelude_cache += Parser(tokenize(text, f"<std/{fn}>")).parse_program().decls
-        import copy
         mine = {getattr(d, "name", None) for d in prog.decls}
-        prog.decls = [d for d in copy.deepcopy(_prelude_cache) if d.name not in mine] + prog.decls
+        prog.decls = [d for d in prelude_decls() if d.name not in mine] + prog.decls
     return prog

@@ -58,7 +58,15 @@ def main():
             cmd = [lldb, "-b", "-o", f"command script import {os.path.join(HELPERS, 'nova_lldb.py')}",
                    "-o", "breakpoint set -f shapes.nv -l 5", "-o", "run", "-o", "next", "-o", "bt", "-o", "frame variable a",
                    "-o", "up", "-o", "frame variable name sizes tags", "-o", "continue", exe]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        env = dict(os.environ)
+        try:
+            root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+            env["NOVA_RUST_ETC"] = os.path.join(root, "lib", "rustlib", "etc")
+        except OSError:
+            pass
+        for var in ("PYTHONHOME", "PYTHONPATH"):     # the debugger's Python is not this Python
+            env.pop(var, None)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
         out = p.stdout + p.stderr
         which = "gdb" if gdb else "lldb"
         print(f"  ({which})")
@@ -84,7 +92,7 @@ def windows(cdb):
             print(p.stdout + p.stderr)
             expect("debug build", False)
             return 1
-        script = ".symopt+0x40; .lines -e; bp `shapes.nv:5`; g; k; p; dv a; q"
+        script = (".symopt+0x40; .lines -e; ld *; lmvm nv_main; bp `shapes.nv:5`; bl; g; k; p; dv a; q")
         p = subprocess.run([cdb, "-y", tmp, "-c", script, exe], capture_output=True, text=True, timeout=300)
         out = p.stdout + p.stderr
         print("  (cdb)")

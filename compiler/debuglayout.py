@@ -235,7 +235,9 @@ def write(src_dir, rust):
         if not os.path.exists(target) or open(target, encoding="utf-8").read() != text:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(text)
-        includes.append(f'include!("nova/{idx}/{os.path.basename(path)}");')
+        # the path with this system's separator, so it matches the --remap-path-prefix folders
+        inc = os.path.join("nova", str(idx), os.path.basename(path))
+        includes.append(f'include!(r"{inc}");')
     # remove files left over from an earlier build of a different program shape
     if os.path.isdir(dbg):
         for root, _, names in os.walk(dbg):

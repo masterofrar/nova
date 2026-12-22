@@ -3,20 +3,32 @@
 It loads Rust's own formatters from the installed toolchain, then adds Nova's: strings show
 as text, and maps, sets and string builders show their contents.
 """
+import glob
 import os
-import subprocess
 import sys
 
 import lldb
 
 
 def _rust_etc():
+    """Rust's debugger scripts: $NOVA_RUST_ETC (set by `nova debug`), `rustc --print sysroot`,
+    or the newest stable toolchain in rustup's folder. (The debugger's own Python may lack
+    the subprocess module, so it is only tried, never needed.)"""
+    d = os.environ.get("NOVA_RUST_ETC")
+    if d and os.path.isdir(d):
+        return d
     try:
+        import subprocess
         root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
-    except OSError:
-        return None
-    d = os.path.join(root, "lib", "rustlib", "etc")
-    return d if os.path.isdir(d) else None
+        d = os.path.join(root, "lib", "rustlib", "etc")
+        if os.path.isdir(d):
+            return d
+    except Exception:
+        pass
+    home = os.environ.get("RUSTUP_HOME") or os.path.join(os.path.expanduser("~"), ".rustup")
+    found = sorted(glob.glob(os.path.join(home, "toolchains", "*", "lib", "rustlib", "etc")),
+                   key=lambda p: ("stable" in p, os.path.getmtime(p)))
+    return found[-1] if found else None
 
 
 def _str_text(valobj):

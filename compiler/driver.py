@@ -49,6 +49,8 @@ usage:
                                    format .nv files (--check: only list the ones that need it)
   nova lsp                         the language server, for editors (LSP over stdin/stdout)
   nova targets                     list the CPU / OS targets and what this machine can build
+  nova warmup [--all]              compile the runtime library now, so the first build is quick
+                                   (--all: also for debug and --small builds)
   nova version
 
   Inside a project (a folder with nova.toml), run, build, test and check need no file name:
@@ -261,6 +263,35 @@ debug = "line-tables-only"
 REMAPS = []     # (generated folder, real folder): debug builds name the real .nv files
 
 
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def build_stamp(crate, release, tgt, env):
+    """What a build depends on: the crate's files, the runtime's files (by size and time),
+    the profile, the target and the toolchain. Equal stamps mean cargo would do nothing."""
+    h = hashlib.sha256()
+    h.update(f"{VERSION}|{release}|{tgt.triple}|{sorted(env.items())}|{sorted(CRATE_FEATURES)}".encode())
+    for var in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTUP_TOOLCHAIN", "PATH"):
+        h.update(f"|{os.environ.get(var, '')}".encode())
+    for root in (os.path.join(crate, "src"), os.path.join(RUNTIME, "src")):
+        for dirpath, _, names in os.walk(root):
+            for nm in sorted(names):
+                p = os.path.join(dirpath, nm)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}".encode())
+    for p in (os.path.join(crate, "Cargo.toml"), os.path.join(RUNTIME, "Cargo.toml")):
+        h.update((read_text(p) or "").encode())
+    return h.hexdigest()
+
+
 def map_line(rust_lines, line):
     """Find the Nova location for a line of generated Rust by scanning back to a marker."""
     for i in range(min(line, len(rust_lines)) - 1, -1, -1):
@@ -383,6 +414,14 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             target_error(ex)
     d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
     target = os.path.join(BUILD_ROOT, "target")
+    outdir = os.path.join(target, *([tgt.triple] if cross else []),
+                          {"small": "small", "debug": "nova-debug"}.get(release, "release" if release else "debug"))
+    exe = os.path.join(outdir, pkg + tgt.exe_ext)
+    stamp = build_stamp(d, release, tgt, extra_env)
+    stamp_file = os.path.join(d, "nova-built-" + {"small": "small", "debug": "debug"}.get(release, "release" if release else "dev")
+                              + ("-" + tgt.triple if cross else "") + ".txt")
+    if not lib and os.path.isfile(exe) and read_text(stamp_file) == stamp:
+        return exe              # nothing changed since the last build: skip cargo altogether
     cmd = [cargo, "rustc" if release == "debug" else "build", "--offline", "--message-format=json",
            "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release == "small":
@@ -398,7 +437,11 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
         cmd.append("--")
         for gen, real in REMAPS:
             rel = os.path.relpath(gen, d)
-            for prefix in {gen, rel, rel.replace(os.sep, "/")}:
+            prefixes = {gen, rel}
+            if os.sep == "\\":
+                prefixes |= {p.replace("\\", "/") for p in prefixes}
+                prefixes.add("\\\\?\\" + gen)          # rustc may see the long-path form \\?\C:\...
+            for prefix in sorted(prefixes, key=len, reverse=True):
                 cmd.append(f"--remap-path-prefix={prefix}={real}")
     env = dict(os.environ, CARGO_TARGET_DIR=target, **extra_env)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
@@ -462,11 +505,13 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             print("nova: the Rust build failed (see above)", file=sys.stderr)
             sys.exit(1)
         fail(errors)
-    outdir = os.path.join(target, *([tgt.triple] if cross else []),
-                          {"small": "small", "debug": "nova-debug"}.get(release, "release" if release else "debug"))
     if lib:
         return outdir, pkg
-    exe = os.path.join(outdir, pkg + tgt.exe_ext)
+    try:
+        with open(stamp_file, "w") as f:
+            f.write(stamp)
+    except OSError:
+        pass
     return exe
 
 
@@ -487,9 +532,35 @@ def launch_debugger(exe, args):
               "  In VS Code, press F5 in a .nv file (see docs/debugging.md); on Windows, Visual Studio\n"
               "  can open the program directly: devenv /debugexe " + exe, file=sys.stderr)
         return 1
+    try:
+        root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+        os.environ["NOVA_RUST_ETC"] = os.path.join(root, "lib", "rustlib", "etc")
+    except OSError:
+        pass
     if os.name == "nt":
         return subprocess.run(cmd).returncode
     os.execv(cmd[0], cmd)
+
+
+def warmup(argv):
+    """`nova warmup`: compile the runtime library ahead of time, so the first real build is fast.
+
+    The runtime is built once per profile and kept in the build cache; this does it now
+    (setup scripts and installers run it) instead of during your first `nova run`.
+    """
+    profiles = [False, True] + (["debug", "small"] if "--all" in argv else [])
+    os.makedirs(BUILD_ROOT, exist_ok=True)
+    path = os.path.join(BUILD_ROOT, "warmup.nv")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('fun main() {\n    println("ready")\n}\n')
+    checker, _ = front_end(path)
+    rust = generate_for(checker)
+    names = {False: "nova run", True: "release builds", "debug": "debug builds", "small": "--small builds"}
+    for prof in profiles:
+        print(f"preparing the runtime for {names[prof]}...", flush=True)
+        cargo_build(path, rust, prof)
+    print("ready: builds start from a compiled runtime")
+    return 0
 
 
 def run_exe(exe, args, tgt):
@@ -656,6 +727,8 @@ def main(argv=None):
         except NovaError as ex:
             print(f"error: {ex.message}" + (f"\nhint: {ex.hint}" if ex.hint else ""), file=sys.stderr)
             return 1
+    if cmd == "warmup":
+        return warmup(argv)
     if cmd == "lsp":
         from .lsp import main as lsp_main
         return lsp_main()
