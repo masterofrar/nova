@@ -2,7 +2,7 @@
   "name": "nova-lang",
   "displayName": "Nova Language",
   "description": "Nova language support: errors as you type, hover, go to definition, completion, signature help, find references, rename, outline, formatting, snippets, and Run/Build/Test commands. Powered by the Nova language server (nova lsp).",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "nova",
   "license": "MIT",
   "engines": {

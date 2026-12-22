@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.1.0
+
+**Tools**
+
+- Debugging on Nova source. `nova debug app.nv` starts gdb or lldb. `nova build -g` makes a
+  debug build for any debugger. In VS Code, F5 debugs a .nv file (with CodeLLDB or Microsoft's
+  C/C++ extension). Breakpoints, stepping, the call stack and variables all work on .nv files
+  and lines, and strings, lists, maps and sets show as Nova values.
+- Faster builds:
+  - The standard library is parsed once and cached.
+  - When nothing changed, the build skips the Rust compiler altogether.
+  - `nova warmup` compiles the runtime ahead of time.
+  - A typical edit-and-run is about half a second.
+- One-line installers: `install.sh` (macOS, Linux) and `install.ps1` (Windows). They set up
+  Python, Rust and a C linker if missing, put `nova` on the PATH, warm the build cache and add
+  the VS Code extension. `setup-mac-linux.sh` and `setup-windows.bat` now use them.
+- A package index: `nova search <words>`, `nova add <name>`, and `nova publish` (checks that a
+  package is ready and prints its index entry).
+
+**Language**
+
+- `const fun` and `const val` work with Lists of Int, Float, Bool, String and Char.
+- `fun main(): Int` returns the program's exit code.
+
+**Standard library**
+
+- ECDSA and ECDH on P-384 and P-521 (`EcdsaPrivateKey.generate("P-384")`). TLS 1.3 accepts
+  servers with P-384 and P-521 certificates.
+- Password-protected private keys: `fromPem(pem, password)` reads OpenSSL's encrypted PKCS#8
+  and its older format, and `toPem(password)` writes encrypted PKCS#8.
+- Encrypted zip entries: `ZipWriter.setPassword` writes WinZip AES-256, and
+  `ZipArchive.open(bytes, password)` reads AES and ZipCrypto.
+- The HTTP server parks quiet keep-alive connections in one poller thread, so it can hold tens
+  of thousands of open connections. New `idleConnections()` and `activeConnections()`.
+
+**Security** (details in `docs/security-review.md`)
+
+- ECDSA nonces are processed in constant time, so their size no longer shows in the timing
+  ("Minerva").
+- ECDSA signatures are checked before they are returned.
+- OAEP decryption no longer branches on secret data.
+- RSA keys are fully checked when loaded.
+- RSA public keys have size limits.
+- TLS 1.3 checks the PSS salt length.
+- Fuzz tests of every parser found and fixed crashes in JSON, TOML, hex, date and PEM parsing.
+- TOML now has a nesting limit.
+- Regular expressions no longer overflow the stack on long texts, and they skip texts that lack
+  a character the pattern needs.
+- Every CI run compares RSA, ECDSA, OAEP, ECDH, encrypted keys and zip encryption with OpenSSL,
+  zip and 7-Zip.
+
 ## 1.0.0
 
 The first stable release. Everything in the language tour, the standard library and the tools

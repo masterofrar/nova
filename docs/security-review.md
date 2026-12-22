@@ -14,11 +14,12 @@ system's TLS (Nova's default on Linux and Windows).
 | Area | Code | Risk if wrong |
 |---|---|---|
 | RSA: keys, PKCS#1 v1.5 and PSS signatures, OAEP encryption | `runtime/src/stdpk.rs`, `stdbig.rs` | forged signatures, leaked keys |
-| ECDSA and ECDH on P-256 | `stdpk.rs` | leaked keys (nonces), invalid-curve attacks |
+| ECDSA and ECDH on P-256, P-384 and P-521 | `stdpk.rs` | leaked keys (nonces), invalid-curve attacks |
+| Password-protected keys (PKCS#8 PBES2, OpenSSL's older format) | `stdpk.rs` | weak key derivation, crashes |
 | PEM, DER, PKCS#8, SEC1 and SPKI key formats | `stdpk.rs` | crashes on damaged keys |
 | TLS 1.3 client (used on macOS) | `stdtls13.rs` | accepting a server without proof |
 | HTTP/1.1, HTTP/2 (frames, HPACK, Huffman), WebSockets, URLs | `stdnet.rs`, `stdh2.rs` | crashes or memory exhaustion from the network |
-| Deflate, gzip, zlib, zip and Zip64 | `stdcompress.rs` | decompression bombs, crashes |
+| Deflate, gzip, zlib, zip and Zip64, encrypted zip entries | `stdcompress.rs` | decompression bombs, crashes, unauthenticated data |
 | JSON, TOML, CSV, dates, Base64, hex | `stddata.rs`, `stdtime.rs`, `stdhash.rs` | crashes on hostile files |
 | Regular expressions | `stdregex.rs` | crashes or hangs on hostile text |
 | The random number source | `stdcrypto.rs` | predictable keys |
@@ -70,6 +71,19 @@ recursed once per repetition, so a 100 KB text aborted the program. Nova now wat
 stack a match uses. When a match needs more, it moves to a thread with a stack sized for the
 text (up to 1 GB on 64-bit systems). Beyond that, it stops with a clear error instead of
 crashing. Patterns nested more than 1000 groups deep are refused when compiled.
+
+**Added in 1.1 and reviewed the same way:**
+
+- **P-384 and P-521** use the same constant-time code as P-256. A test confirms each curve's
+  constants: the base point is on the curve, and (n − 1)·G = −G. OpenSSL accepts Nova's
+  signatures on both curves and agrees on ECDH secrets.
+- **SEC1 keys** that carry their public key are refused if it doesn't match the private key.
+- **Keys Nova encrypts** use PBKDF2-HMAC-SHA256 with 600,000 rounds (OWASP's advice) and
+  AES-256-CBC. When reading, Nova accepts the rounds the file asks for (up to 16 million).
+- **The older OpenSSL key format** derives its key with MD5 in one round. That is weak, and
+  Nova reads it only so old files keep working.
+- **Zip AES (AE-2)** checks the HMAC before decrypting, compared in constant time.
+- **ZipCrypto** is read-only: it is broken, so Nova never writes it.
 
 ## What was checked and found sound
 

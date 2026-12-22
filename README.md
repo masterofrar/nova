@@ -159,6 +159,12 @@ and everything is cached in `~/.cache/nova/packages`, so builds work offline aft
 publish a package, push a repository with `nova.toml` (made by `nova new mylib --lib`) and
 `lib.nv`, and tag a version: `git tag v1.0.0 && git push --tags`.
 
+Packages listed in the package index (`packages/index.json` in this repository) can be added
+by name. `nova search <words>` searches it, and `nova add json` adds the package listed as
+`json`. To list your own package, run `nova publish` in it. It checks that the package is ready
+(a description, a version tag, `nova check` and `nova test` passing) and prints the entry to add
+to the index with a pull request.
+
 ### Formatting
 
 `nova fmt` puts code in one standard layout: 4-space indentation, spaces around operators and
@@ -173,7 +179,7 @@ Nova comes with a language server, `nova lsp`, so editors get errors as you type
 go to definition (across files), completion (also after a dot), signature help, find references,
 rename, an outline and formatting.
 
-**VS Code:** install `editors/nova-lang-1.0.0.vsix` (Extensions view → `...` menu →
+**VS Code:** install `editors/nova-lang-1.1.0.vsix` (Extensions view → `...` menu →
 **Install from VSIX...**), then open the Nova folder or your project with **File → Open Folder**.
 It adds Run (▶ / Ctrl+F5), Build, Test, New Project and Format Document. See
 `editors/vscode/README.md`; rebuild the file with `python3 tools/package_vscode.py`.
@@ -1268,8 +1274,8 @@ with `!!`.
 | Templates | `Template`, and the `sql`, `html` and `url` tags; `Database.run`/`select` take a `sql"..."` query |
 | Text | `Regex` (Nova's own engine: classes, groups, named groups, alternation, lazy quantifiers, back-references, look-ahead and look-behind of any length, flags), `"\\d+".toRegex()`, `Utf8`, `"text".toBytes()` |
 | Hashing and encoding | `Hash` (SHA-1/256/384/512, HMAC, BLAKE3, FNV-1a, CRC-32, constant-time comparison), `Base64`, `Hex` |
-| Cryptography | `SecureRandom` (the OS's generator: bytes, numbers, tokens, UUIDs), `Crypto` (encrypt/decrypt with a key, HKDF, PBKDF2, HMAC), `Password` (hash and verify), `AesGcm`, `ChaCha20Poly1305`, `X25519` (key agreement), `Ed25519` (signatures), `RsaPrivateKey` / `RsaPublicKey` (PKCS#1 v1.5 and PSS signatures, OAEP encryption), `EcdsaPrivateKey` / `EcdsaPublicKey` (P-256 signatures and ECDH), PEM/DER keys that OpenSSL reads, `Pkcs12` (.pfx files) |
-| Compression | `Gzip`, `Zlib`, `Deflate` (levels 0-9; decompression limits against "zip bombs"), `ZipWriter` and `ZipArchive` (Zip64 for big archives) |
+| Cryptography | `SecureRandom` (the OS's generator: bytes, numbers, tokens, UUIDs), `Crypto` (encrypt/decrypt with a key, HKDF, PBKDF2, HMAC), `Password` (hash and verify), `AesGcm`, `ChaCha20Poly1305`, `X25519` (key agreement), `Ed25519` (signatures), `RsaPrivateKey` / `RsaPublicKey` (PKCS#1 v1.5 and PSS signatures, OAEP encryption), `EcdsaPrivateKey` / `EcdsaPublicKey` (P-256, P-384 and P-521 signatures and ECDH), PEM/DER keys that OpenSSL reads, plain or password-protected, `Pkcs12` (.pfx files) |
+| Compression | `Gzip`, `Zlib`, `Deflate` (levels 0-9; decompression limits against "zip bombs"), `ZipWriter` and `ZipArchive` (Zip64 for big archives, password-protected entries with AES) |
 | Logging | `Log` and named `Logger`s: levels (also via the `NOVA_LOG` environment variable), text or JSON lines, structured fields |
 | Threads | `ThreadPool` (fixed workers, `execute`, `waitAll`), `Once`, plus the concurrency features above |
 | Networking | `TcpListener` / `TcpConnection`, `UdpSocket`, `Dns.lookup`, `TlsListener` / `TlsConnection` (TLS 1.2 and 1.3 with the OS's TLS and certificate store, ALPN), `WebSocket` (`ws://` and `wss://`) |
@@ -1340,10 +1346,11 @@ val sig = Ed25519.sign(ref me.secretKey, ref msg)
 Ed25519.verify(ref me.publicKey, ref msg, ref sig)           // true
 
 // signatures and encryption with public keys (keys in PEM that OpenSSL reads too)
-val key = EcdsaPrivateKey.generate()                     // or RsaPrivateKey.generate(2048)
+val key = EcdsaPrivateKey.generate()                     // P-256; or generate("P-384"), RsaPrivateKey.generate(2048)
 val signed = key.sign(ref msg)
 println(key.publicKey().verify(ref msg, ref signed))     // true
-Fs.writeText("key.pem", key.toPem())!!
+Fs.writeText("key.pem", key.toPem("a passphrase"))!!     // encrypted; toPem() for a plain key
+val again = EcdsaPrivateKey.fromPem(Fs.readText("key.pem")!!, "a passphrase")!!
 val rsa = RsaPrivateKey.fromPem(Fs.readText("rsa.pem")!!)!!
 val secret = rsa.publicKey().encrypt(ref "meet at noon".toBytes())!!     // RSA-OAEP
 ```
@@ -1525,8 +1532,12 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | `nova new`, `nova fmt`, packages from Git (`nova add/update/remove`, `nova.lock`), a language server for any editor (`nova lsp`), the VS Code extension, the documentation website | **done** |
 
-After 1.0: HTTP/3, P-384 and P-521 keys, encrypted PEM keys and zip entries, a debugger
-integration, and a central package index.
+Version 1.1 added source-level debugging, faster builds, one-line installers, a package index,
+P-384 and P-521 keys, password-protected keys and zip entries, a scalable HTTP server, lists in
+`const fun`, and a security review with fuzz and OpenSSL comparison tests.
+
+Still to come: HTTP/3, `@Reflect` on generic classes, reference-type classes (shared objects
+without `Shared`/`Rc`), and a compiler backend of Nova's own instead of Rust.
 
 ### Known limits
 
@@ -1571,8 +1582,8 @@ Reflection and compile-time limits:
 - `@Reflect` isn't available on generic classes, interfaces or objects. Methods with type
   parameters, function parameters or `mut ref` parameters can't be called through reflection.
 - Values read through reflection are copies placed in an `Any`.
-- `const fun` works with Int, Float, Bool, String and Char values (not lists or objects) and
-  must be a top-level function.
+- `const fun` works with Int, Float, Bool, String and Char values and Lists of them (not maps
+  or objects) and must be a top-level function.
 - Each running generator (`seq { }`) uses its own thread while a consumer is reading it, like
   async tasks do; it stops as soon as the consumer stops asking.
 - Context parameters work on top-level functions (not on methods, extensions or async
@@ -1582,12 +1593,17 @@ Standard library limits:
 
 - HTTP/2 works over TLS (client and server); plain `http://` stays HTTP/1.1. WebSockets use
   HTTP/1.1 connections. There's no HTTP/3.
-- The HTTP server uses one thread per open connection (up to 1024 at once). That's fine for
-  services and tools, not for tens of thousands of idle connections.
+- The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
+  connection that has gone quiet gives its thread back and waits in one poller thread. So a
+  server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
+  test). HTTPS connections keep their thread while open.
 - On macOS, TLS clients use Nova's own TLS 1.3 client, with the system checking certificates
   (and Apple's TLS for servers that only speak TLS 1.2); TLS servers need OpenSSL 3 from Homebrew.
-- Public keys: RSA (2048 to 8192 bits) and the P-256 curve, with SHA-256. P-384, P-521 and
-  encrypted PEM keys aren't supported. Encrypted zip entries aren't supported.
+- Public keys: RSA (2048 to 8192 bits) and the P-256, P-384 and P-521 curves. Password-protected
+  PEM keys use AES (PKCS#8 with PBES2, or OpenSSL's older format); 3DES-encrypted keys need
+  converting first (Nova's error message gives the command).
+- Encrypted zip entries: AES (written and read, the WinZip format) and the old ZipCrypto
+  (read only, because it is weak).
 - Time zone abbreviations come from the OS: on Windows they're ICU's (often `GMT+3`) rather than
   the database's (`+03`).
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
