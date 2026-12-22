@@ -14,7 +14,7 @@ sys.path.insert(0, ROOT)
 
 # README "## " sections -> pages. The first page also gets the text before the first section.
 PAGES = [
-    ("index.html", "Introduction", ["Requirements", "Quick start"]),
+    ("index.html", "Introduction", ["Requirements", "Install", "Quick start"]),
     ("projects.html", "Projects and packages", ["Projects, packages and formatting"]),
     ("editors.html", "Editors", ["Editors", "@docs/editors.md"]),
     ("debugging.html", "Debugging", ["@docs/debugging.md"]),

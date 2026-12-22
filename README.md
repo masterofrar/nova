@@ -47,15 +47,43 @@ package manager and a language server for any editor.
 
 No internet access is needed to build Nova programs.
 
+## Install
+
+One command installs everything Nova needs, puts `nova` on your PATH and compiles Nova's
+runtime once so your first build is quick. Run it again to update. What it does:
+
+- installs Python 3, Rust and a C linker if they're missing (the Visual Studio C++ build tools
+  on Windows, Apple's Command Line Tools on macOS)
+- installs Nova into `~/.nova` (`%LOCALAPPDATA%\Nova` on Windows) and adds the VS Code
+  extension if VS Code is installed
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/masterofrar/nova/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/masterofrar/nova/main/install.ps1 | iex
+```
+
+From a downloaded copy of Nova, run `setup-windows.bat` (double-click) or
+`sh setup-mac-linux.sh` instead. They run the same installer with the files in that folder.
+To remove Nova, run `sh install.sh --uninstall` or `.\install.ps1 -Uninstall`.
+
+Then open a new terminal:
+
+```sh
+nova new hello
+cd hello
+nova run
+```
+
 ## Quick start
 
-**Easiest:** run the setup script. It installs Python and Rust if they're missing, then runs
-the examples.
-
-- Windows: double-click `setup-windows.bat`
-- macOS and Linux: in a terminal in this folder, run `sh setup-mac-linux.sh`
-
-Or do it by hand:
+Inside the Nova folder you can also run the compiler directly:
 
 ```sh
 ./nova run examples/hello.nv          # compile and run

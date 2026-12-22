@@ -52,14 +52,14 @@ function Find-Python {
     foreach ($c in @("python", "py")) {
         if (Has $c) {
             $v = & $c -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $v -and [version]$v -ge [version]"3.9") { return (Get-Command $c).Source }
+            if ($LASTEXITCODE -eq 0 -and $v -and [version]$v -ge [version]"3.10") { return (Get-Command $c).Source }
         }
     }
     return $null
 }
 $python = Find-Python
 if (-not $python) {
-    if (-not $winget) { Fail "please install Python 3.9 or newer from https://www.python.org, then run this again" }
+    if (-not $winget) { Fail "please install Python 3.10 or newer from https://www.python.org, then run this again" }
     Say "Installing Python 3.12..."
     winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements | Out-Host
     Refresh-Path

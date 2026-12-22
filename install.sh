@@ -75,10 +75,10 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
   fi
   say "Installing Python 3 with your package manager (it may ask for your password)..."
-  pkg_install python3 python3 python python3 python3 || fail "please install Python 3.9 or newer, then run this again"
+  pkg_install python3 python3 python python3 python3 || fail "please install Python 3.10 or newer, then run this again"
 fi
-python3 -c 'import sys; assert sys.version_info >= (3, 9)' 2>/dev/null \
-  || fail "Nova needs Python 3.9 or newer (found $(python3 --version 2>&1))"
+python3 -c 'import sys; assert sys.version_info >= (3, 10)' 2>/dev/null \
+  || fail "Nova needs Python 3.10 or newer (found $(python3 --version 2>&1))"
 say "$(python3 --version)"
 
 # ---------------------------------------------------------------- a C linker

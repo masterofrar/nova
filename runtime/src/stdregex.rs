@@ -232,7 +232,7 @@ fn item_hit(it: &Item, c: char, icase: bool) -> bool {
     }
 }
 
-struct Program { root: Vec<Vec<Node>>, ngroups: usize, names: Vec<(String, usize)>, flags: Flags, anchored: bool }
+struct Program { root: Vec<Vec<Node>>, ngroups: usize, names: Vec<(String, usize)>, flags: Flags, anchored: bool, required: Vec<char> }
 
 struct M<'p> { p: &'p Program, t: &'p [char], caps: RefCell<Vec<Option<(usize, usize)>>>, steps: Cell<u64>, deep: Cell<bool> }
 
@@ -373,6 +373,19 @@ fn with_stack_guard<T>(allowed: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Characters every match must contain (so a text without one of them can't match, and the
+/// search can stop at once instead of trying every start position).
+fn required_chars(seq: &[Node], out: &mut Vec<char>) {
+    for n in seq {
+        match n {
+            Node::Ch(c) => out.push(*c),
+            Node::Group(branches, _) if branches.len() == 1 => required_chars(&branches[0], out),
+            Node::Repeat(inner, lo, _, _) if *lo >= 1 => required_chars(std::slice::from_ref(&**inner), out),
+            _ => {}
+        }
+    }
+}
+
 /// A compiled regular expression.
 #[derive(Clone)]
 pub struct NRegex(Arc<Program>, Str);
@@ -405,7 +418,11 @@ impl NRegex {
         let root = p.alt()?;
         if p.i < p.c.len() { return Err(p.err("unmatched ')'")); }
         let anchored = root.iter().all(|b| matches!(b.first(), Some(Node::Start))) && !p.flags.multiline;
-        Ok(NRegex(Arc::new(Program { root, ngroups: p.ngroups, names: p.names, flags: p.flags, anchored }), pattern))
+        let mut required = vec![];
+        if !p.flags.icase && root.len() == 1 { required_chars(&root[0], &mut required); }
+        required.sort_unstable();
+        required.dedup();
+        Ok(NRegex(Arc::new(Program { root, ngroups: p.ngroups, names: p.names, flags: p.flags, anchored, required }), pattern))
     }
     pub fn new(pattern: Str, ignoreCase: bool, multiline: bool) -> NRegex {
         match Self::compile(pattern, ignoreCase, multiline) { Ok(r) => r, Err(e) => panic!("{}", e.as_str()) }
@@ -416,6 +433,8 @@ impl NRegex {
     /// the stack (which aborts the program). Short texts match on this thread with a guard;
     /// long ones on a thread with a stack sized for the text. Past that, a clear error.
     fn at(&self, t: &Arc<Vec<char>>, from: usize, full: bool) -> Option<NRegexMatch> {
+        let rest = t.get(from..).unwrap_or(&[]);
+        if self.0.required.iter().any(|c| !rest.contains(c)) { return None; }
         if let Ok(r) = with_stack_guard(256 * 1024, || self.at_inner(t, from, full)) { return r; }
         let cap: usize = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 128 << 20 };
         // depth grows with the text and with the pattern's length (one step per item)
