@@ -1,0 +1,29 @@
+// @Reflect and @derive(Json) on generic classes: a description per Box<Int>, Box<String>...
+
+@Reflect
+data class Box<T>(val label: String, var value: T) {
+    fun describe(): String = "$label=$value"
+}
+
+@derive(Json)
+data class Pair2<A, B>(val first: A, val second: B)
+
+data class Point(val x: Int, val y: Int)
+
+fun main() {
+    val b = Box("n", 42)
+    val t = Reflect.typeOf(b)!!
+    println("${t.name} fields=${t.fields.map { "${it.name}: ${it.typeName}" }}")
+    println(Reflect.get(b, "value"))
+    println(Reflect.call(b, "describe"))
+    println(Json.encodeText(b))
+    val back = Json.decodeText<Box<String>>("{\"label\": \"s\", \"value\": \"hi\"}")!!
+    println(back)
+    println(Reflect.typeOf(back)!!.name)
+    val p = Pair2(1, listOf("a", "b"))
+    println(p.toJson())
+    println(Json.decodeText<Pair2<Int, List<String>>>("{\"first\": 5, \"second\": [\"x\"]}")!!)
+    var mb = Box("m", 1.5)
+    Reflect.set(mut ref mb, "value", 2.5)!!
+    println(mb)
+}

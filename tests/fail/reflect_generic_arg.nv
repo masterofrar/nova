@@ -1,0 +1,10 @@
+// expect: isn't JsonCodable, which 'Box' requires of T
+@Reflect
+class Box<T>(val value: T)
+
+class Plain(val n: Int)
+
+fun main() {
+    val b = Box(Plain(1))
+    println(b.value.n)
+}

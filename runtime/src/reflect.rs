@@ -81,7 +81,86 @@ pub fn reflect_register(types: &'static [&'static NTypeDesc], unbox: Unbox, unbo
 fn registry() -> Option<&'static Registry> { REGISTRY.get() }
 
 fn find_by_id(id: TypeId) -> Option<&'static NTypeDesc> {
-    registry()?.types.iter().copied().find(|d| (d.type_id)() == id)
+    if let Some(d) = registry().and_then(|r| r.types.iter().copied().find(|d| (d.type_id)() == id)) { return Some(d); }
+    GENERIC.lock().unwrap().iter().copied().find(|d| (d.type_id)() == id)
+}
+
+/// Descriptions of generic @Reflect classes, one per type arguments used (Box<Int>, Box<String>):
+/// made the first time each is needed, then kept.
+static GENERIC: std::sync::Mutex<Vec<&'static NTypeDesc>> = std::sync::Mutex::new(Vec::new());
+
+pub fn reflect_generic<T: 'static>(make: fn() -> NTypeDesc) -> &'static NTypeDesc {
+    let id = TypeId::of::<T>();
+    {
+        let g = GENERIC.lock().unwrap();
+        if let Some(d) = g.iter().copied().find(|d| (d.type_id)() == id) { return d; }
+    }
+    let d: &'static NTypeDesc = Box::leak(Box::new(make()));
+    let mut g = GENERIC.lock().unwrap();
+    if let Some(old) = g.iter().copied().find(|d| (d.type_id)() == id) { return old; }
+    g.push(d);
+    d
+}
+
+/// The Nova name of a Rust type, for type arguments in descriptions: i64 -> Int,
+/// alloc::vec::Vec<nova_rt::Str> -> List<String>, app::Point -> Point.
+pub fn nova_type_name<T: 'static>() -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(TypeId, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let id = TypeId::of::<T>();
+    if let Some(n) = NAMES.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, n)| *n) { return n; }
+    let n: &'static str = Box::leak(rust_to_nova(std::any::type_name::<T>()).into_boxed_str());
+    NAMES.lock().unwrap().push((id, n));
+    n
+}
+
+fn rust_to_nova(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("core::option::Option<").and_then(|r| r.strip_suffix('>')) {
+        return format!("{}?", rust_to_nova(inner));
+    }
+    let (head, args) = match t.find('<') {
+        Some(i) if t.ends_with('>') => (&t[..i], Some(&t[i + 1..t.len() - 1])),
+        _ => (t, None),
+    };
+    let last = head.rsplit("::").next().unwrap_or(head);
+    let name = match (head, last) {
+        (_, "i64") => "Int", (_, "f64") => "Float", (_, "bool") => "Bool", (_, "char") => "Char",
+        (_, "i8") => "Int8", (_, "i16") => "Int16", (_, "i32") => "Int32", (_, "u8") => "UInt8",
+        (_, "u16") => "UInt16", (_, "u32") => "UInt32", (_, "u64") => "UInt64", (_, "f32") => "Float32",
+        (_, "Str") => "String", (_, "Vec") => "List", (_, "NMap") => "Map", (_, "NSet") => "Set", (_, "NAny") => "Any",
+        (_, "()") => "Unit",
+        _ => last,
+    };
+    match args {
+        None => name.to_string(),
+        Some(a) => {
+            // split the arguments at top-level commas
+            let (mut parts, mut depth, mut cur) = (vec![], 0, String::new());
+            for c in a.chars() {
+                match c { '<' => depth += 1, '>' => depth -= 1, ',' if depth == 0 => { parts.push(std::mem::take(&mut cur)); continue } _ => {} }
+                cur.push(c);
+            }
+            parts.push(cur);
+            format!("{}<{}>", name, parts.iter().map(|p| rust_to_nova(p)).collect::<Vec<_>>().join(", "))
+        }
+    }
+}
+
+/// A type written with type parameters ("List<T>"), with the parameters replaced.
+pub fn subst_type(ty: &str, params: &[(&str, &'static str)]) -> &'static str {
+    let mut out = String::new();
+    let mut word = String::new();
+    let flush = |w: &mut String, out: &mut String| {
+        if !w.is_empty() {
+            out.push_str(params.iter().find(|(p, _)| p == w).map(|(_, v)| *v).unwrap_or(w));
+            w.clear();
+        }
+    };
+    for c in ty.chars() {
+        if c.is_alphanumeric() || c == '_' { word.push(c); } else { flush(&mut word, &mut out); out.push(c); }
+    }
+    flush(&mut word, &mut out);
+    Box::leak(out.into_boxed_str())
 }
 
 /// The concrete value behind `v`, looking through `Any` and boxed open classes / interfaces.
@@ -253,7 +332,11 @@ impl NReflect {
             .or_else(|| types.iter().find(|d| d.name == n))
             .map(|d| NTypeInfo(d))
     }
-    pub fn types() -> Vec<NTypeInfo> { registry().map(|r| r.types.iter().map(|d| NTypeInfo(d)).collect()).unwrap_or_default() }
+    pub fn types() -> Vec<NTypeInfo> {
+        let mut v: Vec<NTypeInfo> = registry().map(|r| r.types.iter().map(|d| NTypeInfo(d)).collect()).unwrap_or_default();
+        v.extend(GENERIC.lock().unwrap().iter().map(|d| NTypeInfo(d)));
+        v
+    }
     pub fn get<T: 'static>(target: &T, field: Str) -> Result<Option<NAny>, NReflectError> {
         let v = concrete(target);
         (desc_of(v, "this value")?.get)(v, field.as_str())

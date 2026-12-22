@@ -70,7 +70,9 @@ class ReflectGen:
     def boxable(self, t):
         """Can a value of t be put into an Any?"""
         t = strip_ref(t)
-        if isinstance(t, (FnTy, TVar)) or t in (UNIT, NOTHING, ERROR, None):
+        if isinstance(t, TVar):
+            return t in getattr(self, "class_tvars", ())
+        if isinstance(t, FnTy) or t in (UNIT, NOTHING, ERROR, None):
             return False
         if isinstance(t, NullableTy):
             return self.boxable(t.inner)
@@ -148,11 +150,17 @@ class ReflectGen:
 
     def gen_class(self, info):
         cg, name = self.cg, info.name
-        rname = name
+        # a generic class gets generic functions and a description per instantiation
+        self.class_tvars = list(info.tparams)
+        gd = cg.gparams(info) if info.tparams else ""          # <T: bounds>
+        ga = cg.gparams(info, bounds=False) if info.tparams else ""
+        tf = ("::" + ga) if ga else ""                         # turbofish ::<T>
+        rname = name + ga
+        self.g = (gd, tf, rname)
         fields = self.fields_with_paths(info)
         anns = {f.name: self.c.field_annotations(k, f.name) for f, _, k in fields}
         # ---- get
-        self.emit(f"fn __refl_get_{name}(__v: &dyn ::std::any::Any, __f: &str) -> Result<Option<NAny>, NReflectError> {{")
+        self.emit(f"fn __refl_get_{name}{gd}(__v: &dyn ::std::any::Any, __f: &str) -> Result<Option<NAny>, NReflectError> {{")
         self.emit(f"    let __o = __v.downcast_ref::<{rname}>().unwrap();")
         self.emit("    match __f {")
         for f, path, _ in fields:
@@ -164,7 +172,7 @@ class ReflectGen:
         self.emit("    }")
         self.emit("}")
         # ---- set
-        self.emit(f"fn __refl_set_{name}(__v: &mut dyn ::std::any::Any, __f: &str, __x: Option<NAny>) -> Result<(), NReflectError> {{")
+        self.emit(f"fn __refl_set_{name}{gd}(__v: &mut dyn ::std::any::Any, __f: &str, __x: Option<NAny>) -> Result<(), NReflectError> {{")
         self.emit(f"    let __o = __v.downcast_mut::<{rname}>().unwrap();")
         self.emit("    match __f {")
         for f, path, _ in fields:
@@ -184,7 +192,7 @@ class ReflectGen:
         self.emit("}")
         # ---- call
         methods = [m for m in self.methods_of(info) if self.callable(m)]
-        self.emit(f"fn __refl_call_{name}(mut __t: NTarget, __m: &str, __a: &Vec<NAny>) -> Result<Option<NAny>, NReflectError> {{")
+        self.emit(f"fn __refl_call_{name}{gd}(mut __t: NTarget, __m: &str, __a: &Vec<NAny>) -> Result<Option<NAny>, NReflectError> {{")
         self.emit("    match __m {")
         for m in methods:
             lines = [f"reflect_argc({q(name + '.' + m.name)}, {len(m.params)}, __a.len())?;"]
@@ -213,7 +221,7 @@ class ReflectGen:
         # ---- construct
         can_construct = not (info.is_abstract or "object" in info.modifiers or "object_value" in info.modifiers
                              or getattr(info, "private_ctor", False))
-        self.emit(f"fn __refl_construct_{name}(__m: &NMap<Str, NAny>) -> Result<NAny, NReflectError> {{")
+        self.emit(f"fn __refl_construct_{name}{gd}(__m: &NMap<Str, NAny>) -> Result<NAny, NReflectError> {{")
         if can_construct:
             names = []
             for i, p in enumerate(info.ctor_params):
@@ -232,7 +240,7 @@ class ReflectGen:
                     self.emit(f"    let __c{i}: {cg.rty(p.ty)} = match map_get(__m, {q(p.name)}) {{ Some(__x) => {conv}, None => {miss} }};")
                 names.append(f"__c{i}")
             else:
-                self.emit(f"    Ok(NAny::new({rname}::__make({', '.join(names)})))")
+                self.emit(f"    Ok(NAny::new(<{rname}>::__make({', '.join(names)})))")
         else:
             self.emit(f"    reflect_not_supported(\"{name} can't be constructed through reflection\")")
         self.emit("}")
@@ -252,6 +260,34 @@ class ReflectGen:
             mdesc.append(f"NMethodDesc {{ name: {q(m.name)}, params: &[{ps}], ret: {q(str(r) if r not in (None, UNIT) else 'Unit')}, "
                          f"is_mut: {str(bool(m.is_mut)).lower()}, annotations: {annots_code(getattr(m.decl, 'annotations', []))} }}")
         supers = ([info.base.name] if info.base else []) + [i.name for i in info.interfaces]
+        if info.tparams:
+            # made at run time for each Box<Int>, Box<String>...: names with the real type arguments
+            params = "&[" + ", ".join(f"({q(tv.name)}, nova_rt::nova_type_name::<{tv.name}>())" for tv in info.tparams) + "]"
+            sub = lambda text: f"nova_rt::subst_type({q(text)}, __p)"
+            fdesc = [re.sub(r'ty: ("(?:[^"\\]|\\.)*")', lambda m: f"ty: {sub(json.loads(m.group(1)))}", x) for x in fdesc]
+            mdesc = [re.sub(r'(ty|ret): ("(?:[^"\\]|\\.)*")', lambda m: f"{m.group(1)}: {sub(json.loads(m.group(2)))}", x)
+                     .replace("params: &[", "params: ::std::boxed::Box::leak(vec![").replace("}], ret:", "}].into_boxed_slice()), ret:")
+                     .replace("params: ::std::boxed::Box::leak(vec![], ret:", "params: &[], ret:") for x in mdesc]
+            mdesc = [x.replace("params: &[]", "params: &[]") for x in mdesc]
+            disp = f"{shown(name)}<{', '.join(tv.name for tv in info.tparams)}>"
+            self.emit(f"fn __reflect_desc_{name}{gd}() -> NTypeDesc {{")
+            self.emit(f"    let __p: &[(&str, &'static str)] = {params};")
+            self.emit("    NTypeDesc {")
+            self.emit(f"    name: {sub(disp)}, module: {q(module_of(info.decl))}, kind: {q(kind)},")
+            self.emit(f"    fields: ::std::boxed::Box::leak(vec![{', '.join(fdesc)}].into_boxed_slice()),")
+            self.emit(f"    methods: ::std::boxed::Box::leak(vec![{', '.join(mdesc)}].into_boxed_slice()),")
+            self.emit(f"    cases: &[], members: &[], supertypes: &[{', '.join(q(x) for x in supers)}],")
+            self.emit(f"    annotations: {annots_code(getattr(info.decl, 'annotations', []))},")
+            self.emit(f"    type_id: || ::std::any::TypeId::of::<{rname}>(),")
+            self.emit(f"    get: __refl_get_{name}{tf}, set: __refl_set_{name}{tf}, call: __refl_call_{name}{tf}, construct: __refl_construct_{name}{tf},")
+            self.emit("    enum_value: no_enum_value,")
+            self.emit(f"    to_json: |__v| NJsonCodec::to_json(__v.downcast_ref::<{rname}>().unwrap()),")
+            self.emit("    }")
+            self.emit("}")
+            self.emit(f"impl{gd} NReflectType for {rname} {{ fn type_desc() -> &'static NTypeDesc {{ "
+                      f"nova_rt::reflect_generic::<{rname}>(__reflect_desc_{name}{tf}) }} }}")
+            self.class_tvars = []
+            return
         self.emit(f"static __REFLECT_{name}: NTypeDesc = NTypeDesc {{")
         self.emit(f"    name: {q(shown(name))}, module: {q(module_of(info.decl))}, kind: {q(kind)},")
         self.emit(f"    fields: &[{', '.join(fdesc)}],")
@@ -265,6 +301,7 @@ class ReflectGen:
         self.emit("};")
         self.emit(f"impl NReflectType for {rname} {{ fn type_desc() -> &'static NTypeDesc {{ &__REFLECT_{name} }} }}")
         self.descs.append(f"__REFLECT_{name}")
+        self.class_tvars = []
 
     def json_name(self, anns, fname):
         n = D.ann_arg(anns, "Json")
@@ -272,7 +309,8 @@ class ReflectGen:
 
     def gen_class_codec(self, info, fields, anns):
         cg, name = self.cg, info.name
-        self.emit(f"impl NJsonCodec for {name} {{")
+        gd, tf, rname = getattr(self, "g", ("", "", name))
+        self.emit(f"impl{gd} NJsonCodec for {rname} {{")
         self.emit("    fn to_json(&self) -> NJson {")
         self.emit("        let mut __o: Vec<(String, NJson)> = Vec::new();")
         for f, path, _ in fields:
@@ -315,7 +353,7 @@ class ReflectGen:
                 self.emit(f"        let __c{i}: {cg.rty(p.ty)} = match json_field(__o, {q(jn)}) {{ "
                           f"Some(__x) => NJsonCodec::from_json(__x, &json_sub(__path, {q(jn)}))?, None => {miss} }};")
             args.append(f"__c{i}")
-        self.emit(f"        let mut __r = {name}::__make({', '.join(args)});")
+        self.emit(f"        let mut __r = <{rname}>::__make({', '.join(args)});")
         # body `var` properties that JSON can set after construction
         ctor_names = {p.name for p in info.ctor_params}
         for f, path, k in fields:
@@ -401,7 +439,13 @@ class ReflectGen:
         self.emit("    None")
         self.emit("}")
         self.emit(f"static __NOVA_TYPES: [&'static NTypeDesc; {len(self.descs)}] = [{', '.join('&' + d for d in self.descs)}];")
-        self.emit("pub fn __nova_init() { nova_rt::reflect_register(&__NOVA_TYPES, __nova_unbox, __nova_unbox_mut); }")
+        self.emit("pub fn __nova_init() {")
+        self.emit("    nova_rt::reflect_register(&__NOVA_TYPES, __nova_unbox, __nova_unbox_mut);")
+        # each Box<Int>, Box<String>... of a generic @Reflect class that the program names, so
+        # Reflect.typeOf finds values made anywhere (even inside generic code)
+        for rt in sorted(getattr(self.cg, "reflect_insts", ())):
+            self.emit(f"    let _ = <{rt} as NReflectType>::type_desc();")
+        self.emit("}")
 
 
 def rid_(name):

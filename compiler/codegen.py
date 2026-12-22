@@ -96,6 +96,22 @@ ASYNC_STATIC = {("NTcpConnection", "connect")}
 WRAP_OPS = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
 
 
+def has_tvars(t, depth=0):
+    """Does the type mention a type parameter anywhere?"""
+    if isinstance(t, TVar):
+        return True
+    if t is None or depth > 20:
+        return False
+    for attr in ("args", "elem", "k", "v", "inner", "params", "ret", "elems"):
+        x = getattr(t, attr, None)
+        if isinstance(x, (list, tuple)):
+            if any(has_tvars(y, depth + 1) for y in x):
+                return True
+        elif x is not None and not isinstance(x, (str, int, bool)) and has_tvars(x, depth + 1):
+            return True
+    return False
+
+
 class Ctx:
     """Code generation context for one function body."""
 
@@ -179,6 +195,13 @@ class Gen:
 
     def rty(self, t, pos="storage"):
         """Rust type for a Nova type. pos: storage | param | ret."""
+        r = self.rty_(t, pos)
+        if isinstance(t, ClassTy) and t.args and getattr(t.info, "reflect", False) and t.info.tparams \
+                and not has_tvars(t) and self.c.json_codable(t):
+            self.__dict__.setdefault("reflect_insts", set()).add(self.rty_unboxed(t) if t.info.boxed else r)
+        return r
+
+    def rty_(self, t, pos="storage"):
         if t is None:
             return "()"
         if isinstance(t, RefTy):

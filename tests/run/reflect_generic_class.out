@@ -1,0 +1,9 @@
+Box<Int> fields=[label: String, value: Int]
+Ok(42)
+Ok(n=42)
+{"label":"n","value":42}
+Box(label=s, value=hi)
+Box<String>
+{"first":1,"second":["a","b"]}
+Pair2(first=5, second=[x])
+Box(label=m, value=2.5)

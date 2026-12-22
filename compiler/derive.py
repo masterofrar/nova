@@ -107,8 +107,8 @@ def parse_members(src, label):
 def expand(d, derives, decls, err):
     """Append the generated members of @derive(Ord / Default / Json) to class declaration d."""
     name = d.name
-    if d.type_params and derives & {"Ord", "Default", "Json"}:
-        err(f"@derive({', '.join(sorted(derives & {'Ord', 'Default', 'Json'}))}) isn't supported on generic classes yet", d.loc)
+    if d.type_params and derives & {"Ord", "Default"}:
+        err(f"@derive({', '.join(sorted(derives & {'Ord', 'Default'}))}) isn't supported on generic classes yet", d.loc)
         return
     label = f"<derive {name}>"
     members, statics = [], []
@@ -137,6 +137,7 @@ def expand(d, derives, decls, err):
         statics.append(f"fun default(): {name} = {name}({', '.join(args)})")
     if "Json" in derives:
         members.append("fun toJson(): Json = Json.encode(this)")
+    if "Json" in derives and not d.type_params:      # generic: Json.decode<Box<Int>>(json)
         statics.append(f"fun fromJson(json: Json): Result<{name}, String> = Json.decode<{name}>(json)")
         statics.append(f"fun fromJsonText(text: String): Result<{name}, String> = Json.decodeText<{name}>(text)")
     if not members and not statics:

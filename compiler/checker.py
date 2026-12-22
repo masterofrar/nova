@@ -138,8 +138,7 @@ class Checker:
                 if ci.reflect and (d.kind == "interface" or "object" in d.modifiers):
                     self.err(f"@Reflect goes on classes, enums and unions, not on {'interfaces' if d.kind == 'interface' else 'objects'}", d.loc)
                     ci.reflect = False
-                if ci.reflect and d.type_params:
-                    self.err("@Reflect isn't supported on generic classes yet", d.loc)
+
                     ci.reflect = False
                 if ci.derives and nat is None:
                     D.expand(d, ci.derives, decls, self.err)
@@ -164,6 +163,10 @@ class Checker:
             for (tn, bound) in info.decl.type_params:
                 if bound is not None:
                     info.tvars[tn].bound = self.resolve_type(bound, info.tvars)
+                elif getattr(info, "reflect", False):
+                    # a generic @Reflect class reads and writes its T values as JSON and through
+                    # reflection, so its type arguments must be JSON-able: Box<Int>, Box<Point>
+                    info.tvars[tn].bound = JSONABLE
         for info in self.classes.values():
             d = info.decl
             if d.base:
@@ -3198,7 +3201,9 @@ class Checker:
         if isinstance(t, ClassTy):
             if getattr(t.info, "native", None) in ("NJson", "NBigInt", "NDecimal", "NDateTime", "NDuration"):
                 return True
-            return getattr(t.info, "reflect", False) and not t.info.tparams
+            if not getattr(t.info, "reflect", False):
+                return False
+            return not t.info.tparams or all(self.json_codable(a) for a in t.args)
         if isinstance(t, TVar):
             return t.bound in (REFLECTABLE, JSONABLE)
         return False
