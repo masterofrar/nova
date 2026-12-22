@@ -429,6 +429,11 @@ struct Server {
     idle: Mutex<Option<Arc<Idle>>>,       // keep-alive connections waiting for their next request
 }
 
+/// Setting a read timeout on the stream a server connection reads from.
+trait ReadTimeout { fn read_timeout(&self, d: Option<std::time::Duration>); }
+impl ReadTimeout for TcpStream { fn read_timeout(&self, d: Option<std::time::Duration>) { let _ = self.set_read_timeout(d); } }
+impl ReadTimeout for ArcTls { fn read_timeout(&self, _: Option<std::time::Duration>) {} }
+
 // ---------------------------------------------------------------- idle connections
 //
 // A plain-HTTP keep-alive connection that has been quiet for IDLE_AFTER gives its thread back
@@ -684,8 +689,7 @@ impl NHttpServer {
                     let _ = c.set_read_timeout(None);
                     Box::new(move || { let _ = c.shutdown(Shutdown::Both); })
                 });
-                let quiet = st.try_clone().ok();
-                if let Some(reader) = self.serve_stream(BufReader::new(st), w, remote, upgrade, quiet) {
+                if let Some(reader) = self.serve_stream(BufReader::new(st), w, remote, upgrade, true) {
                     let st = reader.into_inner();
                     let _ = st.set_read_timeout(None);
                     self.park(st);           // false (too many idle): it is dropped, which closes it
@@ -701,7 +705,7 @@ impl NHttpServer {
                     t2.set_timeout(None);
                     Box::new(move || t2.close())
                 });
-                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade, None);
+                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade, false);
                 t.close();
             }
         }
@@ -710,19 +714,20 @@ impl NHttpServer {
     /// Serve requests until the connection closes. With `quiet` (plain TCP), a keep-alive
     /// connection that stays quiet for IDLE_AFTER between requests is handed back (Some) to be
     /// parked rather than holding this thread.
-    fn serve_stream<R: Read + Send + 'static, W: Write + Send + 'static>(&self, mut r: BufReader<R>, mut w: W, remote: String,
+    fn serve_stream<R: Read + ReadTimeout + Send + 'static, W: Write + Send + 'static>(&self, mut r: BufReader<R>, mut w: W, remote: String,
                                                                           upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>,
-                                                                          quiet: Option<TcpStream>) -> Option<BufReader<R>> {
+                                                                          quiet: bool) -> Option<BufReader<R>> {
         let mut upgrade_hook = Some(upgrade);
         let mut first = true;
         loop {
-            if let (Some(q), false) = (&quiet, first) {
+            if quiet && !first {
                 if r.buffer().is_empty() {
                     // wait a little for the next request on this thread, then park the connection;
                     // when many threads are busy, park at once
                     let busy = self.0.active.load(Ordering::Relaxed) >= 256;
                     let wait = if busy { std::time::Duration::from_millis(1) } else { IDLE_AFTER };
-                    let _ = q.set_read_timeout(Some(wait));
+                    // (on the stream itself: on Windows a cloned socket keeps its own timeout)
+                    r.get_ref().read_timeout(Some(wait));
                     match r.fill_buf() {
                         Ok([]) => return None,
                         Ok(_) => {}
@@ -732,7 +737,7 @@ impl NHttpServer {
                         }
                         Err(_) => return None,
                     }
-                    let _ = q.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                    r.get_ref().read_timeout(Some(std::time::Duration::from_secs(15)));
                 }
             }
             first = false;
