@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.0
+
+**Language**
+
+- Ref and shared classes can be `open` or `abstract` and have subclasses: open methods
+  dispatch on the real object, `super` calls work, `is`/`as?` see the real class, and lists
+  of the base class hold any subclass. A subclass of a ref class is a ref class too.
+- `deinit` on ref and shared classes: it runs when the last handle goes away.
+- `@Reflect` and `@derive(Eq, Hash, Ord, Json, Debug, Default)` on ref and shared classes.
+  `@derive(Eq)` compares properties (without it, `==` means the same object); `toJson()`
+  skips `weak` properties and refuses cycles with a clear error.
+
+**Standard library**
+
+- HTTP/3 resumes sessions: a new connection to a server Nova has talked to skips the
+  certificate exchange, and GET, HEAD and OPTIONS requests go out at once (0-RTT). The server
+  answers before the handshake ends (0.5-RTT) and holds other early requests until the client
+  is proven, so replays can't repeat them. `Http.closeConnections()` closes kept connections.
+- The HTTP/3 server checks new clients' addresses with Retry tokens under load (or always,
+  with `NOVA_HTTP3_RETRY=1`), gives clients spare connection ids, and follows a client whose
+  address changes (a new network, NAT rebinding) on the same connection.
+- The HTTP/3 server takes `.p12` certificates (`TlsCertificate.fromPkcs12`): Nova reads
+  PKCS#12 itself, with AES, 3DES and RC2-40 and the MAC checked first.
+
 ## 1.2.0
 
 **Language**

@@ -18,7 +18,7 @@ from . import targets as T
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
 

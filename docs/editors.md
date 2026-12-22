@@ -20,7 +20,7 @@ instead of `python3` and a path like `C:/Users/you/nova/nova`.
 
 ## VS Code
 
-Install `editors/nova-lang-1.2.0.vsix` (Extensions view, `...` menu, **Install from VSIX...**). The
+Install `editors/nova-lang-1.3.0.vsix` (Extensions view, `...` menu, **Install from VSIX...**). The
 extension starts the language server for you. If it can't find Nova, set **Nova: Compiler Path** to
 the `nova` file inside the Nova folder.
 
