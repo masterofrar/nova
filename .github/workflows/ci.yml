@@ -158,6 +158,11 @@ jobs:
         env: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: Nova-Test-1x }
         ports: ["1433:1433"]
         options: --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Nova-Test-1x -i /dev/null" --health-interval 3s --health-retries 60
+      mongo:
+        image: mongo:7
+        env: { MONGO_INITDB_ROOT_USERNAME: nova, MONGO_INITDB_ROOT_PASSWORD: nova }
+        ports: ["27017:27017"]
+        options: --health-cmd "mongosh --quiet --eval 1" --health-interval 3s --health-retries 40
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -172,6 +177,7 @@ jobs:
           NOVA_TEST_MYSQL: mysql://root:nova@127.0.0.1:3306/nova
           NOVA_TEST_MARIADB: mariadb://root:nova@127.0.0.1:3307/nova
           NOVA_TEST_SQLSERVER: sqlserver://sa:Nova-Test-1x@localhost:1433/master?trustServerCertificate=true
+          NOVA_TEST_MONGO: mongodb://nova:nova@localhost:27017/?authSource=admin
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:

@@ -250,3 +250,62 @@ shared class Redis(private val c: RedisConnection) {
         }
     }
 }
+
+// ---------------------------------------------------------------- MongoDB
+
+@native("NMongo")
+class MongoConnection {
+    fun collection(db: String, name: String): MongoCollectionHandle
+    fun runCommand(db: String, cmd: Json): Result<Json, String>
+    fun close()
+    companion {
+        fun connect(url: String): Result<MongoConnection, String>
+    }
+}
+
+@native("NMongoCollection")
+class MongoCollectionHandle {
+    fun insertOne(doc: Json): Result<Json, String>
+    fun insertMany(docs: List<Json>): Result<Int, String>
+    fun find(filter: Json, limit: Int): Result<List<Json>, String>
+    fun findOne(filter: Json): Result<Json?, String>
+    fun updateOne(filter: Json, update: Json): Result<Int, String>
+    fun updateMany(filter: Json, update: Json): Result<Int, String>
+    fun deleteOne(filter: Json): Result<Int, String>
+    fun deleteMany(filter: Json): Result<Int, String>
+    fun count(filter: Json): Result<Int, String>
+    fun drop(): Result<Unit, String>
+}
+
+/// A MongoDB connection, safe to share between threads:
+/// Mongo.connect("mongodb://user:password@host:27017/?authSource=admin") (add &tls=true for TLS).
+shared class Mongo(private val c: MongoConnection) {
+    fun collection(db: String, name: String): MongoCollection = MongoCollection(c.collection(db, name))
+    /// Any command, e.g. command("admin", Json.parse("""{"ping": 1}""")!!); the reply as Json.
+    fun command(db: String, cmd: Json): Result<Json, String> = c.runCommand(db, cmd)
+    fun close() = c.close()
+    companion {
+        fun connect(url: String): Result<Mongo, String> {
+            val c = MongoConnection.connect(url)?
+            return Ok(Mongo(c))
+        }
+    }
+}
+
+/// One collection. Filters and updates are MongoDB's usual documents, as Json:
+/// find(Json.parse("""{"age": {"$gt": 30}}""")!!), updateOne(filter, Json.parse("""{"$set": {"ok": true}}""")!!).
+shared class MongoCollection(private val c: MongoCollectionHandle) {
+    /// Adds an `_id` when the document has none; returns the `_id`.
+    fun insertOne(doc: Json): Result<Json, String> = c.insertOne(doc)
+    fun insertMany(docs: List<Json>): Result<Int, String> = c.insertMany(docs)
+    /// Every match, or the first `limit`.
+    fun find(filter: Json = Json.parse("{}")!!, limit: Int = 0): Result<List<Json>, String> = c.find(filter, limit)
+    fun findOne(filter: Json): Result<Json?, String> = c.findOne(filter)
+    /// How many documents matched.
+    fun updateOne(filter: Json, update: Json): Result<Int, String> = c.updateOne(filter, update)
+    fun updateMany(filter: Json, update: Json): Result<Int, String> = c.updateMany(filter, update)
+    fun deleteOne(filter: Json): Result<Int, String> = c.deleteOne(filter)
+    fun deleteMany(filter: Json): Result<Int, String> = c.deleteMany(filter)
+    fun count(filter: Json = Json.parse("{}")!!): Result<Int, String> = c.count(filter)
+    fun drop(): Result<Unit, String> = c.drop()
+}

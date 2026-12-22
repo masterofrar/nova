@@ -63,6 +63,8 @@ pub mod stdtds;
 pub mod stdodbc;
 pub mod stdredis;
 pub use stdredis::NRedis;
+pub mod stdmongo;
+pub use stdmongo::{NMongo, NMongoCollection};
 
 // ---------------------------------------------------------------- Str
 

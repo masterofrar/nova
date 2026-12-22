@@ -514,3 +514,34 @@ fn fuzz_redis() {
     let seeds: Vec<Vec<u8>> = vec![b"*3\r\n$3\r\nfoo\r\n:42\r\n_\r\n".to_vec(), b"%1\r\n+a\r\n#t\r\n".to_vec(), b"=8\r\ntxt:abcd\r\n".to_vec(), b"|1\r\n+k\r\n+v\r\n,1.5\r\n".to_vec()];
     fuzz("redis replies", &seeds, crate::stdredis::fuzz_reply);
 }
+
+fn op_msg(doc: Vec<u8>) -> Vec<u8> {
+    let mut m = ((doc.len() + 21) as i32).to_le_bytes().to_vec();
+    m.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0]);
+    m.extend_from_slice(&2013i32.to_le_bytes());
+    m.extend_from_slice(&[0, 0, 0, 0, 0]);
+    m.extend(doc);
+    m
+}
+
+#[test]
+fn fuzz_mongo() {
+    use crate::stdmongo::Doc;
+    let hello = op_msg(Doc::new().bool("isWritablePrimary", true).i32("maxWireVersion", 21).i32("ok", 1).end());
+    let row = Doc::new().str("name", "ana").i64("n", 1 << 40).end();
+    let cursor = Doc::new().arr("firstBatch", vec![row.clone()]).i64("id", 0).str("ns", "d.c").end();
+    let mut conv = hello.clone();
+    conv.extend(op_msg(Doc::new().doc("cursor", cursor).i32("ok", 1).end()));
+    let mut err = hello.clone();
+    err.extend(op_msg(Doc::new().i32("ok", 0).str("errmsg", "unknown operator: $bad").i32("code", 2).end()));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("mongo", &[conv.clone(), conv, err], |port| {
+        let r = crate::NMongo::connect(Str::from(format!("mongodb://127.0.0.1:{}/?timeout=1", port)))
+            .and_then(|m| m.collection(Str::from("d"), Str::from("c")).find(crate::NJson::parse(Str::from("{}")).unwrap(), 0));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"name":"ana","n":1099511627776}"#);     // the seed itself works
+        }
+    });
+    let seeds = vec![row, Doc::new().json("x", &crate::NJson::parse(Str::from(r#"{"a": [1, {"$oid": "65f0c0ffee0123456789abcd"}], "d": {"$date": "2024-01-02T03:04:05Z"}}"#)).unwrap()).end()];
+    fuzz("bson", &seeds, crate::stdmongo::fuzz_bson);
+}
