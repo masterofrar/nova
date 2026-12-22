@@ -9,6 +9,7 @@ deleted 2
 true
 the SQL has 1 '?' parameter(s) but 2 value(s) were given
 still works: {"two":2}
+varchar: {"a":"سلام","l":"€’“” café"}
 long text 1000: Ok({"n":1000})
 long text 3000: Ok({"n":3000})
 long text 9000: Ok({"n":9000})
@@ -16,4 +17,7 @@ long text 3000 without TLS: true Ok({"n":3000})
 long text 9000 without TLS: true Ok({"n":9000})
 wrong password: true
 tls: {"encrypt_option":"TRUE"}
+inner: Ok(1)
+nested: outer undo, rows 1
+pool after a block left a transaction open: true, rows 1
 pool works after a dropped connection: true

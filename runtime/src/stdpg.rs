@@ -3,7 +3,7 @@
 use crate::stdsql::*;
 use crate::{NJson, J};
 
-pub struct Pg { link: Link, url: DbUrl, broken: bool }
+pub struct Pg { link: Link, url: DbUrl, broken: bool, status: u8, tag: String }
 
 /// md5(md5(password + user) + salt), the way PostgreSQL's MD5 login wants it.
 pub fn pg_md5(password: &str, user: &str, salt: &[u8]) -> String {
@@ -113,13 +113,16 @@ impl Pg {
         start.extend_from_slice(&body);
         self.send(&start)?;
         let mut scram: Option<Scram> = None;
+        let mut proven = false;      // the server showed it knows the password (SCRAM's last message)
         loop {
             let (t, b) = self.recv()?;
             match t {
                 b'R' => {
                     let mut r = Rd::new(&b);
                     match r.i32()? {
-                        0 => {}
+                        0 => if scram.is_some() && !proven {
+                            return Err("postgres: the server ended the SCRAM login without its signature, so it may not be the real server".into());
+                        },
                         3 => { let mut p = vec![]; cstr(&mut p, &u.password); self.send(&msg(b'p', &p))?; }
                         5 => {
                             let salt = r.take(4)?.to_vec();
@@ -148,12 +151,13 @@ impl Pg {
                         12 => {
                             let s = scram.as_ref().ok_or("postgres: the server sent SCRAM data without a SCRAM login")?;
                             s.check_final(&String::from_utf8_lossy(r.rest())).map_err(|e| format!("postgres: {}", e))?;
+                            proven = true;
                         }
                         n => return Err(format!("postgres: the server wants a login method Nova doesn't support (code {})", n)),
                     }
                 }
                 b'E' => return Err(error_text(&b)),
-                b'Z' => return Ok(()),
+                b'Z' => { self.status = b.first().copied().unwrap_or(b'I'); return Ok(()); }
                 _ => {}       // ParameterStatus, BackendKeyData, NoticeResponse
             }
         }
@@ -165,7 +169,11 @@ impl Pg {
             let (t, b) = self.recv()?;
             match t {
                 b'E' => { if err.is_none() { err = Some(error_text(&b)); } }
-                b'Z' => return match err { Some(e) => Err(e), None => Ok(()) },
+                b'C' => self.tag = String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(&b)).into_owned(),
+                b'Z' => {
+                    self.status = b.first().copied().unwrap_or(b'I');
+                    return match err { Some(e) => Err(e), None => Ok(()) };
+                }
                 _ => {}
             }
         }
@@ -236,7 +244,7 @@ impl Pg {
                     count = tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 }
                 b'E' => { self.drain(Some(error_text(&b)))?; }
-                b'Z' => return Ok((rows, count)),
+                b'Z' => { self.status = b.first().copied().unwrap_or(b'I'); return Ok((rows, count)); }
                 _ => {}
             }
         }
@@ -265,7 +273,7 @@ pub fn connect_pg(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
             _ => return Err("postgres: the server's answer to the TLS request isn't PostgreSQL's".into()),
         }
     }
-    let mut pg = Pg { link, url: u.clone(), broken: false };
+    let mut pg = Pg { link, url: u.clone(), broken: false, status: b'I', tag: String::new() };
     pg.login().map_err(|e| if e.contains("28P01") || e.contains("password authentication failed") {
         format!("{} -- check the user name and password", e)
     } else { e })?;
@@ -278,7 +286,12 @@ impl SqlDriver for Pg {
     fn script(&mut self, sql: &str) -> Result<(), String> { self.simple(sql) }
     fn last_insert_id(&mut self) -> i64 { 0 }
     fn begin(&mut self) -> Result<(), String> { self.simple("BEGIN") }
-    fn commit(&mut self) -> Result<(), String> { self.simple("COMMIT") }
+    fn commit(&mut self) -> Result<(), String> {
+        // PostgreSQL answers COMMIT of a transaction a failed statement aborted with "ROLLBACK"
+        self.simple("COMMIT")?;
+        if self.tag == "ROLLBACK" { return Err("postgres: the transaction was rolled back because a statement in it failed".into()); }
+        Ok(())
+    }
     fn rollback(&mut self) -> Result<(), String> { self.simple("ROLLBACK") }
     fn alive(&mut self) -> bool {
         if self.broken { return false; }
@@ -286,6 +299,7 @@ impl SqlDriver for Pg {
         if !ok { self.broken = true; }
         ok
     }
+    fn in_transaction(&mut self) -> bool { self.status != b'I' }
     fn kind(&self) -> &'static str { "postgres" }
 }
 impl Drop for Pg {
@@ -320,5 +334,20 @@ mod tests {
         assert_eq!(convert(1184, "2024-05-06 07:08:09+05:30"), jstr("2024-05-06T07:08:09+05:30"));
         assert!(matches!(&*convert(3802, "{\"a\": [1]}").0, J::Obj(_)));
         assert!(error_text(b"SERROR\0C28P01\0Mpassword authentication failed for user \"x\"\0\0").contains("(28P01)"));
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    fn m(t: u8, body: &[u8]) -> Vec<u8> { msg(t, body) }
+    #[test] fn pg_scram_needs_the_server_signature() {
+        // the server starts SCRAM, then says "OK" without ever proving it knows the password
+        let mut r = m(b'R', b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+        r.extend(m(b'R', &[0, 0, 0, 0]));
+        r.extend(m(b'Z', b"I"));
+        let port = one_shot(r);
+        let e = connect_pg(&parse_db_url(&format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).err().unwrap();
+        assert!(e.contains("signature"), "{}", e);
     }
 }

@@ -13,6 +13,8 @@ crate::dyn_api! { struct Api ("ODBC") {
     SQLFreeHandle: fn(i16, H) -> R;
     SQLSetEnvAttr: fn(H, i32, P, i32) -> R;
     SQLSetConnectAttrW: fn(H, i32, P, i32) -> R;
+    SQLGetConnectAttrW: fn(H, i32, P, i32, *mut i32) -> R;
+    SQLSetStmtAttrW: fn(H, i32, P, i32) -> R;
     SQLDriverConnectW: fn(H, P, *const u8, i16, *mut u8, i16, *mut i16, u16) -> R;
     SQLDisconnect: fn(H) -> R;
     SQLEndTran: fn(i16, H, i16) -> R;
@@ -95,7 +97,9 @@ impl Odbc {
     }
 }
 
-pub struct Conn { o: &'static Odbc, env: H, dbc: H, autocommit: bool }
+pub struct Conn { o: &'static Odbc, env: H, dbc: H, autocommit: bool, broken: bool }
+
+const TIMEOUT_SECS: usize = 30;     // login, connection and each statement
 unsafe impl Send for Conn {}
 
 struct Stmt<'a> { o: &'a Odbc, h: H }
@@ -112,6 +116,10 @@ pub fn connect_odbc(conn_str: &str) -> Result<Box<dyn SqlDriver>, String> {
         unsafe { (a.SQLFreeHandle)(ENV, env); }
         return Err("odbc: can't make a connection handle".into());
     }
+    unsafe {
+        (a.SQLSetConnectAttrW)(dbc, 103, TIMEOUT_SECS as P, -5);      // SQL_ATTR_LOGIN_TIMEOUT
+        (a.SQLSetConnectAttrW)(dbc, 113, TIMEOUT_SECS as P, -5);      // SQL_ATTR_CONNECTION_TIMEOUT
+    }
     let cs = o.w(conn_str);
     let r = unsafe { (a.SQLDriverConnectW)(dbc, std::ptr::null_mut(), cs.as_ptr(), -3, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0) };
     if !ok(r) {
@@ -119,7 +127,7 @@ pub fn connect_odbc(conn_str: &str) -> Result<Box<dyn SqlDriver>, String> {
         unsafe { (a.SQLFreeHandle)(DBC, dbc); (a.SQLFreeHandle)(ENV, env); }
         return Err(e);
     }
-    Ok(Box::new(Conn { o, env, dbc, autocommit: true }))
+    Ok(Box::new(Conn { o, env, dbc, autocommit: true, broken: false }))
 }
 
 fn col_value(o: &Odbc, h: H, col: u16, sql_type: i16) -> Result<NJson, String> {
@@ -175,7 +183,9 @@ fn col_value(o: &Odbc, h: H, col: u16, sql_type: i16) -> Result<NJson, String> {
 impl Conn {
     fn stmt(&self) -> Result<Stmt<'static>, String> {
         let mut h: H = std::ptr::null_mut();
+        if self.broken { return Err("odbc: the connection was lost; open a new one".into()); }
         if !ok(unsafe { (self.o.api.SQLAllocHandle)(STMT, self.dbc, &mut h) }) { return Err(self.o.diag(DBC, self.dbc)); }
+        unsafe { (self.o.api.SQLSetStmtAttrW)(h, 0, TIMEOUT_SECS as P, -5); }   // SQL_ATTR_QUERY_TIMEOUT
         Ok(Stmt { o: self.o, h })
     }
 
@@ -257,25 +267,39 @@ impl Conn {
     }
     fn end(&mut self, commit: bool) -> Result<(), String> {
         let r = unsafe { (self.o.api.SQLEndTran)(DBC, self.dbc, if commit { 0 } else { 1 }) };
-        let res = if ok(r) { Ok(()) } else { Err(self.o.diag(DBC, self.dbc)) };
-        self.set_autocommit(true)?;
-        res
+        if !ok(r) {
+            // turning autocommit back on would commit what's open, so leave it and retire the connection
+            self.broken = true;
+            return Err(self.o.diag(DBC, self.dbc));
+        }
+        self.set_autocommit(true)
+    }
+    /// Connection errors (SQLSTATE class 08) retire the connection.
+    fn note<T>(&mut self, r: Result<T, String>) -> Result<T, String> {
+        if let Err(e) = &r { if e.starts_with("odbc: 08") || e.contains("; 08") { self.broken = true; } }
+        r
     }
 }
 
 impl SqlDriver for Conn {
-    fn execute(&mut self, sql: &str, p: &[NJson]) -> Result<i64, String> { Ok(self.run(sql, p, false)?.1) }
-    fn query(&mut self, sql: &str, p: &[NJson]) -> Result<Vec<NJson>, String> { Ok(self.run(sql, p, true)?.0) }
+    fn execute(&mut self, sql: &str, p: &[NJson]) -> Result<i64, String> { let r = self.run(sql, p, false); Ok(self.note(r)?.1) }
+    fn query(&mut self, sql: &str, p: &[NJson]) -> Result<Vec<NJson>, String> { let r = self.run(sql, p, true); Ok(self.note(r)?.0) }
     fn script(&mut self, sql: &str) -> Result<(), String> {
         // drivers differ on several statements at once, so run them one by one
-        for part in split_statements(sql) { self.direct(&part)?; }
+        for part in split_statements(sql) { let r = self.direct(&part); self.note(r)?; }
         Ok(())
     }
     fn last_insert_id(&mut self) -> i64 { 0 }
     fn begin(&mut self) -> Result<(), String> { self.set_autocommit(false) }
     fn commit(&mut self) -> Result<(), String> { self.end(true) }
     fn rollback(&mut self) -> Result<(), String> { self.end(false) }
-    fn alive(&mut self) -> bool { true }
+    fn alive(&mut self) -> bool {
+        if self.broken { return false; }
+        let mut dead = 0u32;
+        let r = unsafe { (self.o.api.SQLGetConnectAttrW)(self.dbc, 1209, &mut dead as *mut u32 as P, 0, std::ptr::null_mut()) };  // SQL_ATTR_CONNECTION_DEAD
+        !(ok(r) && dead == 1)
+    }
+    fn in_transaction(&mut self) -> bool { !self.autocommit }
     fn kind(&self) -> &'static str { "odbc" }
 }
 impl Drop for Conn {

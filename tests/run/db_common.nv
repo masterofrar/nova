@@ -45,9 +45,39 @@ fun main() {
     println("pool size ${pool.size()}, idle ${pool.idle() <= 2}")
     val broken = pool.use { d -> if (true) panic("worker failed"); Ok(1) }
     println("pool after a failed block: ${broken.errorOrNull()}, still works ${pool.use { d -> d.execute("delete from t") }.isOk()}")
+    // a block that leaves a transaction open: the next borrower must not write inside it
+    val one = Db.pool("sqlite:" + file, 1)!!
+    val left = one.use { d ->
+        d.begin()?
+        d.execute("insert into t (n) values (?)", Json.of(100))?
+        Err("block failed")
+    }
+    println("left open: ${left.errorOrNull()}")
+    one.use { d -> d.execute("insert into t (n) values (?)", Json.of(200)) }!!
+    val other = Db.connect("sqlite:" + file)!!
+    println("another connection sees: " + other.query("select n from t order by n")!!.toString())
+    other.close()
+    one.close()
     pool.close()
     val _ = Fs.remove(file)
 
+    // a transaction inside a transaction is a savepoint
+    db.executeScript("create table nest (n integer)")!!
+    val outer = db.transaction { t ->
+        t.execute("insert into nest (n) values (1)")?
+        val inner = t.transaction { u ->
+            u.execute("insert into nest (n) values (2)")?
+            Ok("inner done")
+        }
+        println("inner: $inner")
+        val undone = t.transaction { u ->
+            u.execute("insert into nest (n) values (3)")?
+            Err("inner undo")
+        }
+        println("inner undone: ${undone.errorOrNull()}, rows ${t.query("select n from nest order by n")?}")
+        Err("outer undo")
+    }
+    println("outer: ${outer.errorOrNull()}, rows ${db.query("select n from nest")!!}")
     val started = Instant.now()
     val closed = Db.connect("postgres://x@127.0.0.1:1/none?connectTimeout=2")
     println("closed port refused: ${closed.isErr() && started.elapsed() < 3.sec}")

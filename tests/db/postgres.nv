@@ -43,6 +43,26 @@ fun main() {
     println("tls: " + tls.queryOne("select ssl from pg_stat_ssl where pid = pg_backend_pid()")!!.toString())
     println("no tls: " + Db.connect(url + "?sslmode=disable")!!.queryOne("select ssl from pg_stat_ssl where pid = pg_backend_pid()")!!.toString())
 
+    // a statement that failed inside the block aborts the transaction: COMMIT must not report success
+    val aborted = db.transaction { t ->
+        val _ = t.execute("insert into nova_t (small) values (?)", Json.of("not a number"))
+        Ok("saved")
+    }
+    println("commit after a failed statement: ${aborted.errorOrNull()!!.contains("rolled back")}")
+    val outer = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("outer"), Json.of(true))?
+        val inner = t.transaction { u -> u.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("inner"), Json.of(true)) }
+        println("inner: $inner")
+        Err("outer undo")
+    }
+    println("nested: ${outer.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val one = Db.pool(url, 1)!!
+    val stuck = one.use { d ->
+        d.begin()?
+        val _ = d.execute("selec 1")
+        Ok(0)
+    }
+    println("pool after an aborted transaction: ${stuck.isOk()} ${one.use { d -> d.queryOne("select 1 as one") }}")
     val pool = Db.pool(url, 3)!!
     val pid = pool.use { d -> d.queryOne("select pg_backend_pid() as pid") }!!!!.get("pid")!!
     db.queryOne("select pg_terminate_backend(?::int) as gone", pid)!!

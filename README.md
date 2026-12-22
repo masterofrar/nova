@@ -1484,9 +1484,14 @@ TLS when the server offers it without checking the certificate; verify-full chec
 `sslrootcert=ca.pem` for your own CA), `connectTimeout=` and `timeout=` in seconds (30 by
 default). SQL Server also takes `encrypt=true|false` and `trustServerCertificate=true`.
 Special characters in a user name or password are %-escaped (`p%40ss` for `p@ss`).
+MySQL 8 without TLS needs the server's RSA key to log in a user the first time; Nova fetches
+it only with `allowPublicKeyRetrieval=true` (like MySQL's own clients), since on an untrusted
+network an impostor could send its own. `rediss://` encrypts without checking the
+certificate unless the URL adds `sslmode=verify-full`.
 
 Write `?` for each parameter whatever the database; Nova rewrites it to `$1` or `@p1` where
-needed, and leaves `?` inside quotes and comments alone. Values go in and come out as `Json`:
+needed, and leaves `?` inside quotes and comments alone. Write `??` for a literal `?` (for
+PostgreSQL's jsonb operators: `doc ?? 'key'`). Values go in and come out as `Json`:
 
 | Column | Json |
 |---|---|
@@ -1500,7 +1505,11 @@ needed, and leaves `?` inside quotes and comments alone. Values go in and come o
 | PostgreSQL `json`/`jsonb`, MySQL `json` | the Json value itself |
 | NULL | `null` |
 
-For many threads, a pool lends out connections and replaces ones the server dropped:
+A `transaction` inside a `transaction` is a savepoint: the inner one can roll back on its own,
+and nothing is kept unless the outer one commits.
+
+For many threads, a pool lends out connections and replaces ones the server dropped. A
+connection that comes back with a transaction still open is rolled back first:
 
 ```kotlin
 val pool = Db.pool(url, size = 10)!!

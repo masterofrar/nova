@@ -63,7 +63,14 @@ def main():
         import atexit
         atexit.register(db_servers.stop)
         os.environ.update(db_servers.start(db_wanted))
+    require = os.environ.get("NOVA_DB_REQUIRE") == "1"      # the CI database job: a skip is a failure
     for f in db_files:
+        rel = os.path.relpath(f, os.path.dirname(HERE))
+        if require and os.path.basename(f)[:-3].upper() in db_wanted and \
+                (not os.environ.get("NOVA_TEST_" + os.path.basename(f)[:-3].upper()) or not os.path.exists(f[:-3] + ".out")):
+            failed.append(rel)
+            print(f"  FAIL  {rel} (NOVA_DB_REQUIRE=1, but there's no server URL or no .out file)")
+            continue
         if os.environ.get("NOVA_TEST_" + os.path.basename(f)[:-3].upper()):
             run_files.append(f)
         elif os.path.basename(f)[:-3].upper() in db_wanted:

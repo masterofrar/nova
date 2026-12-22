@@ -36,6 +36,10 @@ fun main() {
     println(db.query("select from").errorOrNull()!!.contains("Incorrect syntax"))
     println(db.execute("select ?", Json.of(1), Json.of(2)).errorOrNull())
     println("still works: ${db.queryOne("select 1 + 1 as two")!!}")
+    db.executeScript("if object_id('nova_v') is not null drop table nova_v; create table nova_v (a varchar(50) collate Arabic_CI_AS, l varchar(50) collate SQL_Latin1_General_CP1_CI_AS)")!!
+    db.execute("insert into nova_v values (?, ?)", Json.of("سلام"), Json.of("€’“” café"))!!
+    println("varchar: ${db.queryOne("select a, l from nova_v")!!}")
+    db.executeScript("drop table nova_v")!!
     for (n in listOf(1000, 3000, 9000)) {
         val c = Db.connect(url)!!
         println("long text $n: ${c.queryOne("select len(?) as n", Json.of("x".repeat(n)))}")
@@ -46,6 +50,21 @@ fun main() {
     }
     println("wrong password: ${Db.connect(withPassword(url, "not-the-password")).errorOrNull()!!.contains("(18456)")}")
     println("tls: " + db.queryOne("select encrypt_option from sys.dm_exec_connections where session_id = @@spid")!!.toString())
+    val outer = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("outer"), Json.of(true))?
+        val inner = t.transaction { u -> u.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("inner"), Json.of(true)) }
+        println("inner: $inner")
+        Err("outer undo")
+    }
+    println("nested: ${outer.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val one = Db.pool(url, 1)!!
+    val stuck = one.use { d ->
+        d.begin()?
+        d.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("left open"), Json.of(true))?
+        Ok(0)
+    }
+    one.use { d -> d.execute("update nova_t set small = 1") }!!
+    println("pool after a block left a transaction open: ${stuck.isOk()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
     val pool = Db.pool(url, 3)!!
     val sid = pool.use { d -> d.queryOne("select @@spid as id") }!!!!.get("id")!!
     db.executeScript("kill " + sid.toString())!!

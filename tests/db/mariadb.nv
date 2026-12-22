@@ -39,8 +39,25 @@ fun main() {
     println("tls: ${tls.queryOne("show session status like 'Ssl_cipher'")!!!!.get("Value")!!.asString()!! != ""}")
     // a user that never logged in: without TLS, caching_sha2_password needs the RSA exchange
     db.executeScript("drop user if exists nova_rsa; create user nova_rsa identified by 'pw-rsa'; grant all on nova.* to nova_rsa")!!
-    val rsa = Db.connect(withUser(url, "nova_rsa", "pw-rsa") + "?sslmode=disable")
-    println("login without TLS: ${rsa.isOk()} ${rsa.errorOrNull() ?: ""}")
+    val refused = Db.connect(withUser(url, "nova_rsa", "pw-rsa") + "?sslmode=disable")
+    println("login without TLS: ${refused.isOk() || refused.errorOrNull()!!.contains("allowPublicKeyRetrieval")}")
+    val rsa = Db.connect(withUser(url, "nova_rsa", "pw-rsa") + "?sslmode=disable&allowPublicKeyRetrieval=true")
+    println("login without TLS, key retrieval allowed: ${rsa.isOk()} ${rsa.errorOrNull() ?: ""}")
+    val outer = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("outer"), Json.of(true))?
+        val inner = t.transaction { u -> u.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("inner"), Json.of(true)) }
+        println("inner: $inner")
+        Err("outer undo")
+    }
+    println("nested: ${outer.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val one = Db.pool(url, 1)!!
+    val stuck = one.use { d ->
+        d.begin()?
+        d.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("left open"), Json.of(true))?
+        Ok(0)
+    }
+    one.use { d -> d.execute("update nova_t set small = 1") }!!
+    println("pool after a block left a transaction open: ${stuck.isOk()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
     val pool = Db.pool(url, 3)!!
     val cid = pool.use { d -> d.queryOne("select connection_id() as id") }!!!!.get("id")!!
     db.executeScript("kill " + cid.toString())!!

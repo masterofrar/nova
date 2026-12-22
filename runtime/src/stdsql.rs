@@ -22,6 +22,8 @@ pub trait SqlDriver: Send {
     fn rollback(&mut self) -> Result<(), String>;
     /// Is the connection still usable? (The pool asks before it hands an idle one out.)
     fn alive(&mut self) -> bool;
+    /// Is a transaction open (BEGIN without COMMIT/ROLLBACK yet)?
+    fn in_transaction(&mut self) -> bool;
     fn kind(&self) -> &'static str;
 }
 
@@ -161,10 +163,14 @@ pub fn rewrite_placeholders(sql: &str, style: Style) -> (String, usize) {
         let c = b[i];
         match c {
             b'\'' | b'"' | b'`' => {
+                // a backslash escapes only in MySQL-style strings and PostgreSQL's E'...'
+                let e_string = c == b'\'' && i > 0 && (b[i - 1] == b'E' || b[i - 1] == b'e')
+                    && (i < 2 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'));
+                let backslash = c != b'"' && (style == Style::Question || e_string);
                 i += 1;
                 while i < b.len() {
                     if b[i] == c { if i + 1 < b.len() && b[i + 1] == c { i += 2; continue; } break; }
-                    if b[i] == b'\\' && c != b'"' && i + 1 < b.len() { i += 1; }
+                    if backslash && b[i] == b'\\' && i + 1 < b.len() { i += 1; }
                     i += 1;
                 }
                 i += 1;
@@ -185,6 +191,12 @@ pub fn rewrite_placeholders(sql: &str, style: Style) -> (String, usize) {
                     let tag = &sql[i..=j];
                     match sql[j + 1..].find(tag) { Some(e) => i = j + 1 + e + tag.len(), None => i = b.len() }
                 } else { i += 1; }
+            }
+            b'?' if style != Style::Question && b.get(i + 1) == Some(&b'?') => {
+                // ?? is a literal ? (PostgreSQL's jsonb operators)
+                out.push_str(&sql[last..i + 1]);
+                last = i + 2;
+                i += 2;
             }
             b'?' => {
                 n += 1;
@@ -334,12 +346,22 @@ impl SqlDriver for SqliteDriver {
     fn commit(&mut self) -> Result<(), String> { self.script("COMMIT") }
     fn rollback(&mut self) -> Result<(), String> { self.script("ROLLBACK") }
     fn alive(&mut self) -> bool { true }
+    fn in_transaction(&mut self) -> bool { self.0.in_transaction() }
     fn kind(&self) -> &'static str { "sqlite" }
 }
 
 // ---------------------------------------------------------------- SqlConnection
 
-struct ConnIn { d: Option<Box<dyn SqlDriver>>, broken: bool }
+struct ConnIn { d: Option<Box<dyn SqlDriver>>, broken: bool, depth: usize }
+
+/// SQL for savepoint `n`: (create, release, roll back to). SQL Server has no release.
+fn savepoint(kind: &str, n: usize) -> (String, Option<String>, String) {
+    if kind == "sqlserver" {
+        (format!("SAVE TRANSACTION nova_sp{}", n), None, format!("ROLLBACK TRANSACTION nova_sp{}", n))
+    } else {
+        (format!("SAVEPOINT nova_sp{}", n), Some(format!("RELEASE SAVEPOINT nova_sp{}", n)), format!("ROLLBACK TO SAVEPOINT nova_sp{}", n))
+    }
+}
 
 /// An open connection to any SQL database (the native side of `SqlConnection`).
 /// Calls from several threads take turns.
@@ -351,7 +373,7 @@ impl Show for NSqlConn { fn show(&self) -> String { format!("SqlConnection({})",
 fn s(x: String) -> Str { Str::from(x) }
 
 impl NSqlConn {
-    pub fn wrap(d: Box<dyn SqlDriver>) -> NSqlConn { let k = d.kind(); NSqlConn(Arc::new(Mutex::new(ConnIn { d: Some(d), broken: false })), k) }
+    pub fn wrap(d: Box<dyn SqlDriver>) -> NSqlConn { let k = d.kind(); NSqlConn(Arc::new(Mutex::new(ConnIn { d: Some(d), broken: false, depth: 0 })), k) }
     pub fn connect(url: Str) -> Result<NSqlConn, Str> { open_driver(url.as_str()).map(NSqlConn::wrap).map_err(s) }
 
     fn with<T>(&self, f: impl FnOnce(&mut dyn SqlDriver) -> Result<T, String>) -> Result<T, Str> {
@@ -366,9 +388,48 @@ impl NSqlConn {
     pub fn queryOne(&self, sql: Str, params: Vec<NJson>) -> Result<Option<NJson>, Str> { Ok(self.query(sql, params)?.into_iter().next()) }
     pub fn executeScript(&self, sql: Str) -> Result<(), Str> { self.with(|d| d.script(sql.as_str())) }
     pub fn lastInsertId(&self) -> i64 { self.with(|d| Ok(d.last_insert_id())).unwrap_or(0) }
-    pub fn begin(&self) -> Result<(), Str> { self.with(|d| d.begin()) }
-    pub fn commit(&self) -> Result<(), Str> { self.with(|d| d.commit()) }
-    pub fn rollback(&self) -> Result<(), Str> { self.with(|d| d.rollback()) }
+    /// BEGIN, or a savepoint when a transaction is already open (a transaction inside a transaction).
+    pub fn begin(&self) -> Result<(), Str> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let depth = g.depth;
+        let d = g.d.as_mut().ok_or_else(|| Str::from("the database connection is closed"))?;
+        if depth == 0 { d.begin().map_err(s)?; } else { let k = d.kind(); d.script(&savepoint(k, depth).0).map_err(s)?; }
+        g.depth += 1;
+        Ok(())
+    }
+    pub fn commit(&self) -> Result<(), Str> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let depth = g.depth;
+        let d = g.d.as_mut().ok_or_else(|| Str::from("the database connection is closed"))?;
+        let r = if depth <= 1 { d.commit() } else {
+            let k = d.kind();
+            match savepoint(k, depth - 1).1 { Some(sql) => d.script(&sql), None => Ok(()) }
+        };
+        g.depth = depth.saturating_sub(1);
+        r.map_err(s)
+    }
+    pub fn rollback(&self) -> Result<(), Str> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let depth = g.depth;
+        let d = g.d.as_mut().ok_or_else(|| Str::from("the database connection is closed"))?;
+        let r = if depth <= 1 { d.rollback() } else { let k = d.kind(); d.script(&savepoint(k, depth - 1).2) };
+        g.depth = depth.saturating_sub(1);
+        r.map_err(s)
+    }
+    /// Before the pool lends this connection again: roll back what a borrower left open.
+    /// False when the connection can't be made clean (the pool closes it).
+    fn clean(&self) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.broken { return false; }
+        let left = g.depth > 0;
+        g.depth = 0;
+        let Some(d) = g.d.as_mut() else { return false };
+        if left || d.in_transaction() {
+            if d.rollback().is_err() { return false; }
+            return !d.in_transaction();
+        }
+        true
+    }
     pub fn kind(&self) -> Str { Str::from(self.1) }
     pub fn close(&self) { self.0.lock().unwrap_or_else(|e| e.into_inner()).d = None; }
     fn usable(&self) -> bool {
@@ -426,9 +487,9 @@ impl NDbPool {
     /// Give a connection back for the next `acquire`.
     pub fn release(&self, c: NSqlConn) {
         let (m, cv) = &*self.0;
-        let broken = c.0.lock().unwrap_or_else(|e| e.into_inner()).broken;
+        let usable = c.clean();
         let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        if broken { g.open -= 1; drop(g); c.close(); } else { g.idle.push(c); }
+        if !usable { g.open -= 1; drop(g); c.close(); } else { g.idle.push(c); }
         cv.notify_one();
     }
     /// Close a connection instead of giving it back (it broke, or a block stopped with an error).
@@ -458,6 +519,15 @@ mod tests {
         assert_eq!(rewrite_placeholders("[a?] = ?", Style::AtP).0, "[a?] = @p1");
         assert_eq!(rewrite_placeholders("select $1::int, ?", Style::Dollar).0, "select $1::int, $1");
         assert_eq!(rewrite_placeholders("'unterminated ?", Style::Dollar), ("'unterminated ?".to_string(), 0));
+    }
+    #[test] fn placeholders_backslash_and_escape() {
+        // a backslash is an ordinary character in standard SQL strings (Windows paths)
+        assert_eq!(rewrite_placeholders(r"select 'C:\' as p, ? as x", Style::AtP), (r"select 'C:\' as p, @p1 as x".to_string(), 1));
+        assert_eq!(rewrite_placeholders(r"select 'C:\' as p, ? as x", Style::Dollar).1, 1);
+        // ... but escapes in PostgreSQL's E'...' strings
+        assert_eq!(rewrite_placeholders(r"select E'it\'s ?', ?", Style::Dollar), (r"select E'it\'s ?', $1".to_string(), 1));
+        // ?? is a literal ? (PostgreSQL's jsonb operators)
+        assert_eq!(rewrite_placeholders("select doc ?? 'a', ? from t", Style::Dollar), ("select doc ? 'a', $1 from t".to_string(), 1));
     }
     #[test] fn urls() {
         let u = parse_db_url("postgres://ana:p%40ss@db.local:5433/shop?sslmode=require").unwrap();
@@ -533,4 +603,23 @@ mod scram_tests {
         assert_eq!(b64(&proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
         assert_eq!(b64(&sig), "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
     }
+}
+
+/// A made-up server for tests: it reads what the client sends first, answers with `reply`
+/// all at once, and hangs up.
+#[cfg(test)]
+pub fn one_shot(reply: Vec<u8>) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(&reply);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    port
 }

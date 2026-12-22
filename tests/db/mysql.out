@@ -11,5 +11,9 @@ the SQL has 1 '?' parameter(s) but 2 value(s) were given
 still works: {"two":2}
 wrong password: true
 tls: true
-login without TLS: true 
+login without TLS: true
+login without TLS, key retrieval allowed: true 
+inner: Ok(1)
+nested: outer undo, rows 1
+pool after a block left a transaction open: true, rows 1
 pool replaced a dropped connection: true

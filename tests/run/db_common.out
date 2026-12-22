@@ -9,6 +9,11 @@ true
 pool rows: 8
 pool size 2, idle true
 pool after a failed block: worker failed, still works true
+left open: block failed
+another connection sees: [{"n":200}]
+inner: Ok(inner done)
+inner undone: inner undo, rows [{"n":1}, {"n":2}]
+outer: outer undo, rows []
 closed port refused: true
 'oracle:' databases aren't supported; the URL starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:
 'not a url' isn't a database URL (it starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:)

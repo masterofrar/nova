@@ -60,7 +60,9 @@ def serve(l, version, result):
             except ssl.SSLWantReadError:
                 data = out.read()
                 if data:
-                    s.sendall(pkt(0x12, data))
+                    # one flight as two PRELOGIN messages: the client must not count on one per flight
+                    half = len(data) // 2
+                    s.sendall(pkt(0x12, data[:half]) + pkt(0x12, data[half:]) if half else pkt(0x12, data))
                 ty, body = read_msg(s)
                 assert ty == 0x12, f"expected a PRELOGIN packet during the handshake, got type {ty}"
                 inc.write(body)

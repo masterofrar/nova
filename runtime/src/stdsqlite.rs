@@ -31,6 +31,7 @@ crate::dyn_api! { struct Api ("SQLite") {
         sqlite3_changes: fn(*mut Sqlite3) -> c_int;
         sqlite3_last_insert_rowid: fn(*mut Sqlite3) -> i64;
         sqlite3_busy_timeout: fn(*mut Sqlite3, c_int) -> c_int;
+        sqlite3_get_autocommit: fn(*mut Sqlite3) -> c_int;
         sqlite3_libversion: fn() -> *const c_char;
 } }
 unsafe impl Send for Api {}
@@ -175,6 +176,8 @@ impl NSqlite {
     pub fn queryOne(&self, sql: Str, params: Vec<NJson>) -> Result<Option<NJson>, Str> {
         Ok(self.query(sql, params)?.into_iter().next())
     }
+    /// Is a transaction open?
+    pub fn in_transaction(&self) -> bool { unsafe { (a().sqlite3_get_autocommit)(self.0.lock().unwrap_or_else(|e| e.into_inner()).0) == 0 } }
     pub fn lastInsertId(&self) -> i64 { unsafe { (a().sqlite3_last_insert_rowid)(self.0.lock().unwrap_or_else(|e| e.into_inner()).0) } }
     /// Run several `;`-separated statements (no parameters), e.g. a schema.
     pub fn executeScript(&self, sql: Str) -> Result<(), Str> {

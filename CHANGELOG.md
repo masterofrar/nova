@@ -10,14 +10,15 @@
   logins (SCRAM-SHA-256, caching_sha2_password). Write `?` for parameters whatever the
   database; values are `Json`, with dates as ISO text and decimals as text.
 - `transaction { db -> ... }` commits on Ok and rolls back on Err or an error that stops the
-  block; `queryAs<T>` / `queryOneAs<T>` turn rows into `@derive(Json)` classes;
+  block (inside another transaction it is a savepoint); `queryAs<T>` / `queryOneAs<T>` turn rows into `@derive(Json)` classes;
   `Db.pool(url, size)` shares connections between threads and replaces dropped ones.
 - `Redis.connect(...)` (get/set with a ttl, counters, hashes, lists, publish, any command)
   and `Mongo.connect(...)` (insert, find, update, delete, count, any command; BSON types as
   MongoDB's extended JSON).
 - SQLite is loaded when a program first opens a database instead of being linked, so programs
-  build anywhere; Windows 10 and newer have it built in. Columns declared `BOOL` come back as
-  Bool.
+  build anywhere; Windows 10 and newer have it built in.
+- **Breaking:** SQLite columns declared `BOOL`/`BOOLEAN` come back as `true`/`false` instead of
+  `1`/`0` (read them with `asBool()`).
 
 **Language**
 

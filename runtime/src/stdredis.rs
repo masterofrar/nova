@@ -38,8 +38,15 @@ impl Src for Bytes<'_> {
 
 fn count(s: &str) -> Result<i64, String> { s.trim().parse::<i64>().map_err(|_| "redis: the server sent a malformed length".to_string()) }
 
-/// One reply as Json; an error reply becomes Err("redis: ...").
+/// One reply as Json; an error reply becomes Err("redis: ..."). An error inside an array is
+/// reported only after the whole array is read, so the next reply stays in step.
 pub fn read_reply(src: &mut dyn Src, depth: usize) -> Result<NJson, String> {
+    let mut first_err = None;
+    let v = read_value(src, depth, &mut first_err)?;
+    match first_err { Some(e) => Err(e), None => Ok(v) }
+}
+
+fn read_value(src: &mut dyn Src, depth: usize, first_err: &mut Option<String>) -> Result<NJson, String> {
     if depth > 64 { return Err("redis: a reply is nested too deeply".into()); }
     let t = src.byte()?;
     let line = src.line()?;
@@ -47,7 +54,8 @@ pub fn read_reply(src: &mut dyn Src, depth: usize) -> Result<NJson, String> {
         b'+' => jstr(line),
         b'-' | b'!' => {
             let msg = if t == b'!' { String::from_utf8_lossy(&src.exact(count(&line)?.max(0) as usize + 2)?).trim_end().to_string() } else { line };
-            return Err(format!("redis: {}", msg));
+            first_err.get_or_insert(format!("redis: {}", msg));
+            NJson::null()
         }
         b':' => NJson::ofInt(count(&line)?),
         b'(' => int_or_text(&line),
@@ -67,18 +75,18 @@ pub fn read_reply(src: &mut dyn Src, depth: usize) -> Result<NJson, String> {
             let n = count(&line)?;
             if n < 0 { return Ok(NJson::null()); }
             let mut v = Vec::with_capacity((n as usize).min(4096));
-            for _ in 0..n { v.push(read_reply(src, depth + 1)?); }
+            for _ in 0..n { v.push(read_value(src, depth + 1, first_err)?); }
             NJson(Arc::new(J::Arr(v)))
         }
         b'%' | b'|' => {
             let n = count(&line)?;
             let mut o = Vec::with_capacity((n.max(0) as usize).min(4096));
             for _ in 0..n.max(0) {
-                let k = read_reply(src, depth + 1)?;
+                let k = read_value(src, depth + 1, first_err)?;
                 let key = match &*k.0 { J::Str(s) => s.clone(), _ => k.show() };
-                o.push((key, read_reply(src, depth + 1)?));
+                o.push((key, read_value(src, depth + 1, first_err)?));
             }
-            if t == b'|' { return read_reply(src, depth + 1); }   // attributes come before the real reply
+            if t == b'|' { return read_value(src, depth + 1, first_err); }   // attributes come before the real reply
             obj(o)
         }
         _ => return Err("redis: the server sent a reply Nova doesn't understand".into()),
@@ -201,5 +209,15 @@ mod tests {
         assert!(read_reply(&mut Bytes(b"*99999999999\r\n", 0), 0).is_err());
         assert!(read_reply(&mut Bytes(&b"*1\r\n".repeat(100), 0), 0).is_err());
         assert_eq!(encode(&["SET", "k", "v"]), b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod nested_error_tests {
+    use super::*;
+    #[test] fn redis_error_inside_array_keeps_stream_in_step() {
+        let mut b = Bytes(b"*2\r\n-ERR boom\r\n:42\r\n$1\r\nx\r\n", 0);
+        assert_eq!(read_reply(&mut b, 0), Err("redis: ERR boom".to_string()));
+        assert_eq!(read_reply(&mut b, 0).unwrap(), jstr("x"));      // the next reply, not the 42
     }
 }

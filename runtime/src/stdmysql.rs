@@ -191,7 +191,7 @@ pub fn text_value(c: &Col, b: &[u8]) -> NJson {
     }
 }
 
-pub struct My { link: Link, seq: u8, last_id: i64, broken: bool, tls: bool }
+pub struct My { link: Link, seq: u8, last_id: i64, broken: bool, tls: bool, status: u16 }
 
 impl My {
     fn send(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -237,6 +237,7 @@ impl My {
         let id = r.lenenc()?.unwrap_or(0);
         if id != 0 { self.last_id = id as i64; }
         let status = r.uint(2)? as u16;
+        self.status = status;
         Ok((affected, status))
     }
 
@@ -257,7 +258,9 @@ impl My {
                 Some(0xfe) if p.len() < 9 => {
                     let mut r = Rd::new(&p);
                     r.u8()?; r.uint(2)?;
-                    return Ok((rows, r.uint(2).unwrap_or(0) as u16));
+                    let st = r.uint(2).unwrap_or(0) as u16;
+                    self.status = st;
+                    return Ok((rows, st));
                 }
                 Some(0xff) => return Err(err_text(&p)),
                 _ => {}
@@ -379,6 +382,7 @@ impl My {
     }
 
     fn login(&mut self, u: &DbUrl, mode: TlsMode, host: &str) -> Result<(), String> {
+        let allow_key = matches!(u.opt("allowPublicKeyRetrieval").map(|v| v.to_ascii_lowercase()).as_deref(), Some("true" | "1" | "yes"));
         let hs = self.recv()?;
         if hs.first() == Some(&0xff) { return Err(err_text(&hs)); }
         let mut r = Rd::new(&hs);
@@ -420,7 +424,8 @@ impl My {
         let user = if u.user.is_empty() { "root" } else { &u.user };
         let mut p = head(mine);
         p.extend_from_slice(user.as_bytes()); p.push(0);
-        let resp = auth_response(&plugin, &u.password, &scramble).unwrap_or_default();
+        // never the password itself in the first packet (the server's suggestion could be an impostor's)
+        let resp = if plugin == "mysql_clear_password" { vec![] } else { auth_response(&plugin, &u.password, &scramble).unwrap_or_default() };
         if mine & PLUGIN_AUTH_LENENC != 0 { put_lenenc(&mut p, resp.len() as u64); } else { p.push(resp.len() as u8); }
         p.extend_from_slice(&resp);
         if mine & CONNECT_WITH_DB != 0 { p.extend_from_slice(u.database.as_bytes()); p.push(0); }
@@ -437,6 +442,9 @@ impl My {
                     let mut r = Rd::new(&p);
                     r.u8()?;
                     plugin = r.cstr()?;
+                    if plugin == "mysql_clear_password" && !self.tls {
+                        return Err("mysql: the server asked for the password in clear text without TLS; Nova refuses (use sslmode=require)".into());
+                    }
                     let s = r.rest();
                     scramble = s.strip_suffix(&[0]).unwrap_or(s).to_vec();
                     let resp = auth_response(&plugin, &u.password, &scramble)?;
@@ -451,6 +459,8 @@ impl My {
                             let mut v = u.password.as_bytes().to_vec(); v.push(0);
                             self.send(&v)?;
                         }
+                        Some(4) if !allow_key => return Err("mysql: logging in without TLS needs the server's RSA key, which could come from an impostor; \
+                            use TLS (sslmode=require), or add allowPublicKeyRetrieval=true to the URL to accept the risk".into()),
                         Some(4) => { self.send(&[2])?; rsa_asked = true; }
                         _ if rsa_asked => {
                             let pem = String::from_utf8_lossy(more);
@@ -477,7 +487,7 @@ pub fn connect_mysql(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
     let mode = u.tls_mode()?;
     let host = u.host_or_local().to_string();
     let link = Link::connect("mysql", &host, u.port.unwrap_or(3306), u)?;
-    let mut my = My { link, seq: 0, last_id: 0, broken: false, tls: false };
+    let mut my = My { link, seq: 0, last_id: 0, broken: false, tls: false, status: 0 };
     my.login(u, mode, &host).map_err(|e| if e.contains("(1045)") { format!("{} -- check the user name and password", e) } else { e })?;
     Ok(Box::new(my))
 }
@@ -502,6 +512,7 @@ impl SqlDriver for My {
         if !ok { self.broken = true; }
         ok
     }
+    fn in_transaction(&mut self) -> bool { self.status & 1 != 0 }      // SERVER_STATUS_IN_TRANS
     fn kind(&self) -> &'static str { "mysql" }
 }
 impl Drop for My {
@@ -544,5 +555,40 @@ mod tests {
         assert_eq!(text_value(&c(0xfd, 45, 0, 100), "سلام".as_bytes()), jstr("سلام"));
         assert_eq!(err_text(b"\xff\x15\x04#28000Access denied"), "mysql: Access denied (1045)");
         assert!(Rd::new(&[0xfe, 1]).lenenc().is_err());
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    fn pkt(seq: u8, body: &[u8]) -> Vec<u8> { let mut m = (body.len() as u32).to_le_bytes()[..3].to_vec(); m.push(seq); m.extend_from_slice(body); m }
+    fn handshake() -> Vec<u8> {
+        let mut hs = vec![10];
+        hs.extend_from_slice(b"8.4.0\0");
+        hs.extend_from_slice(&7u32.to_le_bytes());
+        hs.extend_from_slice(b"abcdefgh\0");
+        hs.extend_from_slice(&0xf7ffu16.to_le_bytes()); hs.push(45); hs.extend_from_slice(&2u16.to_le_bytes());
+        hs.extend_from_slice(&0x81ffu16.to_le_bytes()); hs.push(21); hs.extend_from_slice(&[0; 10]);
+        hs.extend_from_slice(b"ijklmnopqrst\0caching_sha2_password\0");
+        pkt(0, &hs)
+    }
+    fn login(reply: Vec<u8>, extra: &str) -> String {
+        let port = one_shot(reply);
+        match connect_mysql(&parse_db_url(&format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2{}", port, extra)).unwrap()) {
+            Ok(_) => "logged in".into(),
+            Err(e) => e,
+        }
+    }
+    #[test] fn mysql_no_clear_text_password_without_tls() {
+        let mut r = handshake();
+        r.extend(pkt(2, b"\xfemysql_clear_password\0"));
+        let e = login(r, "");
+        assert!(e.contains("clear text"), "{}", e);
+    }
+    #[test] fn mysql_no_public_key_fetch_unless_allowed() {
+        let mut r = handshake();
+        r.extend(pkt(2, b"\x01\x04"));
+        let e = login(r, "");
+        assert!(e.contains("allowPublicKeyRetrieval"), "{}", e);
     }
 }

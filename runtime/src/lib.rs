@@ -60,6 +60,7 @@ pub use stdsql::{NSqlConn, NDbPool};
 pub mod stdpg;
 pub mod stdmysql;
 pub mod stdtds;
+pub mod codepages;
 pub mod stdodbc;
 pub mod stdredis;
 pub use stdredis::NRedis;

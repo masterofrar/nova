@@ -6,7 +6,7 @@ use crate::{NJson, J};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 const PRELOGIN: u8 = 0x12;
 const LOGIN7: u8 = 0x10;
@@ -61,11 +61,47 @@ impl<'a> Rd<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Col { pub name: String, pub ty: u8, pub size: usize, pub scale: u8, pub plp: bool }
+pub struct Col { pub name: String, pub ty: u8, pub size: usize, pub scale: u8, pub plp: bool, pub codepage: u16 }
+
+/// The code page a collation stores VARCHAR text in (65001: UTF-8).
+pub fn codepage_of(c: &[u8]) -> u16 {
+    if c.len() < 5 { return 1252; }
+    let info = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    if info & (1 << 26) != 0 { return 65001; }
+    let sort = c[4];
+    if sort != 0 {
+        return match sort {
+            30..=34 => 437,
+            40..=50 | 55..=61 => 850,
+            80..=86 => 1250,
+            104..=108 => 1251,
+            112..=114 | 120..=124 => 1253,
+            128..=130 => 1254,
+            136..=138 => 1255,
+            144..=146 => 1256,
+            152..=154 => 1257,
+            _ => 1252,
+        };
+    }
+    match info & 0x3ff {          // the primary language of the LCID
+        0x01 | 0x20 | 0x29 | 0x8c => 1256,                                   // Arabic, Urdu, Persian, Dari
+        0x0d => 1255,                                                        // Hebrew
+        0x08 => 1253,                                                        // Greek
+        0x1f | 0x2c | 0x43 => 1254,                                          // Turkish, Azeri (Latin), Uzbek (Latin)
+        0x02 | 0x19 | 0x22 | 0x23 | 0x2f | 0x3f | 0x40 | 0x44 | 0x50 | 0x6d => 1251,   // Cyrillic
+        0x05 | 0x0e | 0x15 | 0x18 | 0x1a | 0x1b | 0x1c | 0x24 | 0x2e => 1250, // Central European
+        0x25 | 0x26 | 0x27 => 1257,                                          // Baltic
+        0x2a => 1258,                                                        // Vietnamese
+        0x1e => 874,                                                         // Thai
+        0x11 => 932, 0x12 => 949,                                            // Japanese, Korean
+        0x04 => if (info & 0xffff) == 0x0404 || (info & 0xffff) == 0x0c04 || (info & 0xffff) == 0x1404 { 950 } else { 936 },
+        _ => 1252,
+    }
+}
 
 fn type_info(r: &mut Rd) -> Result<Col, String> {
     let ty = r.u8()?;
-    let mut c = Col { name: String::new(), ty, size: 0, scale: 0, plp: false };
+    let mut c = Col { name: String::new(), ty, size: 0, scale: 0, plp: false, codepage: 1252 };
     match ty {
         0x1f => {}
         0x30 | 0x32 => c.size = 1,
@@ -76,11 +112,11 @@ fn type_info(r: &mut Rd) -> Result<Col, String> {
         0x6a | 0x6c | 0x37 | 0x3f => { c.size = r.u8()? as usize; r.u8()?; c.scale = r.u8()?; }
         0x28 => {}
         0x29 | 0x2a | 0x2b => c.scale = r.u8()?,
-        0xa7 | 0xaf | 0xe7 | 0xef => { c.size = r.u16()? as usize; r.take(5)?; c.plp = c.size == 0xffff; }
+        0xa7 | 0xaf | 0xe7 | 0xef => { c.size = r.u16()? as usize; c.codepage = codepage_of(r.take(5)?); c.plp = c.size == 0xffff; }
         0xa5 | 0xad => { c.size = r.u16()? as usize; c.plp = c.size == 0xffff; }
         0x23 | 0x63 | 0x22 => {
             c.size = r.u32()? as usize;
-            if ty != 0x22 { r.take(5)?; }
+            if ty != 0x22 { c.codepage = codepage_of(r.take(5)?); }
             let parts = r.u8()?;
             for _ in 0..parts { r.us_varchar()?; }
         }
@@ -162,8 +198,13 @@ fn guid(b: &[u8]) -> String {
     format!("{}-{}-{}-{}-{}", h(&r(&b[0..4])), h(&r(&b[4..6])), h(&r(&b[6..8])), h(&b[8..10]), h(&b[10..16]))
 }
 
-fn text8(b: &[u8]) -> String {
-    match std::str::from_utf8(b) { Ok(s) => s.to_string(), Err(_) => b.iter().map(|c| *c as char).collect() }
+/// VARCHAR bytes in the column's code page.
+fn text8(b: &[u8], cp: u16) -> String {
+    if let Some(t) = crate::codepages::table(cp) {
+        return b.iter().map(|&c| if c < 0x80 { c as char } else { char::from_u32(t[(c - 0x80) as usize] as u32).unwrap_or('\u{fffd}') }).collect();
+    }
+    // UTF-8 collations; the double-byte Asian code pages aren't mapped yet
+    String::from_utf8_lossy(b).into_owned()
 }
 
 fn time_len(scale: u8) -> usize { if scale <= 2 { 3 } else if scale <= 4 { 4 } else { 5 } }
@@ -245,7 +286,7 @@ pub fn value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
                 None => NJson::null(),
                 Some(b) => match c.ty {
                     0xe7 | 0xef | 0xf1 => jstr(from_utf16(&b)),
-                    0xa7 | 0xaf => jstr(text8(&b)),
+                    0xa7 | 0xaf => jstr(text8(&b, c.codepage)),
                     _ => jstr(b64(&b)),
                 },
             })
@@ -256,7 +297,7 @@ pub fn value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
             r.take(ptr + 8)?;
             let n = r.u32()? as usize;
             let b = r.take(n)?;
-            Ok(match c.ty { 0x63 => jstr(from_utf16(b)), 0x23 => jstr(text8(b)), _ => jstr(b64(b)) })
+            Ok(match c.ty { 0x63 => jstr(from_utf16(b)), 0x23 => jstr(text8(b, c.codepage)), _ => jstr(b64(b)) })
         }
         0x62 => {
             let n = r.u32()? as usize;
@@ -268,7 +309,8 @@ pub fn value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
             let props = q.u8()? as usize;
             let p = q.take(props)?.to_vec();
             let rest = q.take(b.len().saturating_sub(2 + props))?;
-            let mut inner = Col { name: String::new(), ty, size: rest.len(), scale: p.last().copied().unwrap_or(0), plp: false };
+            let mut inner = Col { name: String::new(), ty, size: rest.len(), scale: p.last().copied().unwrap_or(0), plp: false,
+                                  codepage: if matches!(ty, 0xa7 | 0xaf) && p.len() >= 5 { codepage_of(&p[..5]) } else { 1252 } };
             let mut data = vec![];
             match ty {
                 0x26 | 0x68 | 0x6d | 0x6e | 0x6f | 0x24 | 0x6a | 0x6c | 0x28 | 0x29 | 0x2a | 0x2b => data.push(rest.len() as u8),
@@ -296,60 +338,47 @@ fn tls_in_tds(server: TcpStream, host: &str, opts: &crate::stdtls::ClientOptions
     let _ = b.set_nodelay(true);
     let _ = server.set_read_timeout(None);
     let raw = Arc::new(AtomicBool::new(false));
-    // flights the client has sent that the server hasn't answered yet
-    let turn = Arc::new((Mutex::new(0usize), Condvar::new()));
     {
-        let (mut from_tls, mut to_server, raw, turn) = (b.try_clone().map_err(|e| e.to_string())?, server.try_clone().map_err(|e| e.to_string())?, raw.clone(), turn.clone());
+        // client -> server: framed in PRELOGIN packets until the handshake is over, then as is
+        let (mut from_tls, mut to_server, raw) = (b.try_clone().map_err(|e| e.to_string())?, server.try_clone().map_err(|e| e.to_string())?, raw.clone());
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16384];
             loop {
                 let n = match from_tls.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
                 let out = if raw.load(Ordering::SeqCst) { buf[..n].to_vec() } else { packets(PRELOGIN, &buf[..n], 4096) };
                 if to_server.write_all(&out).is_err() { break; }
-                if !raw.load(Ordering::SeqCst) { *turn.0.lock().unwrap() += 1; turn.1.notify_all(); }
             }
             let _ = to_server.shutdown(std::net::Shutdown::Both);
-            turn.1.notify_all();
         });
     }
     {
-        let (mut from_server, mut to_tls, raw, turn) = (server, b, raw.clone(), turn.clone());
+        // server -> client: each message says what it is by its first byte: 0x12 is a PRELOGIN
+        // packet (unwrap it), 0x14-0x17 a TLS record (from then on, copy everything as is)
+        let (mut from_server, mut to_tls) = (server, b);
         std::thread::spawn(move || {
-            'outer: loop {
-                // wait for the client's next flight (or for the handshake to be over)
-                {
-                    let mut g = turn.0.lock().unwrap();
-                    while *g == 0 && !raw.load(Ordering::SeqCst) {
-                        let (ng, t) = turn.1.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap();
-                        g = ng;
-                        if t.timed_out() && Arc::strong_count(&turn) == 1 { break 'outer; }
+            let mut first = [0u8; 1];
+            loop {
+                if from_server.read_exact(&mut first).is_err() { break; }
+                if first[0] != PRELOGIN {
+                    if to_tls.write_all(&first).is_err() { break; }
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        let n = match from_server.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+                        if to_tls.write_all(&buf[..n]).is_err() { break; }
                     }
-                    if *g > 0 { *g -= 1; }
+                    break;
                 }
-                if raw.load(Ordering::SeqCst) { break; }
-                // one server flight: PRELOGIN packets up to the end of the message
-                loop {
-                    let mut h = [0u8; 8];
-                    if from_server.read_exact(&mut h).is_err() { break 'outer; }
-                    let len = (u16::from_be_bytes([h[2], h[3]]) as usize).saturating_sub(8);
-                    let mut body = vec![0u8; len];
-                    if from_server.read_exact(&mut body).is_err() || to_tls.write_all(&body).is_err() { break 'outer; }
-                    if h[1] & 1 != 0 { break; }
-                }
-            }
-            if raw.load(Ordering::SeqCst) {
-                let mut buf = vec![0u8; 16384];
-                loop {
-                    let n = match from_server.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
-                    if to_tls.write_all(&buf[..n]).is_err() { break; }
-                }
+                let mut h = [0u8; 7];
+                if from_server.read_exact(&mut h).is_err() { break; }
+                let len = (u16::from_be_bytes([h[1], h[2]]) as usize).saturating_sub(8);
+                let mut body = vec![0u8; len];
+                if from_server.read_exact(&mut body).is_err() || to_tls.write_all(&body).is_err() { break; }
             }
             let _ = to_tls.shutdown(std::net::Shutdown::Both);
         });
     }
     let t = crate::stdtls::TlsStream::connect(a, host, opts, timeout);
     raw.store(true, Ordering::SeqCst);
-    turn.1.notify_all();
     let t = t.map_err(|e| format!("sqlserver: TLS: {}", e))?;
     t.set_timeout(Some(timeout));
     Ok(t)
@@ -667,6 +696,7 @@ impl SqlDriver for Tds {
         if !ok { self.broken = true; }
         ok
     }
+    fn in_transaction(&mut self) -> bool { self.txn != [0; 8] }
     fn kind(&self) -> &'static str { "sqlserver" }
 }
 impl Drop for Tds { fn drop(&mut self) { self.link.close(); } }
@@ -689,7 +719,7 @@ mod tests {
         assert_eq!(tds_password("ab"), vec![0xb3, 0xa5, 0x83, 0xa5]);   // 'a'=0x61 -> 0x16 ^ 0xA5; 0x00 -> 0xA5; 'b' -> 0x26 ^ 0xA5
     }
     #[test] fn tds_values() {
-        let c = |ty, size, scale| Col { name: "c".into(), ty, size, scale, plp: false };
+        let c = |ty, size, scale| Col { name: "c".into(), ty, size, scale, plp: false, codepage: 1252 };
         assert_eq!(civil(0), "0001-01-01");
         assert_eq!(civil(738_645), "2023-05-06");
         assert_eq!(decimal(1, &[0x39, 0x30], 2), "123.45");
@@ -709,5 +739,22 @@ mod tests {
         assert_eq!(guid(&[0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
                    "00112233-4455-6677-8899-AABBCCDDEEFF");
         assert_eq!(packets(0x12, &[1, 2, 3], 4096), vec![0x12, 1, 0, 11, 0, 0, 1, 0, 1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod collation_tests {
+    use super::*;
+    #[test] fn varchar_follows_the_collation() {
+        // Arabic_CI_AS: LCID 0x0401, no sort id -> code page 1256
+        let arabic = codepage_of(&[0x01, 0x04, 0xd0, 0x00, 0x00]);
+        assert_eq!(arabic, 1256);
+        // SQL_Latin1_General_CP1_CI_AS: sort id 52 -> code page 1252
+        let latin = codepage_of(&[0x09, 0x04, 0xd0, 0x00, 0x34]);
+        assert_eq!(latin, 1252);
+        assert_eq!(codepage_of(&[0x09, 0x04, 0xd0, 0x04, 0x00]), 65001);    // a _UTF8 collation
+        let col = |cp| Col { name: "c".into(), ty: 0xa7, size: 100, scale: 0, plp: false, codepage: cp };
+        assert_eq!(value(&mut Rd::new(&[4, 0, 0xd3, 0xe1, 0xc7, 0xe3]), &col(arabic)).unwrap(), jstr("سلام"));
+        assert_eq!(value(&mut Rd::new(&[4, 0, 0x80, 0x92, 0x93, 0x94]), &col(latin)).unwrap(), jstr("€’“”"));
     }
 }

@@ -128,11 +128,23 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   MySQL's prepared statements, SQL Server's `sp_executesql`, ODBC's bound parameters), so a
   value can't change the statement; `?` inside quotes and comments is left alone when it is
   rewritten. Every length and count from a server is checked before it's used, nesting is
-  capped (Redis 64, BSON 100), and a reply that ends early or doesn't parse closes that
-  connection rather than leaving it half-read. SCRAM checks the server's signature, so a
-  server that doesn't know the password can't pretend the login worked; the MySQL RSA
-  exchange uses OAEP. MySQL's `LOAD DATA LOCAL` request is refused. Errors name the
-  database and quote the server's message; URLs in messages have their password hidden.
+  capped (Redis 64, BSON 100), and a reply that ends early or times out retires that
+  connection. Most malformed replies do too; a few (a PostgreSQL row with more values than
+  columns, a MySQL column list without its end marker) are still reported as plain errors
+  on a connection that stays open (see "Still open"). A Redis error inside a larger reply is
+  reported after the whole reply is read, so the next reply stays in step.
+- **Database logins.** SCRAM checks the server's signature, and PostgreSQL refuses a login
+  that skips it, so a server that doesn't know the password can't pretend the login worked.
+  MySQL never sends the password in clear text without TLS, and fetches the server's RSA key
+  over an unencrypted connection only when the URL says `allowPublicKeyRetrieval=true` (an
+  impostor could hand over its own key); the RSA exchange uses OAEP. MySQL's
+  `LOAD DATA LOCAL` request is refused. Errors name the database and quote the server's
+  message; URLs in messages have their password hidden.
+- **Database pools and transactions.** A connection given back to the pool with a
+  transaction still open is rolled back first, or closed if that fails, so the next borrower
+  never writes inside someone else's transaction. PostgreSQL's answer to COMMIT of an aborted
+  transaction (`ROLLBACK`) is an error, not a success. A transaction inside a transaction is
+  a savepoint.
 - **Database TLS:** the default, `sslmode=prefer`, encrypts when the server offers it but
   doesn't check the certificate, like PostgreSQL's own default; `verify-full` (or SQL Server's
   `encrypt=true` without `trustServerCertificate`, MongoDB's `tls=true`) checks it against
@@ -159,7 +171,8 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   cleanly. The `databases` CI job runs every driver against real servers (PostgreSQL 16,
   MySQL 8.4, MariaDB 11, SQL Server 2022, Redis 7, MongoDB 7, unixODBC), wrong passwords,
   TLS and a connection the server drops included. `tests/tds_fake.py` checks SQL Server's
-  TLS-inside-TDS handshake with TLS 1.2 and 1.3 on every machine.
+  TLS-inside-TDS handshake (TLS 1.2, which TDS 7.4 uses) on every machine, with a
+  server flight split over two messages and one TDS packet per TLS record.
 - **Known-answer tests:** RFC 6979 vectors for ECDSA, RFC 8032 for Ed25519, and the NIST and
   RFC vectors for the hashes, HMAC, HKDF, AES-GCM and ChaCha20-Poly1305, RFC 7677 for
   SCRAM-SHA-256 (runtime unit tests).
@@ -178,6 +191,10 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
   system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
   own TLS 1.3 (QUIC needs it), with the system checking certificates.
+- **Some malformed database replies leave the connection open** (listed above); a hostile
+  server could then confuse later calls on that connection, though not other connections.
+- **SQL Server VARCHAR text in the double-byte Asian code pages** (Japanese, Chinese,
+  Korean collations) isn't converted yet; NVARCHAR is.
 - **Database TLS isn't checked by default** (`sslmode=prefer`), the same trade-off as
   PostgreSQL's and MySQL's own clients: set `sslmode=verify-full` for servers on networks you
   don't trust.

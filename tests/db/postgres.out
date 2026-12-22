@@ -12,4 +12,8 @@ still works: {"two":2}
 wrong password: true
 tls: {"ssl":true}
 no tls: {"ssl":false}
+commit after a failed statement: true
+inner: Ok(1)
+nested: outer undo, rows 1
+pool after an aborted transaction: true Ok({"one":1})
 pool replaced a dropped connection: true
