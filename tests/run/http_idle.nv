@@ -1,0 +1,49 @@
+// Quiet keep-alive connections give their threads back: after a request each, 80 open
+// connections wait in the server's poller, then each sends a second request and is served.
+
+fun request(c: ref TcpConnection, path: String): String {
+    c.write("GET $path HTTP/1.1\r\nHost: test\r\n\r\n")!!
+    var status = ""
+    var length = 0
+    while (true) {
+        val line = c.readLine() ?: break
+        if (status == "") {
+            status = line
+        }
+        if (line.lowercase().startsWith("content-length:")) {
+            length = line.substring(15).trim().toInt()!!
+        }
+        if (line == "") {
+            break
+        }
+    }
+    var body = List<UInt8>()
+    while (body.size < length) {
+        body.addAll(c.read(length - body.size))
+    }
+    return status + " " + Utf8.decode(ref body)!!
+}
+
+fun main() {
+    val server = HttpServer()
+    server.get("/hi/:n") { req: HttpRequest -> HttpResponse.text("hello ${req.param("n")}") }
+    val port = server.start()!!
+    val conns = (0 until 80).map { TcpConnection.connect("127.0.0.1", port)!! }
+    var ok = 0
+    for (i in 0 until conns.size) {
+        if (request(ref conns[i], "/hi/$i") == "HTTP/1.1 200 OK hello $i") {
+            ok += 1
+        }
+    }
+    println("first requests: $ok")
+    sleep(3500.ms)
+    println("parked: ${server.idleConnections() == 80} threads busy: ${server.activeConnections()}")
+    ok = 0
+    for (i in 0 until conns.size) {
+        if (request(ref conns[i], "/hi/again$i") == "HTTP/1.1 200 OK hello again$i") {
+            ok += 1
+        }
+    }
+    println("second requests: $ok")
+    server.stop()
+}

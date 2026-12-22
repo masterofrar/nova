@@ -426,6 +426,113 @@ struct Server {
     log: AtomicBool,
     gzip: AtomicBool,
     h2: AtomicBool,
+    idle: Mutex<Option<Arc<Idle>>>,       // keep-alive connections waiting for their next request
+}
+
+// ---------------------------------------------------------------- idle connections
+//
+// A plain-HTTP keep-alive connection that has been quiet for IDLE_AFTER gives its thread back
+// and waits in one poller thread (poll() on Unix, WSAPoll on Windows). When it has a request
+// again, a thread is started for it. So a server can hold tens of thousands of open but quiet
+// connections; only connections that are sending requests need threads.
+
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const IDLE_CLOSE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_IDLE: usize = 100_000;
+
+struct Idle { add: Mutex<Vec<(TcpStream, std::time::Instant)>>, count: AtomicUsize }
+
+#[cfg(unix)]
+mod poller {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)] pub struct PollFd { fd: i32, events: i16, pub revents: i16 }
+    #[cfg(target_os = "linux")] type Nfds = std::os::raw::c_ulong;
+    #[cfg(not(target_os = "linux"))] type Nfds = std::os::raw::c_uint;
+    unsafe extern "C" { fn poll(fds: *mut PollFd, n: Nfds, timeout: i32) -> i32; }
+    pub fn entry(s: &std::net::TcpStream) -> PollFd { PollFd { fd: s.as_raw_fd(), events: 0x0001, revents: 0 } }
+    pub fn wait(fds: &mut [PollFd], ms: i32) -> i32 { unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, ms) } }
+}
+#[cfg(windows)]
+mod poller {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)] pub struct PollFd { fd: usize, events: i16, pub revents: i16 }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" { fn WSAPoll(fds: *mut PollFd, n: u32, timeout: i32) -> i32; }
+    pub fn entry(s: &std::net::TcpStream) -> PollFd { PollFd { fd: s.as_raw_socket() as usize, events: 0x0300, revents: 0 } }
+    pub fn wait(fds: &mut [PollFd], ms: i32) -> i32 { unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, ms) } }
+}
+
+impl NHttpServer {
+    fn idle(&self) -> Arc<Idle> {
+        let mut g = self.0.idle.lock().unwrap();
+        if let Some(i) = g.as_ref() { return i.clone(); }
+        let idle = Arc::new(Idle { add: Mutex::new(vec![]), count: AtomicUsize::new(0) });
+        *g = Some(idle.clone());
+        let (me, id) = (self.clone(), idle.clone());
+        let _ = std::thread::Builder::new().name("nova-http-idle".into()).spawn(move || me.poll_idle(id));
+        idle
+    }
+
+    /// Park a quiet connection (its reader's buffer is empty). False: too many already.
+    fn park(&self, st: TcpStream) -> bool {
+        let idle = self.idle();
+        if idle.count.load(Ordering::Relaxed) >= MAX_IDLE { return false; }
+        idle.count.fetch_add(1, Ordering::Relaxed);
+        idle.add.lock().unwrap().push((st, std::time::Instant::now()));
+        true
+    }
+
+    fn poll_idle(&self, idle: Arc<Idle>) {
+        let mut conns: Vec<(TcpStream, std::time::Instant)> = vec![];
+        while self.isRunning() {
+            conns.extend(idle.add.lock().unwrap().drain(..));
+            if conns.is_empty() { std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
+            let mut fds: Vec<poller::PollFd> = conns.iter().map(|(c, _)| poller::entry(c)).collect();
+            if poller::wait(&mut fds, 20) < 0 { std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
+            let now = std::time::Instant::now();
+            let mut keep = Vec::with_capacity(conns.len());
+            for ((c, since), f) in conns.into_iter().zip(fds.iter()) {
+                if f.revents != 0 {
+                    // readable (a request, or the client closed it): serve it on a thread again
+                    idle.count.fetch_sub(1, Ordering::Relaxed);
+                    self.spawn_conn(c, None);
+                } else if now.duration_since(since) > IDLE_CLOSE_AFTER {
+                    idle.count.fetch_sub(1, Ordering::Relaxed);
+                    let _ = c.shutdown(Shutdown::Both);
+                } else {
+                    keep.push((c, since));
+                }
+            }
+            conns = keep;
+        }
+        for (c, _) in conns { let _ = c.shutdown(Shutdown::Both); }
+        for (c, _) in idle.add.lock().unwrap().drain(..) { let _ = c.shutdown(Shutdown::Both); }
+        idle.count.store(0, Ordering::Relaxed);
+        // a later start() gets a new poller
+        let mut g = self.0.idle.lock().unwrap();
+        if g.as_ref().is_some_and(|i| Arc::ptr_eq(i, &idle)) { *g = None; }
+    }
+
+    fn spawn_conn(&self, st: TcpStream, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) {
+        if self.0.active.load(Ordering::Relaxed) >= 1024 {
+            let mut st = st;
+            let _ = NHttpResponse::status(503).write_to(&mut st, false, false);
+            return;
+        }
+        self.0.active.fetch_add(1, Ordering::Relaxed);
+        let me2 = self.clone();
+        let _ = std::thread::Builder::new().name("nova-http-conn".into()).spawn(move || {
+            me2.serve_conn(st, tls);
+            me2.0.active.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    /// Open connections waiting for their next request (they don't hold threads).
+    pub fn idleConnections(&self) -> i64 {
+        self.0.idle.lock().unwrap().as_ref().map_or(0, |i| i.count.load(Ordering::Relaxed) as i64)
+    }
+    /// Requests being served right now (each on its own thread).
+    pub fn activeConnections(&self) -> i64 { self.0.active.load(Ordering::Relaxed) as i64 }
 }
 
 /// An HTTP/1.1 server with routing (`/users/:id`, `/files/*rest`), keep-alive and JSON helpers.
@@ -453,7 +560,7 @@ impl NHttpServer {
         NHttpServer(Arc::new(Server {
             routes: Mutex::new(vec![]), running: AtomicBool::new(false), port: AtomicI64::new(0),
             accept: Mutex::new(None), active: AtomicUsize::new(0), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
-            gzip: AtomicBool::new(false), h2: AtomicBool::new(true),
+            gzip: AtomicBool::new(false), h2: AtomicBool::new(true), idle: Mutex::new(None),
         }))
     }
     pub fn route(&self, method: Str, path: Str, handler: Handler) -> NHttpServer {
@@ -577,7 +684,12 @@ impl NHttpServer {
                     let _ = c.set_read_timeout(None);
                     Box::new(move || { let _ = c.shutdown(Shutdown::Both); })
                 });
-                self.serve_stream(BufReader::new(st), w, remote, upgrade);
+                let quiet = st.try_clone().ok();
+                if let Some(reader) = self.serve_stream(BufReader::new(st), w, remote, upgrade, quiet) {
+                    let st = reader.into_inner();
+                    let _ = st.set_read_timeout(None);
+                    self.park(st);           // false (too many idle): it is dropped, which closes it
+                }
             }
             Some(ctx) => {
                 let Ok(t) = TlsStream::accept(st, &ctx, std::time::Duration::from_secs(15)) else { return };
@@ -589,28 +701,53 @@ impl NHttpServer {
                     t2.set_timeout(None);
                     Box::new(move || t2.close())
                 });
-                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade);
+                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade, None);
                 t.close();
             }
         }
     }
 
+    /// Serve requests until the connection closes. With `quiet` (plain TCP), a keep-alive
+    /// connection that stays quiet for IDLE_AFTER between requests is handed back (Some) to be
+    /// parked rather than holding this thread.
     fn serve_stream<R: Read + Send + 'static, W: Write + Send + 'static>(&self, mut r: BufReader<R>, mut w: W, remote: String,
-                                                                          upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>) {
+                                                                          upgrade: Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>,
+                                                                          quiet: Option<TcpStream>) -> Option<BufReader<R>> {
         let mut upgrade_hook = Some(upgrade);
+        let mut first = true;
         loop {
+            if let (Some(q), false) = (&quiet, first) {
+                if r.buffer().is_empty() {
+                    // wait a little for the next request on this thread, then park the connection;
+                    // when many threads are busy, park at once
+                    let busy = self.0.active.load(Ordering::Relaxed) >= 256;
+                    let wait = if busy { std::time::Duration::from_millis(1) } else { IDLE_AFTER };
+                    let _ = q.set_read_timeout(Some(wait));
+                    match r.fill_buf() {
+                        Ok([]) => return None,
+                        Ok(_) => {}
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            if self.isRunning() { return Some(r); }
+                            return None;
+                        }
+                        Err(_) => return None,
+                    }
+                    let _ = q.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                }
+            }
+            first = false;
             let mut line = String::new();
-            match r.read_line(&mut line) { Ok(0) | Err(_) => return, Ok(_) => {} }
+            match r.read_line(&mut line) { Ok(0) | Err(_) => return None, Ok(_) => {} }
             let line = line.trim_end_matches(['\r', '\n']).to_string();
             if line.is_empty() { continue; }
             let fail = |w: &mut W, code: i64, msg: &str| {
                 let _ = NHttpResponse::text(s(format!("{}: {}", reason(code), msg)), code).write_to(w, false, false);
             };
             let mut it = line.split_whitespace();
-            let (Some(method), Some(target), Some(version)) = (it.next(), it.next(), it.next()) else { fail(&mut w, 400, "bad request line"); return };
-            let headers = match read_headers(&mut r) { Ok(h) => h, Err((c, m)) => { fail(&mut w, c, &m); return } };
+            let (Some(method), Some(target), Some(version)) = (it.next(), it.next(), it.next()) else { fail(&mut w, 400, "bad request line"); return None };
+            let headers = match read_headers(&mut r) { Ok(h) => h, Err((c, m)) => { fail(&mut w, c, &m); return None } };
             let body = match read_body(&mut r, &headers, self.0.max_body.load(Ordering::Relaxed), false) {
-                Ok(b) => b, Err((c, m)) => { fail(&mut w, c, &m); return }
+                Ok(b) => b, Err((c, m)) => { fail(&mut w, c, &m); return None }
             };
             let conn = find(&headers, "connection").unwrap_or("").to_ascii_lowercase();
             let keep = if version == "HTTP/1.0" { conn.contains("keep-alive") } else { !conn.contains("close") };
@@ -624,10 +761,10 @@ impl NHttpServer {
                     let upgrade = find(&req.headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
                     let Some(key) = find(&req.headers, "sec-websocket-key").map(|k| k.trim().to_string()).filter(|_| upgrade) else {
                         let _ = NHttpResponse::text(s("this endpoint takes WebSocket connections"), 426).withHeader(s("Upgrade"), s("websocket")).write_to(&mut w, false, false);
-                        return;
+                        return None;
                     };
                     let hs = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws_accept(&key));
-                    if w.write_all(hs.as_bytes()).and_then(|_| w.flush()).is_err() { return; }
+                    if w.write_all(hs.as_bytes()).and_then(|_| w.flush()).is_err() { return None; }
                     req.params = params;
                     let closer = (upgrade_hook.take().unwrap())();
                     let ws = NWebSocket::new(Box::new(r), Box::new(w), false, Some(closer));
@@ -636,13 +773,13 @@ impl NHttpServer {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(NHttpRequest(Arc::new(req)), ws2)));
                     crate::conc::defer_panics(false);
                     if res.is_err() { ws.close(1011, s("server error")); } else { ws.close(1000, s("")); }
-                    return;
+                    return None;
                 }
             }
             let head = req.method == "HEAD";
             let (m, p) = (req.method.clone(), req.path.clone());
             let resp = self.finish(self.dispatch(req), &m, &p, started, gzip_ok);
-            if resp.write_to(&mut w, head, keep && self.isRunning()).is_err() || !keep { return; }
+            if resp.write_to(&mut w, head, keep && self.isRunning()).is_err() || !keep { return None; }
         }
     }
 
@@ -674,18 +811,7 @@ impl NHttpServer {
             for st in l.incoming() {
                 if !me.isRunning() { break; }
                 let Ok(st) = st else { continue };
-                if me.0.active.load(Ordering::Relaxed) >= 1024 {
-                    let mut st = st;
-                    let _ = NHttpResponse::status(503).write_to(&mut st, false, false);
-                    continue;
-                }
-                me.0.active.fetch_add(1, Ordering::Relaxed);
-                let me2 = me.clone();
-                let tls2 = tls.clone();
-                let _ = std::thread::Builder::new().name("nova-http-conn".into()).spawn(move || {
-                    me2.serve_conn(st, tls2);
-                    me2.0.active.fetch_sub(1, Ordering::Relaxed);
-                });
+                me.spawn_conn(st, tls.clone());
             }
         }).map_err(e2s)?;
         *self.0.accept.lock().unwrap() = Some(h);

@@ -149,6 +149,8 @@ class HttpServer() {
     fun setCompression(on: Bool)
     fun setHttp2(on: Bool)
     fun isRunning(): Bool
+    fun idleConnections(): Int        // open keep-alive connections waiting quietly (no thread each)
+    fun activeConnections(): Int      // connections being served right now (a thread each)
     fun start(port: Int = 0, host: String = "127.0.0.1"): Result<Int, String>
     fun listen(port: Int = 8080, host: String = "0.0.0.0"): Result<Unit, String>
     fun startTls(port: Int, certificate: TlsCertificate, host: String = "127.0.0.1"): Result<Int, String>
