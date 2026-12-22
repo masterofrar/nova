@@ -12,6 +12,9 @@ Language support for [Nova](../../README.md) `.nv` files, powered by the Nova la
 - signature help while you type a call's arguments
 - find all references (Shift+F12), highlight a name's other uses, rename (F2)
 - outline of classes, functions and properties
+- **Debugging**: set breakpoints in `.nv` files and press F5. Stepping, the call stack and
+  variables work on the Nova source. It needs the CodeLLDB extension, or Microsoft's C/C++
+  extension (see `docs/debugging.md` in the Nova folder)
 - **Format Document** (Shift+Alt+F) with `nova fmt`'s layout; turn on "Format On Save" to use it on every save
 - snippets: `main`, `fun`, `class`, `data`, `when`, `for`, `spawn`, `taskScope`, `select`, `test`, `bench`,
   `httpserver`, `readfile`, `seq`, `derivejson`, `reflect`, `contextfun`, `constfun` and more

@@ -67,7 +67,12 @@ const vscode = {
     onDidCloseTextDocument: noop, onDidChangeConfiguration: noop,
   },
   commands: { registerCommand: noop, executeCommand: () => Promise.resolve() },
+  debug: { registerDebugConfigurationProvider: noop, startDebugging: () => Promise.resolve(true) },
+  DebugConfigurationProviderTriggerKind: { Initial: 1, Dynamic: 2 },
+  ProgressLocation: { Window: 10 },
+  extensions: { getExtension: (id) => (id === "vadimcn.vscode-lldb" ? { id } : undefined) },
 };
+vscode.window.withProgress = (opts, task) => task();
 const load = Module._load;
 Module._load = function (req, ...rest) { return req === "vscode" ? vscode : load.call(this, req, ...rest); };
 const ext = require(path.join(ROOT, "editors", "vscode", "extension.js"));
@@ -95,6 +100,18 @@ async function waitFor(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 <
   expect("rename", ren && ren.edits.length === 2);
   const fmt = await registered.registerDocumentFormattingEditProvider.provideDocumentFormattingEdits(doc, {}, token);
   expect("formatting (already formatted: no edits)", Array.isArray(fmt) && fmt.length === 0);
+  // F5: builds with debug information, then hands over to CodeLLDB with Nova's value printers
+  const os = require("os");
+  const dbgDir = fs.mkdtempSync(path.join(os.tmpdir(), "nova-dbg-"));
+  const prog = path.join(dbgDir, "hello.nv");
+  fs.writeFileSync(prog, 'fun main() {\n    val who = "debugger"\n    println("hi $who")\n}\n');
+  const dp = ext._test.debugProvider;
+  const first = await dp.resolveDebugConfiguration(undefined, {});
+  expect("F5 with no launch.json debugs the open .nv file", first && first.type === "nova" && first.program === "${file}");
+  const cfg = await dp.resolveDebugConfigurationWithSubstitutedVariables(undefined,
+    { type: "nova", request: "launch", name: "t", program: prog, args: ["x"] });
+  expect("debug build made and handed to CodeLLDB", cfg && cfg.type === "lldb" && fs.existsSync(cfg.program) &&
+    cfg.args[0] === "x" && /nova_lldb\.py/.test(cfg.initCommands[0]));
   ext.deactivate();
   setTimeout(() => process.exit(failed ? 1 : 0), 500);
 })().catch((e) => { console.log("  FAIL  " + e.stack); process.exit(1); });

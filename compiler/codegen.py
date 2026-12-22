@@ -129,7 +129,29 @@ class Gen:
         self.out.append(line)
 
     def marker(self, loc):
-        return f"// @nova:{loc.line}:{loc.col}" if loc else ""
+        if not loc:
+            return ""
+        files = self.__dict__.setdefault("marker_files", {})
+        fid = files.setdefault(loc.file, len(files))
+        return f"// @nova:{loc.line}:{loc.col}:{fid}"
+
+    def marker_file_table(self):
+        """`// @nova-files: [...]` -- the source path of each marker's file id (for debug builds)."""
+        import json, os
+        std = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
+        mm = getattr(self.c, "modmap", None)
+        paths = []
+        for label, _ in sorted(self.__dict__.get("marker_files", {}).items(), key=lambda kv: kv[1]):
+            path = None
+            if label.startswith("<std/") and label.endswith(">"):
+                path = os.path.join(std, label[5:-1])
+            elif mm is not None and label in getattr(mm, "file_module", {}):
+                path = mm.file_module[label].path
+            elif getattr(self.c, "root_path", None) and not label.startswith("<"):
+                cand = os.path.join(os.path.dirname(self.c.root_path), label)
+                path = cand if os.path.isfile(cand) else None
+            paths.append(path)
+        return "// @nova-files: " + json.dumps(paths)
 
     def trait_name(self, info):
         return info.name if info.is_interface else f"I_{info.name}"
@@ -293,6 +315,7 @@ class Gen:
             self.emit(line)
         from . import reflectgen
         reflectgen.generate(self)
+        self.emit(self.marker_file_table())
         return "\n".join(self.out) + "\n"
 
     def gen_enum(self, e):

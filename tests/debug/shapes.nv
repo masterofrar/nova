@@ -1,0 +1,9 @@
+// Used by tests/debug_test.py: a second file, so the test sees two source files.
+
+class Box(val w: Int, val h: Int) {
+    fun area(): Int {
+        val a = w * h
+        println("area $a")
+        return a
+    }
+}

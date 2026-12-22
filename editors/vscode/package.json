@@ -21,6 +21,9 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
+    "onCommand:nova.debug",
+    "onDebugDynamicConfigurations:nova",
+    "onDebugResolve:nova",
     "onLanguage:nova"
   ],
   "contributes": {
@@ -91,12 +94,22 @@
       {
         "command": "nova.restartServer",
         "title": "Nova: Restart Language Server"
+      },
+      {
+        "command": "nova.debug",
+        "title": "Nova: Debug This File",
+        "icon": "$(debug-alt)"
       }
     ],
     "menus": {
       "editor/title/run": [
         {
           "command": "nova.run",
+          "when": "resourceLangId == nova",
+          "group": "navigation"
+        },
+        {
+          "command": "nova.debug",
           "when": "resourceLangId == nova",
           "group": "navigation"
         }
@@ -116,6 +129,11 @@
           "command": "nova.showRust",
           "when": "resourceLangId == nova",
           "group": "nova@3"
+        },
+        {
+          "command": "nova.debug",
+          "when": "resourceLangId == nova",
+          "group": "nova@1"
         }
       ]
     },
@@ -150,6 +168,23 @@
           "type": "boolean",
           "default": true,
           "description": "Show errors while you type (otherwise when you open or save a file)."
+        },
+        "nova.debugger": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "lldb",
+            "cppdbg",
+            "cppvsdbg"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "CodeLLDB if installed, else Microsoft's C/C++ debugger",
+            "CodeLLDB (vadimcn.vscode-lldb)",
+            "Microsoft C/C++: gdb or lldb",
+            "Microsoft C/C++: the Visual Studio debugger (Windows)"
+          ],
+          "description": "Which debugger runs Nova programs (F5)."
         }
       }
     },
@@ -159,6 +194,75 @@
         "editor.tabSize": 4,
         "editor.insertSpaces": true
       }
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "nova"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "nova",
+        "label": "Nova",
+        "languages": [
+          "nova"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .nv file to debug, or a project folder (with nova.toml).",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Command-line arguments for the program.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The folder the program runs in (default: the project folder, or the file's folder)."
+              },
+              "env": {
+                "type": "object",
+                "description": "Extra environment variables.",
+                "default": {}
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the first line of main.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "nova",
+            "request": "launch",
+            "name": "Debug Nova program",
+            "program": "${file}",
+            "args": []
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Nova: debug a program",
+            "description": "Build with debug information and debug it",
+            "body": {
+              "type": "nova",
+              "request": "launch",
+              "name": "Debug Nova program",
+              "program": "^\"\\${file}\"",
+              "args": []
+            }
+          }
+        ]
+      }
+    ]
   }
 }

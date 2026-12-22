@@ -17,6 +17,7 @@ PAGES = [
     ("index.html", "Introduction", ["Requirements", "Quick start"]),
     ("projects.html", "Projects and packages", ["Projects, packages and formatting"]),
     ("editors.html", "Editors", ["Editors", "@docs/editors.md"]),
+    ("debugging.html", "Debugging", ["@docs/debugging.md"]),
     ("tour.html", "Language tour", ["Language tour"]),
     ("platforms.html", "Platforms and CPUs", ["Platforms and CPUs"]),
     ("stdlib.html", "Standard library", ["Standard library"]),
@@ -484,7 +485,7 @@ def build(out_dir):
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     intro, sections = split_sections(readme)
     anchor_page = collect_anchor_pages(sections, PAGES)
-    md_pages = {"docs/editors.md": "editors.html", "README.md": "index.html"}
+    md_pages = {"docs/editors.md": "editors.html", "docs/debugging.md": "debugging.html", "README.md": "index.html"}
 
     def fixer_for(base_dir):
         def fix(href):
@@ -521,7 +522,8 @@ def build(out_dir):
                 md = open(os.path.join(ROOT, path), encoding="utf-8").read()
                 r.fix_link = fixer_for(os.path.dirname(path))
                 # the docs file's own title becomes a section of this page
-                md = shift_headings(md, +1)
+                if name != wanted[0]:
+                    md = shift_headings(md, +1)      # a section of the page, under its title
                 chunks.append(r.render(md))
                 r.fix_link = fixer_for("")
                 continue

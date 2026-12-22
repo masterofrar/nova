@@ -471,6 +471,137 @@ async function newProject() {
   });
 }
 
+// ------------------------------------------------------------------ debugging
+// F5 in a .nv file (or a launch.json entry with "type": "nova") builds the program with debug
+// information (`nova build -g`), then starts it under CodeLLDB or Microsoft's C/C++ debugger.
+// The debug information names the .nv files, so breakpoints, stepping and variables work on
+// the Nova source. Values print through Nova's helpers (tools/debug in the Nova folder).
+
+function findProjectRoot(file) {
+  let dir = path.dirname(file);
+  for (let i = 0; i < 12; i++) {
+    if (fs.existsSync(path.join(dir, "nova.toml"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function buildForDebug(compiler, program) {
+  return new Promise((resolve) => {
+    const isDir = fs.existsSync(program) && fs.statSync(program).isDirectory();
+    const stem = isDir ? path.basename(program) : path.basename(program, ".nv");
+    const tag = require("crypto").createHash("sha1").update(program).digest("hex").slice(0, 10);
+    const outDir = path.join(require("os").tmpdir(), "nova-debug", tag);
+    fs.mkdirSync(outDir, { recursive: true });
+    const exe = path.join(outDir, stem + (process.platform === "win32" ? ".exe" : ""));
+    const args = isDir ? [compiler, "build", "-g", "-o", exe] : [compiler, "build", program, "-g", "-o", exe];
+    const cwd = isDir ? program : path.dirname(program);
+    output.appendLine(`$ nova ${args.slice(1).join(" ")}`);
+    vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Window, title: `Nova: building ${stem} for debugging` },
+      () => new Promise((done) => {
+        cp.execFile(pythonCommand(), args, { cwd, maxBuffer: 16 << 20 }, (error, stdout, stderr) => {
+          if (stdout) output.append(stdout);
+          if (stderr) output.append(stderr);
+          done();
+          if (error) {
+            output.show(true);
+            vscode.window.showErrorMessage("Nova: the program didn't build; see the Nova output panel.");
+            resolve(null);
+          } else {
+            resolve(exe);
+          }
+        });
+      })
+    );
+  });
+}
+
+function debugBackend() {
+  const want = config().get("debugger") || "auto";
+  const has = (id) => !!vscode.extensions.getExtension(id);
+  if (want === "lldb" || (want === "auto" && has("vadimcn.vscode-lldb"))) return "lldb";
+  if (want === "cppvsdbg" || (want === "auto" && process.platform === "win32" && has("ms-vscode.cpptools"))) return "cppvsdbg";
+  if (want === "cppdbg" || (want === "auto" && has("ms-vscode.cpptools"))) return "cppdbg";
+  return null;
+}
+
+const debugProvider = {
+  provideDebugConfigurations() {
+    return [{ type: "nova", request: "launch", name: "Debug Nova program", program: "${file}", args: [] }];
+  },
+
+  async resolveDebugConfiguration(folder, config) {
+    if (!config.type && !config.request && !config.name) {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== "nova") return config;
+      config = { type: "nova", request: "launch", name: "Debug Nova program", program: "${file}", args: [] };
+    }
+    return config;
+  },
+
+  async resolveDebugConfigurationWithSubstitutedVariables(folder, config) {
+    let program = config.program;
+    if (!program) {
+      const ed = vscode.window.activeTextEditor;
+      program = ed && ed.document.languageId === "nova" ? ed.document.fileName : null;
+    }
+    if (!program) {
+      vscode.window.showErrorMessage('Nova: set "program" to the .nv file (or project folder) to debug.');
+      return undefined;
+    }
+    for (const d of vscode.workspace.textDocuments) {
+      if (d.languageId === "nova" && d.isDirty) await d.save();
+    }
+    const compiler = findCompiler(vscode.Uri.file(program));
+    if (!compiler) { warnedMissing = false; warnMissing(); return undefined; }
+    const backend = debugBackend();
+    if (!backend) {
+      const pick = await vscode.window.showErrorMessage(
+        "Nova: debugging needs a native debugger extension. CodeLLDB works on Windows, macOS and Linux.",
+        "Install CodeLLDB");
+      if (pick) vscode.commands.executeCommand("workbench.extensions.installExtension", "vadimcn.vscode-lldb");
+      return undefined;
+    }
+    const root = fs.statSync(program).isDirectory() ? program : findProjectRoot(program);
+    const exe = await buildForDebug(compiler, program);
+    if (!exe) return undefined;
+    const helpers = path.join(path.dirname(compiler), "tools", "debug");
+    const cwd = config.cwd || root || path.dirname(program);
+    const common = { name: config.name || "Debug Nova program", request: "launch", program: exe,
+                     args: config.args || [], cwd, env: config.env };
+    if (backend === "lldb") {
+      return Object.assign(common, {
+        type: "lldb",
+        initCommands: [`command script import "${path.join(helpers, "nova_lldb.py")}"`],
+        sourceLanguages: ["rust"],
+        env: config.env || {},
+        stopOnEntry: !!config.stopOnEntry,
+      });
+    }
+    if (backend === "cppvsdbg") {
+      return Object.assign(common, { type: "cppvsdbg", environment: [], stopAtEntry: !!config.stopOnEntry,
+                                     console: "integratedTerminal" });
+    }
+    const mi = process.platform === "darwin" ? "lldb" : "gdb";
+    return Object.assign(common, {
+      type: "cppdbg", MIMode: mi, stopAtEntry: !!config.stopOnEntry, environment: [],
+      setupCommands: mi === "gdb"
+        ? [{ text: `source ${path.join(helpers, "nova_gdb.py")}`, ignoreFailures: true }]
+        : [{ text: `command script import "${path.join(helpers, "nova_lldb.py")}"`, ignoreFailures: true }],
+    });
+  },
+};
+
+async function debugFile() {
+  const f = await activeNovaFile();
+  if (!f) return;
+  vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(f.doc.uri),
+    { type: "nova", request: "launch", name: "Debug Nova program", program: f.file, args: [] });
+}
+
 function restartServers() {
   for (const c of clients.values()) c.stop();
   clients.clear();
@@ -515,6 +646,9 @@ function activate(context) {
     vscode.commands.registerCommand("nova.runTests", runTests),
     vscode.commands.registerCommand("nova.newProject", newProject),
     vscode.commands.registerCommand("nova.restartServer", restartServers),
+    vscode.commands.registerCommand("nova.debug", debugFile),
+    vscode.debug.registerDebugConfigurationProvider("nova", debugProvider),
+    vscode.debug.registerDebugConfigurationProvider("nova", debugProvider, vscode.DebugConfigurationProviderTriggerKind.Dynamic),
     vscode.workspace.onDidOpenTextDocument((d) => {
       if (d.languageId !== "nova") return;
       const c = clientFor(d);
@@ -557,4 +691,4 @@ function deactivate() {
   for (const c of clients.values()) c.stop();
 }
 
-module.exports = { activate, deactivate, _test: { findCompiler, terminalCommand, LspClient, providers } };
+module.exports = { activate, deactivate, _test: { findCompiler, terminalCommand, LspClient, providers, debugProvider, findProjectRoot } };

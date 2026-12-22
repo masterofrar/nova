@@ -39,9 +39,9 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: SQLite (Linux)
+      - name: SQLite and gdb (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev gdb
       - name: Targets this machine can build
         run: python nova targets
       - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)

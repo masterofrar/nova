@@ -60,9 +60,10 @@ def main():
         want = read(path[:-3] + ".out")
         stdin_path = path[:-3] + ".in"
         stdin = read(stdin_path) if os.path.exists(stdin_path) else None
-        p = run([NOVA, "run", path], stdin)
+        extra = os.environ.get("NOVA_TEST_RUN_FLAGS", "").split()     # e.g. -g: debug builds
+        p = run([NOVA, "run", path] + extra, stdin)
         if (p.returncode != 0 or p.stdout != want) and os.sep + "net" + os.sep in path:
-            p = run([NOVA, "run", path], stdin)        # internet tests: outside sites can blip, try once more
+            p = run([NOVA, "run", path] + extra, stdin)        # internet tests: outside sites can blip, try once more
         if p.returncode == 0 and p.stdout == want:
             passed += 1
             print(f"  ok    {name}")
@@ -210,6 +211,20 @@ def main():
         else:
             failed.append("packages")
             print("  FAIL  packages\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()))
+    # debugging: gdb or lldb stop on .nv lines and show Nova values (skipped with no debugger)
+    if not TARGET and (flt == "" or flt in "debugger"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "debug_test.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.stdout.startswith("skip"):
+            skipped.append("debugger")
+            print("  skip  debugger (no gdb or lldb on this machine)")
+        elif r.returncode == 0:
+            passed += 1
+            tool = "lldb" if "(lldb)" in r.stdout else "gdb"
+            print(f"  ok    debugger ({tool}: breakpoints, stepping, call stack and values on .nv lines)")
+        else:
+            failed.append("debugger")
+            print("  FAIL  debugger\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-40:]))
     # the docs website builds, and every link inside it leads somewhere (tools/gen_site.py)
     if not TARGET and (flt == "" or flt in "docs/site"):
         with tempfile.TemporaryDirectory() as tmp:

@@ -154,6 +154,13 @@ It adds Run (▶ / Ctrl+F5), Build, Test, New Project and Format Document. See
 LSP support at `python3 /path/to/nova/nova lsp` for `.nv` files. `docs/editors.md` has the
 settings for each.
 
+### Debugging
+
+Breakpoints, stepping, the call stack and variables all work on the Nova source. In VS Code,
+install the CodeLLDB extension, set breakpoints in a `.nv` file and press F5. From a terminal,
+`nova debug app.nv` starts gdb or lldb, and `nova build -g` makes a debug build for any other
+debugger. See [docs/debugging.md](docs/debugging.md).
+
 ## Language tour
 
 ### Basics

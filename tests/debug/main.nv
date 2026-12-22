@@ -1,0 +1,10 @@
+import shapes.Box
+
+fun main() {
+    val name = "Nova"
+    val sizes = mapOf("small" to 1, "large" to 9)
+    val tags = listOf(3, 4)
+    val box = Box(2, 5)
+    val total = box.area() + tags[0]
+    println("$name $sizes $tags $total")
+}

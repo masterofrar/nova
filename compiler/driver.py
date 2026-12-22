@@ -32,6 +32,9 @@ usage:
                                    (shared + static) and write a C header <name>.h
   nova test <file.nv> [filter...]  run the @Test functions (only those whose name contains a filter)
   nova bench <file.nv> [filter...] time the @Bench functions (release build)
+  nova debug <file.nv> [args...]   build with debug information and start gdb or lldb on it:
+                                   breakpoints, stepping and variables on the Nova source
+                                   (`-g` with run, build or test: a debug build without the debugger)
   nova check <file.nv> [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova expand <file.nv>            print the code that @macro functions generated
@@ -100,6 +103,7 @@ def front_end(path, lib=False, mode=None, target=None):
     try:
         prog, _ = load_modules(path, src)
         checker = Checker(prog)
+        checker.root_path = os.path.abspath(path)
         checker.target = target or T.host()
         checker.lib_mode = lib
         checker.run_mode = mode
@@ -226,16 +230,35 @@ strip = true
 [profile.small]
 inherits = "release"
 opt-level = "s"
+
+[profile.nova-debug]       # nova build -g / nova debug: full debug information, no optimisation
+inherits = "dev"
+debug = true
+
+[profile.nova-debug.package.nova_rt]
+opt-level = 1
+debug = "line-tables-only"
 """
     tp = os.path.join(d, "Cargo.toml")
     if not os.path.exists(tp) or open(tp).read() != toml:
         with open(tp, "w") as f:
             f.write(toml)
+    REMAPS.clear()
+    if release == "debug" and not lib:
+        from . import debuglayout
+        try:
+            rust, remaps = debuglayout.write(os.path.join(d, "src"), rust)
+            REMAPS.extend(remaps)
+        except debuglayout.LayoutError as ex:
+            print(f"nova: note: debug information will point at generated code ({ex})", file=sys.stderr)
     mp = os.path.join(d, "src", "lib.rs" if lib else "main.rs")
     if not os.path.exists(mp) or open(mp).read() != rust:
         with open(mp, "w") as f:
             f.write(rust)
     return d, pkg
+
+
+REMAPS = []     # (generated folder, real folder): debug builds name the real .nv files
 
 
 def map_line(rust_lines, line):
@@ -360,13 +383,23 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             target_error(ex)
     d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
     target = os.path.join(BUILD_ROOT, "target")
-    cmd = [cargo, "build", "--offline", "--message-format=json", "--manifest-path", os.path.join(d, "Cargo.toml")]
+    cmd = [cargo, "rustc" if release == "debug" else "build", "--offline", "--message-format=json",
+           "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release == "small":
         cmd += ["--profile", "small"]
+    elif release == "debug":
+        cmd += ["--profile", "nova-debug"]
     elif release:
         cmd.append("--release")
     if cross:
         cmd += ["--target", tgt.triple]
+    if release == "debug" and REMAPS:
+        # the debug information names the real .nv files, wherever cargo ran rustc from
+        cmd.append("--")
+        for gen, real in REMAPS:
+            rel = os.path.relpath(gen, d)
+            for prefix in {gen, rel, rel.replace(os.sep, "/")}:
+                cmd.append(f"--remap-path-prefix={prefix}={real}")
     env = dict(os.environ, CARGO_TARGET_DIR=target, **extra_env)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
@@ -429,11 +462,34 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
             print("nova: the Rust build failed (see above)", file=sys.stderr)
             sys.exit(1)
         fail(errors)
-    outdir = os.path.join(target, *([tgt.triple] if cross else []), "small" if release == "small" else "release" if release else "debug")
+    outdir = os.path.join(target, *([tgt.triple] if cross else []),
+                          {"small": "small", "debug": "nova-debug"}.get(release, "release" if release else "debug"))
     if lib:
         return outdir, pkg
     exe = os.path.join(outdir, pkg + tgt.exe_ext)
     return exe
+
+
+DEBUG_HELPERS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "debug")
+
+
+def launch_debugger(exe, args):
+    """`nova debug`: start gdb or lldb on a debug build, with Nova's value printers loaded."""
+    gdb, lldb = shutil.which("gdb"), shutil.which("lldb")
+    use = os.environ.get("NOVA_DEBUGGER")
+    if use == "lldb" or (use != "gdb" and lldb and (sys.platform == "darwin" or not gdb)):
+        cmd = [lldb, "-o", f"command script import {os.path.join(DEBUG_HELPERS, 'nova_lldb.py')}",
+               "--", exe] + args
+    elif gdb:
+        cmd = [gdb, "-q", "-ex", f"source {os.path.join(DEBUG_HELPERS, 'nova_gdb.py')}", "--args", exe] + args
+    else:
+        print(f"nova: built {exe} with debug information, but found no command-line debugger (gdb or lldb).\n"
+              "  In VS Code, press F5 in a .nv file (see docs/debugging.md); on Windows, Visual Studio\n"
+              "  can open the program directly: devenv /debugexe " + exe, file=sys.stderr)
+        return 1
+    if os.name == "nt":
+        return subprocess.run(cmd).returncode
+    os.execv(cmd[0], cmd)
 
 
 def run_exe(exe, args, tgt):
@@ -604,7 +660,13 @@ def main(argv=None):
         from .lsp import main as lsp_main
         return lsp_main()
     tgt, explicit_target = take_target(argv)
-    if cmd in ("run", "build", "test", "bench", "check", "expand", "emit-rust") and \
+    if cmd in ("run", "build", "test", "bench", "check", "debug") and argv and argv[0] in ("-g", "--release", "--small", "--lib"):
+        # options before the file name: `nova build -g app.nv` is `nova build app.nv -g`
+        for i, a in enumerate(argv):
+            if a.endswith(".nv") or (not a.startswith("-") and os.path.isfile(a)):
+                argv.insert(0, argv.pop(i))
+                break
+    if cmd in ("run", "build", "test", "bench", "check", "expand", "emit-rust", "debug") and \
             not (argv and (argv[0].endswith(".nv") or os.path.isfile(argv[0]))):
         proj = find_project()
         if proj is not None:
@@ -656,9 +718,14 @@ def main(argv=None):
                 target_error(ex)
         checker, _ = front_end(path, target=tgt)
         rust = generate_for(checker)
-        exe = cargo_build(path, rust, release="--release" in argv, tgt=tgt)
-        args = [a for a in argv if a != "--release"]
+        exe = cargo_build(path, rust, release="debug" if "-g" in argv else "--release" in argv, tgt=tgt)
+        args = [a for a in argv if a not in ("--release", "-g")]
         return run_exe(exe, args, tgt)
+    if cmd == "debug":
+        checker, _ = front_end(path, target=tgt)
+        rust = generate_for(checker)
+        exe = cargo_build(path, rust, release="debug", tgt=tgt)
+        return launch_debugger(exe, argv)
     if cmd in ("test", "bench"):
         checker, _ = front_end(path, mode=cmd, target=tgt)
         rust = generate_for(checker)
@@ -666,8 +733,9 @@ def main(argv=None):
         entries = ", ".join(f'("{f.name}", {checker_fname(f)} as fn())' for f in checker.tests)
         rust += ("\nfn main() {\n    nova_rt::install_panic_hook();\n    __nova_init();\n"
                  f'    std::process::exit(nova_rt::{runner}("{os.path.basename(path)}", &[{entries}]));\n}}\n')
-        exe = cargo_build(path, rust, release=(cmd == "bench" or "--release" in argv), tgt=tgt)
-        return run_exe(exe, [a for a in argv if a != "--release"], tgt)
+        exe = cargo_build(path, rust, release=("debug" if "-g" in argv and cmd == "test" else
+                                               cmd == "bench" or "--release" in argv), tgt=tgt)
+        return run_exe(exe, [a for a in argv if a not in ("--release", "-g")], tgt)
     if cmd == "build" and tgt == T.UNIVERSAL:
         return build_universal(path, argv)
     if cmd == "build" and "--lib" in argv:
@@ -692,6 +760,8 @@ def main(argv=None):
         return 0
     if cmd == "build":
         release = "small" if "--small" in argv else "--release" in argv
+        if "-g" in argv:
+            release = "debug"
         out = None
         if "-o" in argv:
             i = argv.index("-o")
