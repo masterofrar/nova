@@ -499,3 +499,18 @@ fn fuzz_sqlserver() {
     });
     fuzz("sqlserver tokens", &[rows, err, login], crate::stdtds::fuzz_reply);
 }
+
+#[test]
+fn fuzz_redis() {
+    let conv = b"+OK\r\n$5\r\nhello\r\n".to_vec();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("redis", &[conv.clone(), conv, b"-WRONGPASS invalid\r\n".to_vec()], |port| {
+        let r = crate::NRedis::connect(Str::from(format!("redis://:pw@127.0.0.1:{}/0?timeout=1", port)))
+            .and_then(|c| c.get(Str::from("k")));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(r.unwrap().unwrap().as_str(), "hello");     // the seed itself works
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![b"*3\r\n$3\r\nfoo\r\n:42\r\n_\r\n".to_vec(), b"%1\r\n+a\r\n#t\r\n".to_vec(), b"=8\r\ntxt:abcd\r\n".to_vec(), b"|1\r\n+k\r\n+v\r\n,1.5\r\n".to_vec()];
+    fuzz("redis replies", &seeds, crate::stdredis::fuzz_reply);
+}

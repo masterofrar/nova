@@ -195,3 +195,58 @@ object Db {
         return Ok(DbPool(h))
     }
 }
+
+// ---------------------------------------------------------------- Redis
+
+@native("NRedis")
+class RedisConnection {
+    fun get(key: String): Result<String?, String>
+    fun set(key: String, value: String, ttl: Duration?): Result<Unit, String>
+    fun delete(keys: List<String>): Result<Int, String>
+    fun exists(key: String): Result<Bool, String>
+    fun increment(key: String, by: Int): Result<Int, String>
+    fun expire(key: String, ttl: Duration): Result<Bool, String>
+    fun hashGet(key: String, field: String): Result<String?, String>
+    fun hashSet(key: String, field: String, value: String): Result<Unit, String>
+    fun hashGetAll(key: String): Result<Map<String, String>, String>
+    fun listPush(key: String, value: String): Result<Int, String>
+    fun listPop(key: String): Result<String?, String>
+    fun publish(channel: String, message: String): Result<Int, String>
+    fun command(args: List<String>): Result<Json, String>
+    fun close()
+    companion {
+        fun connect(url: String): Result<RedisConnection, String>
+    }
+}
+
+/// A Redis connection, safe to share between threads. Redis.connect("redis://:password@host:6379/0"),
+/// or rediss://... for TLS.
+shared class Redis(private val c: RedisConnection) {
+    fun get(key: String): Result<String?, String> = c.get(key)
+    /// With a ttl, the key disappears after that long (e.g. 30.sec).
+    fun set(key: String, value: String, ttl: Duration? = null): Result<Unit, String> = c.set(key, value, ttl)
+    /// How many of the keys existed.
+    fun delete(vararg keys: String): Result<Int, String> = c.delete(keys)
+    fun exists(key: String): Result<Bool, String> = c.exists(key)
+    /// The new value.
+    fun increment(key: String, by: Int = 1): Result<Int, String> = c.increment(key, by)
+    fun expire(key: String, ttl: Duration): Result<Bool, String> = c.expire(key, ttl)
+    fun hashGet(key: String, field: String): Result<String?, String> = c.hashGet(key, field)
+    fun hashSet(key: String, field: String, value: String): Result<Unit, String> = c.hashSet(key, field, value)
+    fun hashGetAll(key: String): Result<Map<String, String>, String> = c.hashGetAll(key)
+    /// Add at the end; the list's new length.
+    fun listPush(key: String, value: String): Result<Int, String> = c.listPush(key, value)
+    /// Take from the front.
+    fun listPop(key: String): Result<String?, String> = c.listPop(key)
+    /// How many subscribers got it.
+    fun publish(channel: String, message: String): Result<Int, String> = c.publish(channel, message)
+    /// Any Redis command, e.g. command("ZADD", "board", "10", "ana"); the reply as Json.
+    fun command(vararg args: String): Result<Json, String> = c.command(args)
+    fun close() = c.close()
+    companion {
+        fun connect(url: String): Result<Redis, String> {
+            val c = RedisConnection.connect(url)?
+            return Ok(Redis(c))
+        }
+    }
+}

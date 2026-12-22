@@ -61,6 +61,8 @@ pub mod stdpg;
 pub mod stdmysql;
 pub mod stdtds;
 pub mod stdodbc;
+pub mod stdredis;
+pub use stdredis::NRedis;
 
 // ---------------------------------------------------------------- Str
 
