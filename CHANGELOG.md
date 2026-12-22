@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.0
+
+**Language**
+
+- `ref class` and `shared class`: objects with identity. Copying a variable shares the object,
+  `==` compares identity, and properties change through any handle (even a `val` one); methods
+  don't need `mut`. A `ref class` object stays on one thread (Nova rejects it in `spawn`,
+  `async`, channels and `shared class` properties). A `shared class` is for many threads: each
+  method holds the object's lock while it runs, so methods are atomic and may call each other.
+  Changing a property while the same property is in use stops the program with a clear error.
+- `weak var parent: Node? = null` in ref and shared classes: a reference that doesn't keep its
+  object alive, so trees with parent links and other cycles are freed.
+- `@Reflect` and `@derive(Json)` on generic classes: `Box<Int>` and `Box<String>` each get
+  their own type information, and `Json.decodeText<Box<Int>>(text)` works.
+
+**Standard library**
+
+- HTTP/3, client and server, on Nova's own QUIC (RFC 9000, 9001, 9002) and TLS 1.3, with QPACK.
+  `server.setHttp3(true)` serves it next to HTTPS on the same port number over UDP and
+  advertises it with `Alt-Svc`. `Http.setHttp3(true)` makes the client try HTTP/3 first and
+  fall back to HTTP/2 or HTTP/1.1 when a server doesn't answer over UDP. Tested against Chrome
+  and against public servers (Cloudflare, Google).
+- Certificate chains are checked with the system's verifier on every OS (OpenSSL on Linux,
+  CertGetCertificateChain on Windows, SecTrust on macOS), for HTTP/3 and Nova's TLS 1.3 client.
+
+**Fixes**
+
+- `x?.add(v)` (and other changes through `?.`) on a nullable list property compiled to wrong
+  Rust code.
+
 ## 1.1.0
 
 **Tools**

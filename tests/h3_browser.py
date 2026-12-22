@@ -32,7 +32,9 @@ def chrome():
 
 def spki_hash(pem_path):
     """base64(SHA-256(SubjectPublicKeyInfo)) of a certificate, for --ignore-certificate-errors-spki-list."""
-    der = base64.b64decode("".join(l for l in open(pem_path).read().splitlines() if "-----" not in l))
+    text = open(pem_path).read()
+    first = text[text.index("-----BEGIN CERTIFICATE-----"):text.index("-----END CERTIFICATE-----")]   # the leaf
+    der = base64.b64decode("".join(l for l in first.splitlines() if "-----" not in l))
     # walk the DER: Certificate -> tbsCertificate -> fields; the SPKI is the 7th (after an optional [0])
     def tlv(b, i):
         tag, n = b[i], b[i + 1]
@@ -80,11 +82,18 @@ def main():
             srv.stdin.close()
             srv.wait(timeout=30)
         dom = r.stdout
-        if "nova h3 ok 100000" not in dom:
-            print("the page didn't load over HTTP/3:\n" + dom[-2000:] + r.stderr[-2000:])
-            return 1
-        net = json.load(open(log, encoding="utf-8", errors="replace"))
+        try:
+            net = json.load(open(log, encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            net = {"constants": {"logEventTypes": {}}, "events": []}
         types = {v: k for k, v in net["constants"]["logEventTypes"].items()}
+        if "nova h3 ok 100000" not in dom:
+            version = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout.strip()
+            why = [f"{types.get(e['type'])} {e.get('params')}" for e in net["events"]
+                   if any(k in (types.get(e["type"]) or "") for k in ("CLOSE", "FAILED", "ERROR", "TRANSPORT_PARAMETERS", "VERSION"))]
+            print(f"{version}: the page didn't load over HTTP/3:\n" + dom[-1000:]
+                  + "\n".join(l for l in r.stderr.splitlines() if "dbus" not in l.lower())[-2000:] + "\n" + "\n".join(why[:40]))
+            return 1
         statuses = []
         for e in net["events"]:
             if types.get(e["type"]) == "HTTP3_HEADERS_DECODED":

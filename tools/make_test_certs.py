@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the certificates tests/run/tls.nv uses and write them into that file.
+"""Make the certificates tests/run/tls.nv and http3.nv use and write them into those files.
 
 A test CA (valid 20 years) signs a server certificate for localhost / 127.0.0.1. The server
 certificate is valid 825 days, the most Apple's TLS accepts, so run this again before it expires:
@@ -12,6 +12,7 @@ import base64, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.join(HERE, "..", "tests", "run", "tls.nv")
+TESTS = [TEST, os.path.join(HERE, "..", "tests", "run", "http3.nv")]
 
 
 def run(*args, cwd):
@@ -37,19 +38,24 @@ def main():
         read = lambda n: open(os.path.join(d, n)).read().strip()
         ca, chain, key = read("ca.pem"), read("leaf.pem") + "\n" + read("ca.pem"), read("leaf.key")
         p12 = base64.b64encode(open(os.path.join(d, "leaf.p12"), "rb").read()).decode()
-    src = open(TEST, encoding="utf-8").read()
-    def put(name, value, quoted3):
-        nonlocal src
-        if quoted3:
-            src = re.sub(r'val %s = """\n.*?\n"""' % name, lambda m: 'val %s = """\n%s\n"""' % (name, value), src, flags=re.S)
-        else:
-            src = re.sub(r'val %s = "[^"]*"' % name, lambda m: 'val %s = "%s"' % (name, value), src)
-    put("CERT", ca, True)        # what clients trust: the test CA
-    put("CHAIN", chain, True)    # what the server presents
-    put("KEY", key, True)
-    put("P12", p12, False)
-    open(TEST, "w", encoding="utf-8").write(src)
-    print("updated", os.path.relpath(TEST))
+    for path in TESTS:
+        src = open(path, encoding="utf-8").read()
+        def put(name, value, quoted3):
+            nonlocal src
+            if quoted3:
+                src = re.sub(r'val %s = """\n.*?\n"""' % name, lambda m: 'val %s = """\n%s\n"""' % (name, value), src, flags=re.S)
+            else:
+                src = re.sub(r'val %s = "[^"]*"' % name, lambda m: 'val %s = "%s"' % (name, value), src)
+        put("CERT", ca, True)        # what clients trust: the test CA
+        put("CHAIN", chain, True)    # what the server presents
+        put("KEY", key, True)
+        put("P12", p12, False)
+        open(path, "w", encoding="utf-8").write(src)
+        print("updated", os.path.relpath(path))
+    h3 = os.path.join(HERE, "..", "tests", "h3")          # the browser test's server
+    open(os.path.join(h3, "cert.pem"), "w").write(chain + "\n")
+    open(os.path.join(h3, "key.pem"), "w").write(key + "\n")
+    print("updated", os.path.relpath(h3))
 
 
 if __name__ == "__main__":

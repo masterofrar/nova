@@ -18,6 +18,7 @@ system's TLS (Nova's default on Linux and Windows).
 | Password-protected keys (PKCS#8 PBES2, OpenSSL's older format) | `stdpk.rs` | weak key derivation, crashes |
 | PEM, DER, PKCS#8, SEC1 and SPKI key formats | `stdpk.rs` | crashes on damaged keys |
 | TLS 1.3 client (used on macOS) | `stdtls13.rs` | accepting a server without proof |
+| QUIC (packet protection, the TLS 1.3 handshake client and server, loss recovery, flow control) and HTTP/3 with QPACK | `stdquic.rs`, `stdh3.rs` | accepting a server without proof, crashes or memory exhaustion from the network, amplification |
 | HTTP/1.1, HTTP/2 (frames, HPACK, Huffman), WebSockets, URLs | `stdnet.rs`, `stdh2.rs` | crashes or memory exhaustion from the network |
 | Deflate, gzip, zlib, zip and Zip64, encrypted zip entries | `stdcompress.rs` | decompression bombs, crashes, unauthenticated data |
 | JSON, TOML, CSV, dates, Base64, hex | `stddata.rs`, `stdtime.rs`, `stdhash.rs` | crashes on hostile files |
@@ -100,6 +101,19 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **TLS 1.3** compares Finished messages in constant time and checks CertificateVerify against
   the leaf certificate's key. On macOS the system checks the certificate chain. Records over
   16 KB plus 256 bytes are refused.
+- **QUIC and HTTP/3** (added in 1.2): packet protection and header protection match the
+  RFC 9001 test vectors (Initial keys, ChaCha20, Retry tags, key updates). The client checks
+  the server's CertificateVerify and Finished, then the certificate chain with the system's
+  verifier (OpenSSL's on Linux, CertGetCertificateChain on Windows, SecTrust on macOS), and
+  that the server's transport parameters name the connection ids it really used. Before a
+  client's address is confirmed, the server sends at most three times what it received (the
+  RFC's amplification limit). Flow control limits what a peer can make Nova buffer: 4 MB per
+  stream and 16 MB per connection, with at most 128 request streams open at once. TLS data
+  waiting for reassembly is limited to 64 KB. HTTP/3 headers are limited to 256 KB, request
+  bodies to the server's limit (bigger ones get 413 and a STOP_SENDING), and the server takes
+  up to 10,000 connections. Nova turns QPACK's dynamic table off, so no compression state can
+  be attacked. The fuzz tests cover datagrams, both sides of the handshake, every frame type
+  and QPACK.
 - **Randomness** comes only from the operating system: getrandom on Linux, getentropy on
   macOS and ProcessPrng on Windows. Failures stop the program rather than return weak bytes.
 - **Network limits:** HTTP headers are limited to 64 KB and 100 lines, bodies to the server's
@@ -139,5 +153,9 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **Regular expressions backtrack.** Patterns like `(a+)+$` take exponential time on some
   texts, as in Python, Java and JavaScript. Nova stops a match after 50 million steps with
   an error. To match untrusted text against untrusted patterns, limit both their lengths.
-- **The TLS 1.3 client is only used on macOS.** Linux and Windows use the operating system's
-  TLS, which gets the operating system's security updates.
+- **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
+  system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
+  own TLS 1.3 (QUIC needs it), with the system checking certificates.
+- **HTTP/3 gaps:** no address validation with Retry tokens (the amplification limit still
+  applies), no connection migration, and request handlers run on a thread each, so a flood of
+  requests is limited only by the stream and connection limits above.

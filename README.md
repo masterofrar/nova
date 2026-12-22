@@ -22,7 +22,7 @@ fun main() {
 }
 ```
 
-**Status: version 1.0. All seven stages are done: language, safety, concurrency, compile time,
+**Status: version 1.2. All seven stages are done: language, safety, concurrency, compile time,
 standard library, platforms and tools.** The full documentation is on the website,
 <https://masterofrar.github.io/nova/>, with an API reference for every standard library type. The standard library covers HTTPS, HTTP/2 and HTTP/3, WebSockets, TLS servers,
 cryptography, compression and zip archives, and time zones. Programs can span many files (modules), and the language closes the main
@@ -179,7 +179,7 @@ Nova comes with a language server, `nova lsp`, so editors get errors as you type
 go to definition (across files), completion (also after a dot), signature help, find references,
 rename, an outline and formatting.
 
-**VS Code:** install `editors/nova-lang-1.1.0.vsix` (Extensions view → `...` menu →
+**VS Code:** install `editors/nova-lang-1.2.0.vsix` (Extensions view → `...` menu →
 **Install from VSIX...**), then open the Nova folder or your project with **File → Open Folder**.
 It adds Run (▶ / Ctrl+F5), Build, Test, New Project and Format Document. See
 `editors/vscode/README.md`; rebuild the file with `python3 tools/package_vscode.py`.
