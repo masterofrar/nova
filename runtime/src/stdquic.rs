@@ -175,12 +175,14 @@ pub struct Params {
     pub odcid: Option<Vec<u8>>, pub idle_ms: u64, pub max_udp: u64, pub max_data: u64,
     pub bidi_local: u64, pub bidi_remote: u64, pub uni: u64, pub max_bidi: u64, pub max_uni: u64,
     pub ack_exp: u64, pub max_ack_delay: u64, pub iscid: Option<Vec<u8>>, pub retry_scid: Option<Vec<u8>>,
+    pub no_migration: bool, pub cid_limit: u64,
 }
 
 impl Params {
     fn ours(scid: &[u8]) -> Params {
         Params { odcid: None, idle_ms: 30_000, max_udp: 1500, max_data: 16 << 20, bidi_local: 4 << 20, bidi_remote: 4 << 20,
-                 uni: 1 << 20, max_bidi: 128, max_uni: 16, ack_exp: 3, max_ack_delay: 25, iscid: Some(scid.to_vec()), retry_scid: None }
+                 uni: 1 << 20, max_bidi: 128, max_uni: 16, ack_exp: 3, max_ack_delay: 25, iscid: Some(scid.to_vec()), retry_scid: None,
+                 no_migration: true, cid_limit: 4 }
     }
     fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
@@ -193,8 +195,11 @@ impl Params {
         num(&mut v, 0x07, self.uni);
         num(&mut v, 0x08, self.max_bidi);
         num(&mut v, 0x09, self.max_uni);
-        put_var(&mut v, 0x0c);
-        put_var(&mut v, 0);                       // disable_active_migration
+        if self.no_migration {
+            put_var(&mut v, 0x0c);
+            put_var(&mut v, 0);                   // disable_active_migration (a client: it doesn't move)
+        }
+        num(&mut v, 0x0e, 4);                     // active_connection_id_limit
         let mut bytes = |v: &mut Vec<u8>, id: u64, b: &[u8]| { put_var(v, id); put_var(v, b.len() as u64); v.extend_from_slice(b); };
         if let Some(c) = &self.odcid { bytes(&mut v, 0x00, c); }
         if let Some(c) = &self.iscid { bytes(&mut v, 0x0f, c); }
@@ -202,7 +207,7 @@ impl Params {
         v
     }
     fn decode(b: &[u8]) -> R<Params> {
-        let mut p = Params { max_udp: 65527, ack_exp: 3, max_ack_delay: 25, ..Default::default() };
+        let mut p = Params { max_udp: 65527, ack_exp: 3, max_ack_delay: 25, cid_limit: 2, ..Default::default() };
         let mut r = Rd::new(b);
         while r.left() > 0 {
             let id = r.var()?;
@@ -220,6 +225,8 @@ impl Params {
                 0x09 => p.max_uni = n()?,
                 0x0a => p.ack_exp = n()?.min(20),
                 0x0b => p.max_ack_delay = n()?.min(1 << 14),
+                0x0c => p.no_migration = true,
+                0x0e => p.cid_limit = n()?.min(8),
                 0x0f => p.iscid = Some(body.to_vec()),
                 0x10 => p.retry_scid = Some(body.to_vec()),
                 _ => {}
@@ -681,7 +688,7 @@ pub struct Stream {
 // ---------------------------------------------------------------- the connection
 
 #[derive(Clone)]
-enum Fr { Crypto(u64, u64), Stream(u64, u64, u64, bool), MaxData, MaxStreamData(u64), MaxStreams(bool), HandshakeDone, Ping, StopSending(u64) }
+enum Fr { Crypto(u64, u64), Stream(u64, u64, u64, bool), MaxData, MaxStreamData(u64), MaxStreams(bool), HandshakeDone, Ping, StopSending(u64), PathChallenge, NewCid(usize) }
 
 struct Sent { time: Instant, size: usize, eliciting: bool, frames: Vec<Fr> }
 
@@ -706,6 +713,8 @@ pub struct Conn {
     last_rx: Instant, closing_until: Option<Instant>, close_frame: Option<Vec<u8>>, close_sent: bool, pub error: Option<String>,
     rx_bytes: usize, tx_bytes: usize, validated: bool, pub new_streams: VecDeque<u64>, key_phase: bool, next_rx: Option<PKeys>,
     pub alpn: Option<String>, path_response: Option<Vec<u8>>, rr: u64,
+    our_cids: Vec<Vec<u8>>, cids_to_route: Vec<Vec<u8>>, cids_issued: bool, path_challenge: Option<[u8; 8]>,
+    path_wait: Option<[u8; 8]>, newest: bool, cid_frames: Vec<Vec<u8>>, cid_pending: Vec<usize>,
 }
 
 fn now() -> Instant { Instant::now() }
@@ -723,6 +732,8 @@ impl Conn {
             min_rtt: Duration::MAX, has_rtt: false, pto_count: 0, last_rx: now(), closing_until: None, close_frame: None,
             close_sent: false, error: None, rx_bytes: 0, tx_bytes: 0, validated: !server, new_streams: VecDeque::new(),
             key_phase: false, next_rx: None, alpn: None, path_response: None, rr: 0,
+            our_cids: vec![], cids_to_route: vec![], cids_issued: false, path_challenge: None, path_wait: None, newest: false,
+            cid_frames: vec![], cid_pending: vec![],
         }
     }
 
@@ -740,18 +751,43 @@ impl Conn {
     }
 
     /// A server connection for a client's first Initial packet (to `dcid`, from `peer_scid`).
-    pub fn server(dcid: &[u8], peer_scid: &[u8], id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>) -> Conn {
-        let scid = random_bytes(CID_LEN);
+    /// After a Retry, `retry` is (the client's original destination id, the id the Retry gave it):
+    /// the client's address is then already proven.
+    pub fn server(dcid: &[u8], peer_scid: &[u8], id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>,
+                  retry: Option<(Vec<u8>, Vec<u8>)>) -> Conn {
+        let scid = match &retry { Some((_, rs)) => rs.clone(), None => random_bytes(CID_LEN) };
         let mut ours = Params::ours(&scid);
-        ours.odcid = Some(dcid.to_vec());
+        ours.no_migration = false;               // a client may move (NAT rebinding, a new network)
+        ours.odcid = Some(retry.as_ref().map_or(dcid.to_vec(), |r| r.0.clone()));
+        if retry.is_some() { ours.retry_scid = Some(scid.clone()); }
         let tls = TlsServer { id, alpn, params: ours.clone(), transcript: vec![], suite: None, c_hs: vec![], c_ap_pending: None,
                               peer_params: None, alpn_chosen: None, done: false, bufs: Default::default() };
         let mut c = Conn::base(true, peer_scid.to_vec(), scid, Tls::Server(Box::new(tls)), ours);
         c.odcid = dcid.to_vec();
         c.got_peer_cid = true;
+        c.validated = retry.is_some();
         c.spaces[0].rx = Some(PKeys::initial(dcid, false));
         c.spaces[0].tx = Some(PKeys::initial(dcid, true));
         c
+    }
+
+    pub fn is_validated(&self) -> bool { self.validated }
+    pub fn was_retried(&self) -> bool { self.retried }
+
+    /// Connection ids this connection now answers to that the caller doesn't know yet (for routing).
+    pub fn take_new_cids(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.cids_to_route) }
+
+    /// The peer's packets now come from a new address: check it (PATH_CHALLENGE) and start the
+    /// congestion window again, sending at most three times what arrives until it answers.
+    pub fn path_changed(&mut self, received: usize) {
+        let token: [u8; 8] = random_bytes(8).try_into().unwrap();
+        self.path_challenge = Some(token);
+        self.path_wait = Some(token);
+        self.rx_bytes = received;
+        self.tx_bytes = 0;
+        self.cwnd = 10 * MAX_DATAGRAM;
+        self.in_flight = 0;
+        self.recovery_start = None;
     }
 
     pub fn is_closed(&self) -> bool { self.state == State::Closed }
@@ -759,8 +795,15 @@ impl Conn {
 
     // ------------------------------------------------------------ receiving
 
-    /// Handle one UDP datagram (it may hold several coalesced packets).
-    pub fn recv(&mut self, dgram: &[u8]) {
+    /// Handle one UDP datagram (it may hold several coalesced packets). Returns whether it held
+    /// the newest 1-RTT packet so far (a server follows the client's address on such packets).
+    pub fn recv(&mut self, dgram: &[u8]) -> bool {
+        self.newest = false;
+        self.recv_inner(dgram);
+        self.newest
+    }
+
+    fn recv_inner(&mut self, dgram: &[u8]) {
         if self.state == State::Closed { return; }
         self.rx_bytes += dgram.len();
         let mut p = 0;
@@ -828,7 +871,10 @@ impl Conn {
                 self.got_peer_cid = true;
             }
         } else {
-            if pkt.len() < 1 + self.scid.len() || pkt[1..1 + self.scid.len()] != self.scid[..] { return Ok(pkt.len()); }
+            let n = self.scid.len();
+            if pkt.len() < 1 + n || (pkt[1..1 + n] != self.scid[..] && !self.our_cids.iter().any(|c| pkt[1..1 + n] == c[..])) {
+                return Ok(pkt.len());
+            }
             level = Level::App;
             pn_off = 1 + self.scid.len();
             end = pkt.len();
@@ -871,6 +917,7 @@ impl Conn {
         {
             let s = &mut self.spaces[level as usize];
             if s.rx_pns.contains(pn) { return Ok(end); }
+            if level == Level::App && s.largest_rx.is_none_or(|l| pn > l) { self.newest = true; }
             s.rx_pns.insert(pn, pn + 1);
             if s.rx_pns.0.len() > 64 { s.rx_pns.0.remove(0); }
             s.largest_rx = Some(s.largest_rx.map_or(pn, |l| l.max(pn)));
@@ -970,7 +1017,10 @@ impl Conn {
                 }
                 0x19 => { r.var()?; }
                 0x1a => { let d = r.bytes(8)?.to_vec(); self.path_response = Some(d); }
-                0x1b => { r.bytes(8)?; }
+                0x1b => {
+                    let d = r.bytes(8)?;
+                    if self.path_wait.is_some_and(|w| w[..] == d[..]) { self.path_wait = None; }
+                }
                 0x1c | 0x1d => {
                     let code = r.var()?;
                     if ty == 0x1c { r.var()?; }
@@ -1175,6 +1225,8 @@ impl Conn {
                 Fr::MaxStreams(uni) => self.send_max_streams[uni as usize] = true,
                 Fr::HandshakeDone => self.send_hs_done = true,
                 Fr::StopSending(id) => if let Some(s) = self.streams.get_mut(&id) { s.send_stop = true; },
+                Fr::PathChallenge => if let Some(t) = self.path_wait { self.path_challenge = Some(t); },
+                Fr::NewCid(i) => self.cid_pending.push(i),
                 Fr::Ping => {}
             }
         }
@@ -1374,7 +1426,7 @@ impl Conn {
         if self.state == State::Closed { return None; }
         let t = now();
         let mut budget = MAX_DATAGRAM;
-        if self.server && !self.validated {
+        if self.server && (!self.validated || self.path_wait.is_some()) {
             let allowed = (self.rx_bytes * 3).saturating_sub(self.tx_bytes);
             if allowed < budget { if allowed < 100 { return None; } budget = allowed; }
         }
@@ -1477,6 +1529,31 @@ impl Conn {
         if l == Level::App && cc_ok && self.state == State::Open {
             if self.send_hs_done && b.len() < room { b.push(0x1e); frames.push(Fr::HandshakeDone); self.send_hs_done = false; eliciting = true; }
             if let Some(d) = self.path_response.take() { b.push(0x1b); b.extend_from_slice(&d); eliciting = true; }
+            if let Some(t) = self.path_challenge.take() { b.push(0x1a); b.extend_from_slice(&t); frames.push(Fr::PathChallenge); eliciting = true; }
+            if self.server && self.confirmed && !self.cids_issued {
+                // spare connection ids, so the client can change its address without being tracked
+                self.cids_issued = true;
+                for seq in 1..self.peer.cid_limit.clamp(1, 4) {
+                    let cid = random_bytes(CID_LEN);
+                    let mut f = vec![0x18];
+                    put_var(&mut f, seq);
+                    put_var(&mut f, 0);
+                    f.push(cid.len() as u8);
+                    f.extend_from_slice(&cid);
+                    f.extend_from_slice(&random_bytes(16));
+                    self.our_cids.push(cid.clone());
+                    self.cids_to_route.push(cid);
+                    self.cid_frames.push(f);
+                    self.cid_pending.push(self.cid_frames.len() - 1);
+                }
+            }
+            while let Some(&i) = self.cid_pending.last() {
+                if b.len() + self.cid_frames[i].len() + 10 >= room { break; }
+                self.cid_pending.pop();
+                b.extend_from_slice(&self.cid_frames[i]);
+                frames.push(Fr::NewCid(i));
+                eliciting = true;
+            }
             if self.send_md && b.len() + 10 < room {
                 put_var(&mut b, 0x10);
                 put_var(&mut b, self.max_recv_data);
@@ -1642,6 +1719,36 @@ pub fn route(dgram: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>, bool)> {
     }
 }
 
+/// The token in a client's Initial packet (empty when it has none).
+pub fn initial_token(dgram: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Rd::new(dgram);
+    let first = r.u8().ok()?;
+    if first & 0xf0 != 0xc0 { return None; }
+    r.bytes(4).ok()?;
+    let dl = r.u8().ok()? as usize;
+    r.bytes(dl).ok()?;
+    let sl = r.u8().ok()? as usize;
+    r.bytes(sl).ok()?;
+    Some(r.var_bytes().ok()?.to_vec())
+}
+
+/// A Retry packet (RFC 9000 17.2.5) answering a client's Initial: it must come back with `token`
+/// and use `new_scid` as the server's id.
+pub fn retry_packet(client_scid: &[u8], new_scid: &[u8], odcid: &[u8], token: &[u8]) -> Vec<u8> {
+    let mut v = vec![0xf0 | (random_bytes(1)[0] & 0x0f)];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.push(client_scid.len() as u8);
+    v.extend_from_slice(client_scid);
+    v.push(new_scid.len() as u8);
+    v.extend_from_slice(new_scid);
+    v.extend_from_slice(token);
+    let tag = retry_tag(odcid, &v);
+    v.extend_from_slice(&tag);
+    v
+}
+
+pub fn new_cid() -> Vec<u8> { random_bytes(CID_LEN) }
+
 /// A Version Negotiation packet for a client that spoke an unknown version.
 pub fn version_negotiation(dgram: &[u8]) -> Option<Vec<u8>> {
     let (dcid, scid, _) = route(dgram)?;
@@ -1759,7 +1866,7 @@ mod tests {
         assert!(d.len() >= MAX_DATAGRAM);
         let (dcid, scid, init) = route(&d).unwrap();
         assert!(init);
-        let mut s = Conn::server(&dcid, &scid.unwrap(), id, vec!["h3".into()]);
+        let mut s = Conn::server(&dcid, &scid.unwrap(), id, vec!["h3".into()], None);
         s.recv(&d);
         (c, s)
     }

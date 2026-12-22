@@ -1,7 +1,7 @@
 //! HTTP/3 (RFC 9114) on Nova's QUIC, with QPACK (RFC 9204) using the static table only: Nova
 //! asks peers not to use a dynamic table, which RFC 9204 allows, so no QPACK streams are needed.
 
-use crate::stdquic::{put_var, route, version_negotiation, Conn, Rd, ServerIdentity};
+use crate::stdquic::{initial_token, new_cid, put_var, retry_packet, route, version_negotiation, Conn, Rd, ServerIdentity};
 use crate::stdtls::ClientOptions;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -344,7 +344,43 @@ fn flush(sock: &UdpSocket, c: &mut SConn) { while let Some(d) = c.conn.poll_send
 
 /// Serve HTTP/3 on a bound UDP socket until `running` turns false. Each request runs `handler`
 /// on its own thread.
-pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running: Box<dyn Fn() -> bool + Send>, max_body: usize) {
+/// Retry tokens: sealed with a key that lives as long as the server, bound to the client's address.
+struct Tokens(crate::stdcrypto::Aes);
+
+impl Tokens {
+    fn make(&self, peer: SocketAddr, odcid: &[u8], rscid: &[u8]) -> Vec<u8> {
+        let mut plain = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()).to_be_bytes().to_vec();
+        plain.push(odcid.len() as u8);
+        plain.extend_from_slice(odcid);
+        plain.push(rscid.len() as u8);
+        plain.extend_from_slice(rscid);
+        let nonce: [u8; 12] = crate::stdcrypto::random_bytes(12).try_into().unwrap();
+        let mut t = nonce.to_vec();
+        t.extend(crate::stdcrypto::gcm_seal(&self.0, &nonce, &plain, peer.to_string().as_bytes()));
+        t
+    }
+    /// (original destination id, retry source id) from a valid token.
+    fn check(&self, peer: SocketAddr, t: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if t.len() < 12 + 16 + 8 { return None; }
+        let nonce: [u8; 12] = t[..12].try_into().ok()?;
+        let p = crate::stdcrypto::gcm_open(&self.0, &nonce, &t[12..], peer.to_string().as_bytes())?;
+        let when = u64::from_be_bytes(p.get(..8)?.try_into().ok()?);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        if now.saturating_sub(when) > 60 || when > now + 5 { return None; }
+        let ol = *p.get(8)? as usize;
+        let odcid = p.get(9..9 + ol)?.to_vec();
+        let rl = *p.get(9 + ol)? as usize;
+        let rscid = p.get(10 + ol..10 + ol + rl)?.to_vec();
+        Some((odcid, rscid))
+    }
+}
+
+/// Clients awaiting address validation before new ones get a Retry first.
+const UNVALIDATED_BEFORE_RETRY: usize = 256;
+
+pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running: Box<dyn Fn() -> bool + Send>, max_body: usize,
+             always_retry: bool) {
+    let tokens = Tokens(crate::stdcrypto::Aes::new(&crate::stdcrypto::random_bytes(16)).unwrap());
     let sock = Arc::new(sock);
     let state = Arc::new(Mutex::new(Server { conns: HashMap::new(), cids: HashMap::new(), next: 1 }));
     let mut buf = vec![0u8; 65536];
@@ -364,13 +400,33 @@ pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running
                 let key = match st.cids.get(&dcid) {
                     Some(&k) => Some(k),
                     None if initial && n >= crate::stdquic::MAX_DATAGRAM && dcid.len() >= 8 && st.conns.len() < MAX_CONNS => {
-                        let c = Conn::server(&dcid, scid.as_deref().unwrap_or(&[]), id.clone(), vec!["h3".into()]);
-                        let k = st.next;
-                        st.next += 1;
-                        st.cids.insert(dcid.clone(), k);
-                        st.cids.insert(c.scid.clone(), k);
-                        st.conns.insert(k, SConn { conn: c, peer, control: false, uni: vec![], reqs: HashMap::new() });
-                        Some(k)
+                        let scid = scid.unwrap_or_default();
+                        let token = initial_token(d).unwrap_or_default();
+                        let unvalidated = st.conns.values().filter(|c| !c.conn.is_validated()).count();
+                        let retry = if !token.is_empty() {
+                            tokens.check(peer, &token)
+                        } else if always_retry || unvalidated >= UNVALIDATED_BEFORE_RETRY {
+                            // prove the address first: the client must come back with this token
+                            let rscid = new_cid();
+                            let t = tokens.make(peer, &dcid, &rscid);
+                            let _ = sock.send_to(&retry_packet(&scid, &rscid, &dcid, &t), peer);
+                            None
+                        } else {
+                            Some((vec![], vec![]))           // no Retry: start right away
+                        };
+                        match retry {
+                            None => None,                     // a Retry was sent, or the token was bad
+                            Some((odcid, rscid)) => {
+                                let r = if odcid.is_empty() { None } else { Some((odcid, rscid)) };
+                                let c = Conn::server(&dcid, &scid, id.clone(), vec!["h3".into()], r);
+                                let k = st.next;
+                                st.next += 1;
+                                st.cids.insert(dcid.clone(), k);
+                                st.cids.insert(c.scid.clone(), k);
+                                st.conns.insert(k, SConn { conn: c, peer, control: false, uni: vec![], reqs: HashMap::new() });
+                                Some(k)
+                            }
+                        }
                     }
                     None => {
                         if let Some(vn) = version_negotiation(d) { let _ = sock.send_to(&vn, peer); }
@@ -379,7 +435,12 @@ pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running
                 };
                 if let Some(k) = key {
                     let c = st.conns.get_mut(&k).unwrap();
-                    c.conn.recv(d);
+                    let newest = c.conn.recv(d);
+                    if newest && peer != c.peer && c.conn.is_open() {
+                        // the client's address changed (a new network, or NAT rebinding): follow it
+                        c.peer = peer;
+                        c.conn.path_changed(n);
+                    }
                     let ready = requests(c, max_body);
                     for (sid, req) in ready {
                         let (handler, state, sock) = (handler.clone(), state.clone(), sock.clone());
@@ -402,7 +463,9 @@ pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running
         // timers, sending, and forgetting closed connections
         let now = Instant::now();
         let mut gone = Vec::new();
+        let mut routes = Vec::new();
         for (&k, c) in st.conns.iter_mut() {
+            for cid in c.conn.take_new_cids() { routes.push((cid, k)); }
             if c.conn.timeout().is_some_and(|t| t <= now) { c.conn.on_timeout(); }
             if c.conn.is_open() && !c.control {
                 if let Ok(id) = c.conn.open(true) { c.conn.write(id, &settings(), false); c.control = true; }
@@ -410,6 +473,7 @@ pub fn serve(sock: UdpSocket, id: Arc<ServerIdentity>, handler: Handler, running
             flush(&sock, c);
             if c.conn.is_closed() { gone.push(k); }
         }
+        for (cid, k) in routes { st.cids.insert(cid, k); }
         for k in gone {
             st.conns.remove(&k);
             st.cids.retain(|_, v| *v != k);
@@ -517,7 +581,12 @@ mod tests {
     fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
 
     #[test]
-    fn client_and_server_over_udp() {
+    fn client_and_server_over_udp() { over_udp(false); }
+
+    #[test]
+    fn with_retry_and_migration() { over_udp(true); }
+
+    fn over_udp(retry: bool) {
         let id = Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
@@ -527,16 +596,32 @@ mod tests {
             status: 200, headers: vec![("Content-Type".into(), "text/plain".into()), ("X-Method".into(), r.method.clone())],
             body: format!("{} {} {}", r.method, r.path, r.body.len()).into_bytes(),
         });
-        let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20));
+        let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20, retry));
         let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec![], server_name: None };
+        let mut ids = Vec::new();
         for i in 0..3 {
+            if retry && i == 2 {
+                // the client's address changes (as with NAT rebinding): same connection, new socket
+                let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+                let mut g = slot.lock().unwrap();
+                let c = g.as_mut().unwrap();
+                let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+                s2.connect(("127.0.0.1", port)).unwrap();
+                c.sock = s2;
+            }
             let body = vec![b'x'; 100_000 * i];
             let (status, hdrs, b) = request("127.0.0.1", port, "POST", "localhost", &format!("/p{}", i), &[("X-A".into(), "1".into())],
                                             Some(&body), &opts, Duration::from_secs(10), accept_any).map_err(|e| e.message).unwrap();
             assert_eq!(status, 200);
             assert!(hdrs.iter().any(|(k, v)| k == "x-method" && v == "POST"));
             assert_eq!(String::from_utf8(b).unwrap(), format!("POST /p{} {}", i, 100_000 * i));
+            let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+            let g = slot.lock().unwrap();
+            let c = g.as_ref().unwrap();
+            assert_eq!(c.conn.was_retried(), retry);
+            ids.push(c.conn.scid.clone());
         }
+        assert!(ids.iter().all(|x| *x == ids[0]), "one connection throughout");
         // too large
         let big = vec![0u8; 2 << 20];
         let (status, _, _) = request("127.0.0.1", port, "POST", "localhost", "/big", &[], Some(&big), &opts, Duration::from_secs(10), accept_any)

@@ -263,13 +263,13 @@ fn fuzz_quic_and_http3() {
     let first = c.poll_send().unwrap();
     let hello = c.queued_crypto(0);
     let (dcid, scid, _) = route(&first).unwrap();
-    let mut sv = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+    let mut sv = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
     sv.recv(&first);
     let reply = sv.poll_send().unwrap();
     let server_hs = sv.queued_crypto(1);
     let server_hello = sv.queued_crypto(0);
     fuzz("quic datagrams", &[first.clone(), reply.clone()], |b| {
-        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
         s2.recv(b);
         while s2.poll_send().is_some() {}
         let mut c2 = Conn::client("localhost", opts.clone(), accept_any);
@@ -280,7 +280,7 @@ fn fuzz_quic_and_http3() {
         let _ = crate::stdquic::version_negotiation(b);
     });
     fuzz("quic client hello", &[hello], |b| {
-        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
         s2.fuzz_crypto(0, b);
     });
     fuzz("quic server flight", &[server_hello, server_hs], |b| {
@@ -297,7 +297,7 @@ fn fuzz_quic_and_http3() {
         vec![0x04, 0x00, 0x01, 0x05, 0x05, 0x04, 0x00, 0x1c, 0x00, 0x00, 0x03, b'b', b'y', b'e'],
     ];
     fuzz("quic frames", &frames, |b| {
-        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()]);
+        let mut s2 = Conn::server(&dcid, &scid.clone().unwrap(), id.clone(), vec!["h3".into()], None);
         s2.mark_open();
         s2.fuzz_frames(b);
         let _ = s2.read(0);

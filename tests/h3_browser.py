@@ -62,6 +62,17 @@ def main():
     if not exe:
         print("skip: no Chrome or Chromium installed")
         return 0
+    notes = []
+    for retry in (False, True):
+        r = run(exe, retry)
+        if isinstance(r, int):
+            return r
+        notes.append(r)
+    print("Chrome loaded a page and a fetch over HTTP/3, also through a Retry (" + "; ".join(notes) + ")")
+    return 0
+
+
+def run(exe, retry):
     d = os.path.join(HERE, "h3")
     with tempfile.TemporaryDirectory() as t:
         srv_exe = os.path.join(t, "h3server" + (".exe" if os.name == "nt" else ""))
@@ -69,7 +80,8 @@ def main():
         if p.returncode != 0:
             print(p.stdout + p.stderr)
             return 1
-        srv = subprocess.Popen([srv_exe, d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        env = dict(os.environ, NOVA_HTTP3_RETRY="1" if retry else "0")
+        srv = subprocess.Popen([srv_exe, d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         try:
             port = srv.stdout.readline().strip()
             log = os.path.join(t, "net.json")
@@ -102,8 +114,13 @@ def main():
         if ok < 2:
             print("Chrome's log shows no HTTP/3 responses: " + ", ".join(statuses))
             return 1
-        print(f"Chrome loaded a page and a fetch over HTTP/3 ({ok} responses with status 200)")
-        return 0
+        # after a Retry the server's transport parameters name the id the Retry gave
+        retried = any("retry_source_connection_id" in json.dumps(e.get("params", {})) for e in net["events"]
+                      if types.get(e["type"]) == "QUIC_SESSION_TRANSPORT_PARAMETERS_RECEIVED")
+        if retry and not retried:
+            print("the server was asked to send a Retry, but Chrome's log shows none")
+            return 1
+        return f"{ok} responses with status 200" + (", after a Retry" if retry else "")
 
 
 if __name__ == "__main__":

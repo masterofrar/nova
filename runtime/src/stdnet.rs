@@ -663,7 +663,8 @@ impl NHttpServer {
         let me = self.clone();
         let max_body = self.0.max_body.load(Ordering::Relaxed);
         let h = std::thread::Builder::new().name("nova-http3".into())
-            .spawn(move || crate::stdh3::serve(sock, Arc::new(id), handler, Box::new(move || me.isRunning()), max_body)).map_err(e2s)?;
+            .spawn(move || crate::stdh3::serve(sock, Arc::new(id), handler, Box::new(move || me.isRunning()), max_body,
+                                               std::env::var("NOVA_HTTP3_RETRY").is_ok_and(|v| v == "1"))).map_err(e2s)?;
         *self.0.h3_thread.lock().unwrap() = Some(h);
         self.0.h3_port.store(port, Ordering::Relaxed);
         Ok(())
