@@ -160,7 +160,7 @@ enum Share { X25519([u8; 32]), P256(crate::stdpk::EcPriv) }
 
 impl Share {
     fn new(group: u16) -> Share {
-        if group == 0x0017 { Share::P256(crate::stdpk::EcPriv::generate()) }
+        if group == 0x0017 { Share::P256(crate::stdpk::EcPriv::generate(crate::stdpk::CurveId::P256)) }
         else { Share::X25519(random_bytes(32).try_into().unwrap()) }
     }
     fn group(&self) -> u16 { match self { Share::X25519(_) => 0x001d, Share::P256(_) => 0x0017 } }
@@ -173,7 +173,7 @@ impl Share {
                 if s.iter().all(|&b| b == 0) { return Err("bad X25519 key share".into()); }
                 Ok(s.to_vec())
             }
-            Share::P256(k) => k.shared_secret(&crate::stdpk::EcPub::from_point(peer)?),
+            Share::P256(k) => k.shared_secret(&crate::stdpk::EcPub::from_point(crate::stdpk::CurveId::P256, peer)?),
         }
     }
 }
@@ -194,7 +194,7 @@ fn client_hello(host: &str, alpn: &[String], share: &Share, session_id: &[u8], c
         ext(&mut e, 0, &sni);
     }
     ext(&mut e, 10, &[0, 4, 0x00, 0x1d, 0x00, 0x17]);                                     // groups
-    ext(&mut e, 13, &[0, 12, 0x04, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x07, 0x04, 0x01]);  // signatures
+    ext(&mut e, 13, &[0, 16, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x07, 0x04, 0x01]);  // signatures
     ext(&mut e, 43, &[2, 3, 4]);                                                          // TLS 1.3 only
     ext(&mut e, 45, &[1, 1]);                                                             // psk_dhe_ke
     let pk = share.public();
@@ -260,7 +260,10 @@ fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u8]) -> Resu
             crate::stdcurve::ed25519_verify(&key, content, &s)
         }
         _ => match parse_spki(&spki) {
-            Ok(AnyPub::Ec(k)) if scheme == 0x0403 => k.verify_der(content, sig),
+            // ECDSA: the curve fixes the hash (P-256/SHA-256, P-384/SHA-384, P-521/SHA-512)
+            Ok(AnyPub::Ec(k)) if (scheme, k.curve) == (0x0403, crate::stdpk::CurveId::P256)
+                || (scheme, k.curve) == (0x0503, crate::stdpk::CurveId::P384)
+                || (scheme, k.curve) == (0x0603, crate::stdpk::CurveId::P521) => k.verify_der(content, sig),
             Ok(AnyPub::Rsa(k)) if scheme == 0x0804 => k.verify_pss_salt::<Sha256>(content, sig, Some(32)),
             Ok(AnyPub::Rsa(k)) if scheme == 0x0805 => k.verify_pss_salt::<Sha384>(content, sig, Some(48)),
             Ok(AnyPub::Rsa(k)) if scheme == 0x0806 => k.verify_pss_salt::<crate::stdcrypto::Sha512>(content, sig, Some(64)),

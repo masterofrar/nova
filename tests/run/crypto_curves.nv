@@ -1,0 +1,20 @@
+// ECDSA and ECDH on P-256, P-384 and P-521: key sizes, signatures, PEM round trips
+
+fun main() {
+    val msg = "the quick brown fox".toBytes()
+    for (name in listOf("P-256", "P-384", "P-521")) {
+        val key = EcdsaPrivateKey.generate(name)
+        val pub = key.publicKey()
+        val raw = key.signRaw(ref msg)
+        val der = key.sign(ref msg)
+        val ok = pub.verifyRaw(ref msg, ref raw) && pub.verify(ref msg, ref der)
+        val bad = pub.verifyRaw(ref "other".toBytes(), ref raw)
+        val again = EcdsaPrivateKey.fromPem(key.toPem())!!
+        val samePub = EcdsaPublicKey.fromPem(pub.toPem())!!.toBytes() == pub.toBytes()
+        val fromBytes = EcdsaPrivateKey.fromBytes(ref key.toBytes())!!.publicKey().toBytes() == pub.toBytes()
+        val other = EcdsaPrivateKey.generate(name)
+        val agree = key.sharedSecret(ref other.publicKey()) == other.sharedSecret(ref pub)
+        println("${key.curve} ${pub.curve} key=${key.toBytes().size} point=${pub.toBytes().size} raw=${raw.size} " +
+            "verify=$ok wrong=$bad pem=${again.curve} same=$samePub bytes=$fromBytes ecdh=$agree")
+    }
+}

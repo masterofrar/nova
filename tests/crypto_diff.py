@@ -82,8 +82,12 @@ def main():
             sh(openssl, "pkey", "-in", f("rsa.pem"), "-pubout", "-out", f("rsa.pub"))
             if rnd % 2:          # the traditional PKCS#1 form too
                 sh(openssl, "rsa", "-in", f("rsa.pem"), "-traditional", "-out", f("rsa.pem"))
-            sh(openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", f("ec.pem"))
+            # the curve rotates: P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512
+            ec_curve, ec_hash = [("P-256", "-sha256"), ("P-384", "-sha384"), ("P-521", "-sha512")][rnd % 3]
+            sh(openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{ec_curve}", "-out", f("ec.pem"))
             sh(openssl, "pkey", "-in", f("ec.pem"), "-pubout", "-out", f("ec.pub"))
+            if rnd % 2:          # the SEC1 "EC PRIVATE KEY" form too
+                sh(openssl, "ec", "-in", f("ec.pem"), "-out", f("ec.pem"))
             msg = os.urandom(rng.choice([0, 1, 31, 32, 33, 64, 1000, rng.randrange(1, 5000)]))
             write("msg", msg)
             write("msg2", flip(msg) if msg else b"x")
@@ -124,31 +128,51 @@ def main():
             write("bad", flip(read("enc")))
             check("OAEP: Nova refuses a damaged message", nova("decrypt", f("rsa.pem"), f("bad"), f("dec")) == "refused")
 
-            # ECDSA P-256 (DER signatures)
+            # ECDSA (DER signatures)
             nova("sign-ec", f("ec.pem"), f("msg"), f("sig"))
-            r = sh(openssl, "dgst", "-sha256", "-verify", f("ec.pub"), "-signature", f("sig"), f("msg"), ok=False)
-            check("ECDSA: OpenSSL accepts Nova's signature", r.returncode == 0, r.stdout + r.stderr)
-            sh(openssl, "dgst", "-sha256", "-sign", f("ec.pem"), "-out", f("sig"), f("msg"))
-            check("ECDSA: Nova accepts OpenSSL's signature", nova("verify-ec", f("ec.pub"), f("msg"), f("sig")) == "true")
-            check("ECDSA: Nova rejects another message", nova("verify-ec", f("ec.pub"), f("msg2"), f("sig")) == "false")
+            r = sh(openssl, "dgst", ec_hash, "-verify", f("ec.pub"), "-signature", f("sig"), f("msg"), ok=False)
+            check(f"ECDSA {ec_curve}: OpenSSL accepts Nova's signature", r.returncode == 0, r.stdout + r.stderr)
+            sh(openssl, "dgst", ec_hash, "-sign", f("ec.pem"), "-out", f("sig"), f("msg"))
+            check(f"ECDSA {ec_curve}: Nova accepts OpenSSL's signature", nova("verify-ec", f("ec.pub"), f("msg"), f("sig")) == "true")
+            check(f"ECDSA {ec_curve}: Nova rejects another message", nova("verify-ec", f("ec.pub"), f("msg2"), f("sig")) == "false")
             write("bad", flip(read("sig")))
-            check("ECDSA: Nova rejects a damaged signature", nova("verify-ec", f("ec.pub"), f("msg"), f("bad")) == "false")
+            check(f"ECDSA {ec_curve}: Nova rejects a damaged signature", nova("verify-ec", f("ec.pub"), f("msg"), f("bad")) == "false")
 
             # ECDH: the same secret as OpenSSL's
-            sh(openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", f("ec2.pem"))
+            sh(openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{ec_curve}", "-out", f("ec2.pem"))
             sh(openssl, "pkey", "-in", f("ec2.pem"), "-pubout", "-out", f("ec2.pub"))
             nova("ecdh", f("ec.pem"), f("ec2.pub"), f("shared"))
             sh(openssl, "pkeyutl", "-derive", "-inkey", f("ec.pem"), "-peerkey", f("ec2.pub"), "-out", f("shared2"))
-            check("ECDH: the same secret as OpenSSL", read("shared") == read("shared2"))
+            check(f"ECDH {ec_curve}: the same secret as OpenSSL", read("shared") == read("shared2"))
 
             # keys Nova makes pass OpenSSL's own checks
             if rnd < 2:
                 nova("gen-rsa", "2048", f("nrsa.pem"))
                 r = sh(openssl, "rsa", "-in", f("nrsa.pem"), "-check", "-noout", ok=False)
                 check("a Nova RSA key passes openssl rsa -check", r.returncode == 0, r.stdout + r.stderr)
-            nova("gen-ec", "-", f("nec.pem"))
+            nova("gen-ec", ec_curve, f("nec.pem"))
             r = sh(openssl, "pkey", "-in", f("nec.pem"), "-check", "-noout", ok=False)
-            check("a Nova EC key passes openssl pkey -check", r.returncode == 0, r.stdout + r.stderr)
+            check(f"a Nova {ec_curve} key passes openssl pkey -check", r.returncode == 0, r.stdout + r.stderr)
+
+            # password-protected keys: OpenSSL's PKCS#8 (PBES2) and its older format, both ways
+            if rnd < 3:
+                write("pw", b"s3cret pass")
+                for name, cmd in (("rsa-pkcs8-aes256", ["pkey", "-in", f("rsa.pem"), "-aes256"]),
+                                  ("rsa-pkcs8-aes128", ["pkcs8", "-topk8", "-in", f("rsa.pem"), "-v2", "aes-128-cbc", "-v2prf", "hmacWithSHA512"]),
+                                  ("rsa-legacy-aes256", ["rsa", "-in", f("rsa.pem"), "-aes256", "-traditional"]),
+                                  ("ec-pkcs8-aes256", ["pkey", "-in", f("ec.pem"), "-aes256"]),
+                                  ("ec-legacy-aes128", ["ec", "-in", f("ec.pem"), "-aes128"])):
+                    pw_flag = "-passout" if cmd[0] != "pkcs8" else "-passout"
+                    sh(openssl, *cmd, pw_flag, "pass:s3cret pass", "-out", f("enc.pem"))
+                    check(f"encrypted key ({name}): Nova reads it with the password",
+                          nova("load-private-pw", f("enc.pem"), f("pw")) == "loaded")
+                    write("wrongpw", b"not it")
+                    check(f"encrypted key ({name}): a wrong password is refused",
+                          nova("load-private-pw", f("enc.pem"), f("wrongpw")) == "refused")
+                for name in ("rsa.pem", "ec.pem"):
+                    nova("encrypt-key", f(name), f("pw"), f("nenc.pem"))
+                    r = sh(openssl, "pkey", "-in", f("nenc.pem"), "-passin", "pass:s3cret pass", "-noout", "-check", ok=False)
+                    check("OpenSSL reads a key Nova encrypted", r.returncode == 0, r.stdout + r.stderr)
 
             # damaged keys: refused or loaded, never a crash
             for name, kind in (("rsa.pem", "load-private"), ("rsa.pub", "load-public"),

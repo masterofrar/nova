@@ -25,6 +25,7 @@ object Deflate {
 class ZipWriter {
     mut fun add(name: String, bytes: ref List<UInt8>)
     mut fun addText(name: String, text: String)
+    mut fun setPassword(password: String)          // files added after this are AES-256 encrypted
     fun finish(): List<UInt8>
     companion {
         fun create(level: Int = 6, zip64: Bool = false): ZipWriter
@@ -37,7 +38,8 @@ class ZipArchive {
     fun size(name: String): Int?
     fun read(name: String): Result<List<UInt8>, String>
     fun readText(name: String): Result<String, String>
+    fun isEncrypted(name: String): Bool
     companion {
-        fun open(bytes: ref List<UInt8>): Result<ZipArchive, String>
+        fun open(bytes: ref List<UInt8>, password: String? = null): Result<ZipArchive, String>   // AES or ZipCrypto
     }
 }

@@ -1,0 +1,28 @@
+// For tests/zip_interop.py: read or write password-protected zip archives.
+//   ziptool read <archive.zip> <password> <name> <out file>
+//   ziptool write <archive.zip> <password> <name> <in file>
+
+fun main(): Int {
+    val a = Os.args()
+    if (a.size < 5) {
+        println("usage: ziptool read|write <zip> <password> <name> <file>")
+        return 2
+    }
+    if (a[0] == "read") {
+        val zip = ZipArchive.open(ref Fs.readBytes(a[1])!!, a[2])!!
+        val r = zip.read(a[3])
+        if (r.isErr()) {
+            println("refused")
+            return 0
+        }
+        Fs.writeBytes(a[4], ref r!!)!!
+        println("ok")
+    } else {
+        var w = ZipWriter.create()
+        w.addText("plain.txt", "not encrypted")
+        w.setPassword(a[2])
+        w.add(a[3], ref Fs.readBytes(a[4])!!)
+        Fs.writeBytes(a[1], ref w.finish())!!
+    }
+    return 0
+}

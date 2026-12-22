@@ -137,7 +137,7 @@ fn fuzz_compression() {
     fuzz("gzip", &[gz.clone()], |b| { let _ = crate::stdcompress::gzip_decompress(b, LIMIT); });
     fuzz("zlib", &[crate::stdcompress::zlib_compress(&data, 9)], |b| { let _ = crate::stdcompress::zlib_decompress(b, LIMIT); });
     fuzz("zip", &[zip, zip64], |b| {
-        if let Ok(z) = crate::stdcompress::NZipArchive::parse(b.to_vec()) {
+        if let Ok(z) = crate::stdcompress::NZipArchive::parse(b.to_vec()).map(|mut z| { z.set_password("x"); z }) {
             for e in z.names() { let _ = z.read(e); }
         }
     });
@@ -195,7 +195,9 @@ fn fuzz_tls13_server_hello() {
 #[test]
 fn fuzz_keys_and_signatures() {
     use crate::stdpk::*;
-    let ec = EcPriv::generate();
+    let ec = EcPriv::generate(CurveId::P256);
+    let ec384 = EcPriv::generate(CurveId::P384);
+    let ec521 = EcPriv::generate(CurveId::P521);
     let ec_pem = pem_encode("PRIVATE KEY", &ec.to_pkcs8());
     let ec_pub = pem_encode("PUBLIC KEY", &ec.pub_.to_spki());
     let rsa = RsaPriv::generate(2048).unwrap();
@@ -207,12 +209,13 @@ fn fuzz_keys_and_signatures() {
         let _ = parse_private(&t);
         let _ = parse_public(&t);
     });
-    let ders = vec![ec.to_pkcs8(), ec.pub_.to_spki(), rsa.to_pkcs8(), rsa.public().to_spki(), ec.to_sec1(true)];
+    let ders = vec![ec.to_pkcs8(), ec.pub_.to_spki(), rsa.to_pkcs8(), rsa.public().to_spki(), ec.to_sec1(true),
+                    ec384.to_pkcs8(), ec521.to_sec1(true), ec521.pub_.to_spki()];
     fuzz("der keys", &ders, |b| {
         let _ = parse_pkcs8(b);
         let _ = parse_spki(b);
         let _ = spki_of_cert(b);
-        let _ = EcPriv::from_sec1(b);
+        let _ = EcPriv::from_sec1(b, None);
         let _ = RsaPriv::from_pkcs1(b);
         let _ = RsaPub::from_der(b);
     });
@@ -224,7 +227,10 @@ fn fuzz_keys_and_signatures() {
                 "a damaged ECDSA signature was accepted");
         let _ = pk.verify_raw(msg, b);
     });
-    fuzz("ec points", &[ec.pub_.point()], |b| { let _ = EcPub::from_point(b); });
+    fuzz("ec points", &[ec.pub_.point(), ec384.pub_.point(), ec521.pub_.point()], |b| { let _ = EcPub::from_point_any(b); });
+    let pk521 = ec521.pub_.clone();
+    let sig521 = ec521.sign_der(msg);
+    fuzz("p-521 signatures", &[sig521.clone(), ec521.sign_raw(msg)], |b| { let _ = pk521.verify_der(msg, b); let _ = pk521.verify_raw(msg, b); });
     let rp = rsa.public();
     let sig1 = rsa.sign_pkcs1(msg);
     let sig2 = rsa.sign_pss(msg);

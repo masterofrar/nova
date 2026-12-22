@@ -1,8 +1,9 @@
 //! Public-key cryptography: RSA (PKCS#1 v1.5 and PSS signatures, OAEP encryption) and ECDSA/ECDH on
-//! NIST P-256, with PEM/DER keys (PKCS#1, PKCS#8, SEC1, SubjectPublicKeyInfo) that OpenSSL reads.
+//! NIST P-256, P-384 and P-521, with PEM/DER keys (PKCS#1, PKCS#8, SEC1, SubjectPublicKeyInfo) that
+//! OpenSSL reads.
 
 use crate::stdbig::{random_prime, Big, Mont};
-use crate::stdcrypto::{random_bytes, Digest, Hmac, Sha256};
+use crate::stdcrypto::{random_bytes, Digest, Hmac, Sha256, Sha384, Sha512};
 use crate::Str;
 
 fn s(x: impl Into<String>) -> Str { Str::from(x.into()) }
@@ -90,6 +91,15 @@ const SHA256_INFO: &[u8] = &[0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x4
 // ---------------------------------------------------------------- PEM
 
 pub fn pem_decode(text: &str) -> R<(String, Vec<u8>)> {
+    let (label, headers, bytes) = pem_decode_full(text)?;
+    if headers.iter().any(|(k, _)| k == "Proc-Type") {
+        return Err("this PEM key is encrypted: give its password".into());
+    }
+    Ok((label, bytes))
+}
+
+/// PEM with its RFC 1421 headers (`Proc-Type`, `DEK-Info`), which old OpenSSL keys use.
+pub fn pem_decode_full(text: &str) -> R<(String, Vec<(String, String)>, Vec<u8>)> {
     let begin = text.find("-----BEGIN ").ok_or("this isn't PEM text (no -----BEGIN line)")?;
     let rest = &text[begin + 11..];
     let label_end = rest.find("-----").ok_or("this isn't PEM text")?;
@@ -97,10 +107,146 @@ pub fn pem_decode(text: &str) -> R<(String, Vec<u8>)> {
     let body_start = label_end + 5;
     let end_marker = format!("-----END {}-----", label);
     let end = rest[body_start..].find(&end_marker).ok_or_else(|| format!("the PEM text has no {} line", end_marker))?;
-    let b64: String = rest[body_start..body_start + end].chars().filter(|c| !c.is_whitespace()).collect();
-    if b64.contains(':') { return Err("encrypted PEM keys aren't supported; decrypt it first (openssl pkey -in key.pem)".into()); }
+    let body = &rest[body_start..body_start + end];
+    let mut headers = vec![];
+    let mut b64 = String::new();
+    for line in body.lines() {
+        let line = line.trim();
+        match line.split_once(':') {
+            Some((k, v)) if b64.is_empty() => headers.push((k.trim().to_string(), v.trim().to_string())),
+            _ => b64.push_str(line),
+        }
+    }
     let bytes = crate::stdcrypto::b64_decode_any(&b64).ok_or("the PEM text is damaged (bad base64)")?;
-    Ok((label, bytes))
+    Ok((label, headers, bytes))
+}
+
+// ---------------------------------------------------------------- password-protected keys
+
+const OID_HMAC_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x07];
+const OID_HMAC_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x0a];
+const OID_HMAC_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x0b];
+const OID_AES128_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02];
+const OID_AES192_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16];
+const WRONG_PASSWORD: &str = "the key couldn't be decrypted: wrong password, or a damaged file";
+/// PBKDF2 rounds when Nova encrypts a key (OWASP's 2023 advice for HMAC-SHA256 is 600,000).
+const KEY_FILE_ROUNDS: u32 = 600_000;
+
+pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> R<Vec<u8>> {
+    let aes = crate::stdcrypto::Aes::new(key).ok_or("bad AES key size")?;
+    if iv.len() != 16 || data.is_empty() || data.len() % 16 != 0 { return Err(WRONG_PASSWORD.into()); }
+    let mut prev: [u8; 16] = iv.try_into().unwrap();
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let mut block: [u8; 16] = chunk.try_into().unwrap();
+        aes.decrypt_block(&mut block);
+        for i in 0..16 { block[i] ^= prev[i]; }
+        prev = chunk.try_into().unwrap();
+        out.extend_from_slice(&block);
+    }
+    // PKCS#7 padding: a wrong password almost always leaves bad padding
+    let pad = *out.last().unwrap() as usize;
+    if pad == 0 || pad > 16 || !out[out.len() - pad..].iter().all(|&b| b as usize == pad) { return Err(WRONG_PASSWORD.into()); }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+/// PKCS#8 EncryptedPrivateKeyInfo (PBES2: PBKDF2 + AES-CBC) -> the plain PKCS#8 key.
+pub fn decrypt_pkcs8(der: &[u8], password: &str) -> R<Vec<u8>> {
+    let unsupported = || "this encrypted key uses a scheme Nova doesn't read (it reads PBES2 with PBKDF2 and AES-CBC, \
+                          OpenSSL's default); convert it with: openssl pkcs8 -topk8 -v2 aes-256-cbc -in key.pem".to_string();
+    let mut d = Der::new(der).seq()?;
+    let mut alg = d.seq()?;
+    if alg.expect(0x06)? != &OID_PBES2[2..] { return Err(unsupported()); }
+    let mut params = alg.seq()?;
+    let mut kdf = params.seq()?;
+    if kdf.expect(0x06)? != &OID_PBKDF2[2..] { return Err(unsupported()); }
+    let mut kp = kdf.seq()?;
+    let salt = kp.expect(0x04)?.to_vec();
+    let rounds = kp.int()?;
+    if rounds.bits() > 24 { return Err("the encrypted key asks for too many PBKDF2 rounds".into()); }
+    let rounds = rounds.l.first().copied().unwrap_or(0) as u32;
+    let mut key_len = None;
+    let mut prf: &[u8] = OID_HMAC_SHA1;            // the default when absent
+    while !kp.done() {
+        match kp.peek_tag() {
+            Some(0x02) => key_len = Some(kp.int()?.l.first().copied().unwrap_or(0) as usize),
+            Some(0x30) => { let mut p = kp.seq()?; prf = p.expect(0x06)?; }
+            _ => { kp.any()?; }
+        }
+    }
+    let mut enc = params.seq()?;
+    let cipher = enc.expect(0x06)?;
+    let iv = enc.expect(0x04)?.to_vec();
+    let klen = if cipher == &OID_AES128_CBC[..] { 16 } else if cipher == &OID_AES192_CBC[..] { 24 }
+               else if cipher == &OID_AES256_CBC[2..] { 32 } else { return Err(unsupported()) };
+    if key_len.is_some_and(|k| k != klen) { return Err(unsupported()); }
+    let pw = password.as_bytes();
+    use crate::stdcrypto::{pbkdf2, Sha1};
+    let key = if prf == OID_HMAC_SHA1 { pbkdf2::<Sha1>(pw, &salt, rounds, klen) }
+              else if prf == &OID_HMAC_SHA256[2..] { pbkdf2::<Sha256>(pw, &salt, rounds, klen) }
+              else if prf == OID_HMAC_SHA384 { pbkdf2::<Sha384>(pw, &salt, rounds, klen) }
+              else if prf == OID_HMAC_SHA512 { pbkdf2::<Sha512>(pw, &salt, rounds, klen) }
+              else { return Err(unsupported()) };
+    aes_cbc_decrypt(&key, &iv, d.expect(0x04)?)
+}
+
+/// A plain PKCS#8 key -> EncryptedPrivateKeyInfo (PBKDF2-HMAC-SHA256, AES-256-CBC), as
+/// `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes it.
+pub fn encrypt_pkcs8(pkcs8: &[u8], password: &str) -> Vec<u8> {
+    let salt = random_bytes(16);
+    let iv: [u8; 16] = random_bytes(16).try_into().unwrap();
+    let k = crate::stdcrypto::pbkdf2::<Sha256>(password.as_bytes(), &salt, KEY_FILE_ROUNDS, 32);
+    let params = der::seq(&[
+        der::seq(&[OID_PBKDF2.to_vec(), der::seq(&[der::octets(&salt), der::int(&Big::from_u64(KEY_FILE_ROUNDS as u64)),
+                                                    der::seq(&[OID_HMAC_SHA256.to_vec(), der::null()])])]),
+        der::seq(&[OID_AES256_CBC.to_vec(), der::octets(&iv)]),
+    ]);
+    der::seq(&[der::seq(&[OID_PBES2.to_vec(), params]), der::octets(&aes256_cbc(&k, &iv, pkcs8))])
+}
+
+/// The older OpenSSL format: "Proc-Type: 4,ENCRYPTED" and "DEK-Info: AES-256-CBC,<iv>", with the
+/// key derived by EVP_BytesToKey (MD5, one round, the IV's first 8 bytes as salt).
+fn decrypt_legacy_pem(headers: &[(String, String)], body: &[u8], password: &str) -> R<Vec<u8>> {
+    let info = headers.iter().find(|(k, _)| k == "DEK-Info").map(|(_, v)| v.as_str()).ok_or("the encrypted PEM key has no DEK-Info line")?;
+    let (cipher, iv_hex) = info.split_once(',').ok_or("the PEM key's DEK-Info line is damaged")?;
+    let klen = match cipher.trim() {
+        "AES-128-CBC" => 16, "AES-192-CBC" => 24, "AES-256-CBC" => 32,
+        other => return Err(format!("this PEM key is encrypted with {}, which Nova doesn't read; convert it with: \
+                                     openssl pkey -in key.pem -aes256 -out key2.pem", other)),
+    };
+    let iv: Vec<u8> = (0..iv_hex.trim().len() / 2)
+        .map(|i| u8::from_str_radix(iv_hex.trim().get(2 * i..2 * i + 2).unwrap_or("x"), 16))
+        .collect::<Result<_, _>>().map_err(|_| "the PEM key's IV is damaged".to_string())?;
+    if iv.len() != 16 { return Err("the PEM key's IV is damaged".into()); }
+    use crate::stdcrypto::Md5;
+    let mut key = Vec::new();
+    let mut last: Vec<u8> = Vec::new();
+    while key.len() < klen {
+        let mut h = Md5::new();
+        h.update(&last);
+        h.update(password.as_bytes());
+        h.update(&iv[..8]);
+        last = h.finish();
+        key.extend_from_slice(&last);
+    }
+    key.truncate(klen);
+    aes_cbc_decrypt(&key, &iv, body)
+}
+
+/// Any private key in PEM, encrypted or not (`password` is needed only for encrypted ones).
+pub fn parse_private_with(pem: &str, password: Option<&str>) -> R<AnyPriv> {
+    let (label, headers, der) = pem_decode_full(pem)?;
+    let encrypted = label == "ENCRYPTED PRIVATE KEY" || headers.iter().any(|(k, _)| k == "Proc-Type");
+    if !encrypted { return parse_private(pem); }
+    let pw = password.ok_or("this private key is encrypted: give its password")?;
+    if label == "ENCRYPTED PRIVATE KEY" { return parse_pkcs8(&decrypt_pkcs8(&der, pw)?); }
+    let plain = decrypt_legacy_pem(&headers, &der, pw)?;
+    match label.as_str() {
+        "RSA PRIVATE KEY" => Ok(AnyPriv::Rsa(RsaPriv::from_pkcs1(&plain).map_err(|_| WRONG_PASSWORD.to_string())?)),
+        "EC PRIVATE KEY" => Ok(AnyPriv::Ec(EcPriv::from_sec1(&plain, None).map_err(|_| WRONG_PASSWORD.to_string())?)),
+        _ => parse_pkcs8(&plain),
+    }
 }
 
 pub fn pem_encode(label: &str, der: &[u8]) -> String {
@@ -341,51 +487,137 @@ impl RsaPriv {
     }
 }
 
-// ---------------------------------------------------------------- P-256
+// ---------------------------------------------------------------- NIST curves: P-256, P-384, P-521
 
-pub struct P256 { pub fp: Mont, pub n: Big, b: Vec<u64>, g: (Vec<u64>, Vec<u64>), one: Vec<u64>, three: Vec<u64> }
+/// The three NIST prime curves (all y^2 = x^3 - 3x + b). Each signs with its matching hash:
+/// SHA-256, SHA-384 and SHA-512, as TLS, JWT (ES256/ES384/ES512) and OpenSSL do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CurveId { P256, P384, P521 }
 
-pub fn p256() -> &'static P256 {
-    static C: std::sync::OnceLock<P256> = std::sync::OnceLock::new();
-    C.get_or_init(|| {
-        let p = Big::from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
-        let fp = Mont::new(&p);
-        let b = fp.to_m(&Big::from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"));
-        let gx = fp.to_m(&Big::from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
-        let gy = fp.to_m(&Big::from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"));
-        let one = fp.to_m(&Big::one());
-        let three = fp.to_m(&Big::from_u64(3));
-        P256 { n: Big::from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"), fp, b, g: (gx, gy), one, three }
-    })
+impl CurveId {
+    pub fn name(self) -> &'static str { match self { CurveId::P256 => "P-256", CurveId::P384 => "P-384", CurveId::P521 => "P-521" } }
+    pub fn by_name(name: &str) -> Option<CurveId> {
+        match name.to_ascii_uppercase().replace(['-', '_'], "").as_str() {
+            "P256" | "SECP256R1" | "PRIME256V1" => Some(CurveId::P256),
+            "P384" | "SECP384R1" => Some(CurveId::P384),
+            "P521" | "SECP521R1" => Some(CurveId::P521),
+            _ => None,
+        }
+    }
+    fn oid(self) -> &'static [u8] { match self { CurveId::P256 => OID_P256, CurveId::P384 => OID_P384, CurveId::P521 => OID_P521 } }
+    fn by_oid(content: &[u8]) -> Option<CurveId> {
+        [CurveId::P256, CurveId::P384, CurveId::P521].into_iter().find(|c| &c.oid()[2..] == content)
+    }
+    /// The curve whose private scalar (or uncompressed point) has this many bytes.
+    fn by_scalar_len(n: usize) -> Option<CurveId> { match n { 32 => Some(CurveId::P256), 48 => Some(CurveId::P384), 66 => Some(CurveId::P521), _ => None } }
+    fn by_point_len(n: usize) -> Option<CurveId> { if n % 2 == 1 { Self::by_scalar_len((n - 1) / 2) } else { None } }
 }
+
+const OID_P384: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_P521: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
+const UNSUPPORTED_CURVE: &str = "this EC key's curve isn't supported (P-256, P-384 and P-521 are)";
+
+#[derive(Clone, Copy)]
+enum HashAlg { S256, S384, S512 }
+impl HashAlg {
+    fn len(self) -> usize { match self { HashAlg::S256 => 32, HashAlg::S384 => 48, HashAlg::S512 => 64 } }
+    fn hash(self, m: &[u8]) -> Vec<u8> {
+        match self { HashAlg::S256 => Sha256::hash(m), HashAlg::S384 => Sha384::hash(m), HashAlg::S512 => Sha512::hash(m) }
+    }
+    fn mac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        fn go<D: Digest>(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+            let mut h = Hmac::<D>::new(key);
+            for p in parts { h.update(p); }
+            h.finish()
+        }
+        match self { HashAlg::S256 => go::<Sha256>(key, parts), HashAlg::S384 => go::<Sha384>(key, parts), HashAlg::S512 => go::<Sha512>(key, parts) }
+    }
+}
+
+pub struct Curve {
+    pub id: CurveId,
+    pub fp: Mont,
+    pub n: Big,
+    nm: Mont,                 // arithmetic modulo the group order, for signing
+    b: Vec<u64>,
+    g: (Vec<u64>, Vec<u64>),
+    one: Vec<u64>,
+    three: Vec<u64>,
+    pub size: usize,          // bytes in a coordinate or a private scalar
+    hash: HashAlg,
+}
+
+fn make_curve(id: CurveId, p: &str, b: &str, gx: &str, gy: &str, n: &str, hash: HashAlg) -> Curve {
+    let p = Big::from_hex(p);
+    let fp = Mont::new(&p);
+    let n = Big::from_hex(n);
+    let size = (p.bits() + 7) / 8;
+    Curve {
+        id, b: fp.to_m(&Big::from_hex(b)), g: (fp.to_m(&Big::from_hex(gx)), fp.to_m(&Big::from_hex(gy))),
+        one: fp.to_m(&Big::one()), three: fp.to_m(&Big::from_u64(3)), nm: Mont::new(&n), n, fp, size, hash,
+    }
+}
+
+pub fn curve(id: CurveId) -> &'static Curve {
+    use std::sync::OnceLock;
+    static C256: OnceLock<Curve> = OnceLock::new();
+    static C384: OnceLock<Curve> = OnceLock::new();
+    static C521: OnceLock<Curve> = OnceLock::new();
+    match id {
+        CurveId::P256 => C256.get_or_init(|| make_curve(id,
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", HashAlg::S256)),
+        CurveId::P384 => C384.get_or_init(|| make_curve(id,
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", HashAlg::S384)),
+        CurveId::P521 => C521.get_or_init(|| make_curve(id,
+            "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+            "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409", HashAlg::S512)),
+    }
+}
+
+/// The P-256 curve (TLS key exchange uses it by name).
+pub fn p256() -> &'static Curve { curve(CurveId::P256) }
 
 /// A point in Jacobian coordinates (Montgomery form); z = 0 is the point at infinity.
 #[derive(Clone)]
 struct Jac { x: Vec<u64>, y: Vec<u64>, z: Vec<u64> }
 
-impl P256 {
+impl Curve {
+    fn limbs(&self) -> usize { self.fp.m.l.len() }
     fn m(&self, a: &[u64], b: &[u64]) -> Vec<u64> { self.fp.mul_l(a, b) }
     fn add_f(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
         let p = &self.fp.m.l;
-        let mut r = vec![0u64; 4];
+        let k = p.len();
+        let mut r = vec![0u64; k];
         let mut c = 0u128;
-        for i in 0..4 { let s = a[i] as u128 + b[i] as u128 + c; r[i] = s as u64; c = s >> 64; }
-        let mut d = vec![0u64; 4];
+        for i in 0..k { let s = a[i] as u128 + b[i] as u128 + c; r[i] = s as u64; c = s >> 64; }
+        let mut d = vec![0u64; k];
         let mut borrow = 0u64;
-        for i in 0..4 {
+        for i in 0..k {
             let (x1, b1) = r[i].overflowing_sub(p[i]);
             let (x2, b2) = x1.overflowing_sub(borrow);
             d[i] = x2;
             borrow = (b1 | b2) as u64;
         }
         let keep_r = (((c as u64) ^ 1) & borrow).wrapping_neg();     // r < p and no carry: keep r
-        (0..4).map(|i| (r[i] & keep_r) | (d[i] & !keep_r)).collect()
+        (0..k).map(|i| (r[i] & keep_r) | (d[i] & !keep_r)).collect()
     }
     fn sub_f(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
         let p = &self.fp.m.l;
-        let mut r = vec![0u64; 4];
+        let k = p.len();
+        let mut r = vec![0u64; k];
         let mut borrow = 0u64;
-        for i in 0..4 {
+        for i in 0..k {
             let (x1, b1) = a[i].overflowing_sub(b[i]);
             let (x2, b2) = x1.overflowing_sub(borrow);
             r[i] = x2;
@@ -393,10 +625,11 @@ impl P256 {
         }
         let mask = borrow.wrapping_neg();       // went negative: add p back
         let mut c = 0u128;
-        for i in 0..4 { let s = r[i] as u128 + (p[i] & mask) as u128 + c; r[i] = s as u64; c = s >> 64; }
+        for i in 0..k { let s = r[i] as u128 + (p[i] & mask) as u128 + c; r[i] = s as u64; c = s >> 64; }
         r
     }
     fn is_zero_f(a: &[u64]) -> bool { a.iter().all(|&w| w == 0) }
+    fn infinity(&self) -> Jac { Jac { x: self.one.clone(), y: self.one.clone(), z: vec![0; self.limbs()] } }
 
     fn double(&self, q: &Jac) -> Jac {
         if Self::is_zero_f(&q.z) { return q.clone(); }
@@ -426,7 +659,7 @@ impl P256 {
         let h = self.sub_f(&u2, &u1);
         let rr = self.sub_f(&s2, &s1);
         if Self::is_zero_f(&h) {
-            return if Self::is_zero_f(&rr) { self.double(a) } else { Jac { x: self.one.clone(), y: self.one.clone(), z: vec![0; 4] } };
+            return if Self::is_zero_f(&rr) { self.double(a) } else { self.infinity() };
         }
         let h2 = self.add_f(&h, &h);
         let i = self.m(&h2, &h2);
@@ -443,27 +676,29 @@ impl P256 {
 
     /// k * P with double-and-add-always and branch-free selection.
     ///
-    /// The scalar is first made exactly 257 bits long (k + n or k + 2n, which give the same
-    /// point because n * P is the point at infinity). Without this, the leading zero bits of k
-    /// would take less time, and the time of many signatures can reveal the nonces' sizes,
-    /// enough to recover the key (the "Minerva" attack).
+    /// The scalar is first made exactly one bit longer than the group order (k + n or k + 2n,
+    /// chosen without branching; both give the same point because n * P is the point at
+    /// infinity). Without this, the leading zero bits of k would take less time, and the time
+    /// of many signatures can reveal the nonces' sizes, enough to recover the key ("Minerva").
     fn mul(&self, k: &Big, px: &[u64], py: &[u64]) -> Jac {
+        let nb = self.n.bits();
         let k1 = k.rem(&self.n).add(&self.n);
         let k2 = k1.add(&self.n);
-        let use1 = (k1.bit(256) as u64).wrapping_neg();
-        let mut kl = vec![0u64; 5];
-        for j in 0..5 {
+        let use1 = (k1.bit(nb) as u64).wrapping_neg();
+        let words = nb / 64 + 2;
+        let kl: Vec<u64> = (0..words).map(|j| {
             let (a, b) = (k1.l.get(j).copied().unwrap_or(0), k2.l.get(j).copied().unwrap_or(0));
-            kl[j] = (a & use1) | (b & !use1);
-        }
+            (a & use1) | (b & !use1)
+        }).collect();
         let bit = |i: usize| (kl[i / 64] >> (i % 64)) & 1;
         let p = Jac { x: px.to_vec(), y: py.to_vec(), z: self.one.clone() };
-        let mut r = p.clone();                       // bit 256 is always set
-        for i in (0..256).rev() {
+        let mut r = p.clone();                       // bit nb is always set
+        let lim = self.limbs();
+        for i in (0..nb).rev() {
             r = self.double(&r);
             let t = self.add(&r, &p);
             let mask = bit(i).wrapping_neg();
-            let sel = |a: &Vec<u64>, b: &Vec<u64>| -> Vec<u64> { (0..4).map(|j| (b[j] & mask) | (a[j] & !mask)).collect() };
+            let sel = |a: &Vec<u64>, b: &Vec<u64>| -> Vec<u64> { (0..lim).map(|j| (b[j] & mask) | (a[j] & !mask)).collect() };
             r = Jac { x: sel(&r.x, &t.x), y: sel(&r.y, &t.y), z: sel(&r.z, &t.z) };
         }
         r
@@ -497,42 +732,58 @@ impl P256 {
         lhs == rhs
     }
 
-    /// u1*G + u2*Q (for verification; public values, so no need for constant time)
+    /// u1*G + u2*Q (for verification)
     fn double_mul(&self, u1: &Big, u2: &Big, qx: &Big, qy: &Big) -> Option<(Big, Big)> {
         let (gx, gy) = &self.g;
         let a = self.mul(u1, gx, gy);
         let b = self.mul(u2, &self.fp.to_m(qx), &self.fp.to_m(qy));
         self.affine(&self.add(&a, &b))
     }
-}
 
-/// Montgomery arithmetic modulo the P-256 group order n.
-fn n_mont() -> &'static Mont {
-    static M: std::sync::OnceLock<Mont> = std::sync::OnceLock::new();
-    M.get_or_init(|| Mont::new(&p256().n))
+    /// The hash as a number of the order's size (bits2int in RFC 6979).
+    fn bits2int(&self, h: &[u8]) -> Big {
+        let v = Big::from_be(h);
+        let (hl, nb) = (h.len() * 8, self.n.bits());
+        if hl > nb { v.shr(hl - nb) } else { v }
+    }
 }
 
 #[derive(Clone)]
-pub struct EcPub { pub x: Big, pub y: Big }
+pub struct EcPub { pub curve: CurveId, pub x: Big, pub y: Big }
 #[derive(Clone)]
 pub struct EcPriv { pub d: Big, pub pub_: EcPub }
 
 impl EcPub {
-    pub fn from_point(b: &[u8]) -> R<EcPub> {
-        if b.len() != 65 || b[0] != 4 { return Err("a P-256 public key is 65 bytes starting with 04 (uncompressed)".into()); }
-        let (x, y) = (Big::from_be(&b[1..33]), Big::from_be(&b[33..]));
-        if !p256().on_curve(&x, &y) { return Err("this isn't a point on the P-256 curve".into()); }
-        Ok(EcPub { x, y })
+    pub fn from_point(curve_id: CurveId, b: &[u8]) -> R<EcPub> {
+        let c = curve(curve_id);
+        if b.len() != 1 + 2 * c.size || b[0] != 4 {
+            return Err(format!("a {} public key is {} bytes starting with 04 (uncompressed)", curve_id.name(), 1 + 2 * c.size));
+        }
+        let (x, y) = (Big::from_be(&b[1..1 + c.size]), Big::from_be(&b[1 + c.size..]));
+        if !c.on_curve(&x, &y) { return Err(format!("this isn't a point on the {} curve", curve_id.name())); }
+        Ok(EcPub { curve: curve_id, x, y })
     }
-    pub fn point(&self) -> Vec<u8> { let mut v = vec![4u8]; v.extend(self.x.to_be(32)); v.extend(self.y.to_be(32)); v }
+    /// A point of any supported curve, told apart by its length (65, 97 or 133 bytes).
+    pub fn from_point_any(b: &[u8]) -> R<EcPub> {
+        let id = CurveId::by_point_len(b.len())
+            .ok_or("an EC public key is 65, 97 or 133 bytes starting with 04 (P-256, P-384 or P-521, uncompressed)")?;
+        Self::from_point(id, b)
+    }
+    pub fn point(&self) -> Vec<u8> {
+        let size = curve(self.curve).size;
+        let mut v = vec![4u8];
+        v.extend(self.x.to_be(size));
+        v.extend(self.y.to_be(size));
+        v
+    }
     pub fn to_spki(&self) -> Vec<u8> {
-        der::seq(&[der::seq(&[OID_EC.to_vec(), OID_P256.to_vec()]), der::bits(&self.point())])
+        der::seq(&[der::seq(&[OID_EC.to_vec(), self.curve.oid().to_vec()]), der::bits(&self.point())])
     }
 
     pub fn verify_rs(&self, msg: &[u8], r: &Big, s: &Big) -> bool {
-        let c = p256();
+        let c = curve(self.curve);
         if r.is_zero() || s.is_zero() || r.cmp(&c.n) != Ordering::Less || s.cmp(&c.n) != Ordering::Less { return false; }
-        let z = Big::from_be(&Sha256::hash(msg)).rem(&c.n);
+        let z = c.bits2int(&c.hash.hash(msg)).rem(&c.n);
         let w = match s.mod_inv(&c.n) { Some(w) => w, None => return false };
         let (u1, u2) = (z.mod_mul(&w, &c.n), r.mod_mul(&w, &c.n));
         match c.double_mul(&u1, &u2, &self.x, &self.y) {
@@ -545,100 +796,133 @@ impl EcPub {
         match parse() { Ok((r, s)) => self.verify_rs(msg, &r, &s), Err(_) => false }
     }
     pub fn verify_raw(&self, msg: &[u8], sig: &[u8]) -> bool {
-        sig.len() == 64 && self.verify_rs(msg, &Big::from_be(&sig[..32]), &Big::from_be(&sig[32..]))
+        let n = curve(self.curve).size;
+        sig.len() == 2 * n && self.verify_rs(msg, &Big::from_be(&sig[..n]), &Big::from_be(&sig[n..]))
     }
 }
 
 impl EcPriv {
-    pub fn from_scalar(b: &[u8]) -> R<EcPriv> {
+    pub fn from_scalar(curve_id: CurveId, b: &[u8]) -> R<EcPriv> {
+        let c = curve(curve_id);
         let d = Big::from_be(b);
-        let c = p256();
-        if b.len() != 32 || d.is_zero() || d.cmp(&c.n) != Ordering::Less { return Err("a P-256 private key is a 32-byte number below the curve order".into()); }
-        let (x, y) = c.base_mul(&d).ok_or("bad P-256 private key")?;
-        Ok(EcPriv { d, pub_: EcPub { x, y } })
+        if b.len() != c.size || d.is_zero() || d.cmp(&c.n) != Ordering::Less {
+            return Err(format!("a {} private key is a {}-byte number below the curve order", curve_id.name(), c.size));
+        }
+        let (x, y) = c.base_mul(&d).ok_or("bad EC private key")?;
+        Ok(EcPriv { d, pub_: EcPub { curve: curve_id, x, y } })
     }
-    pub fn generate() -> EcPriv {
-        let c = p256();
+    /// A private scalar of any supported curve, told apart by its length (32, 48 or 66 bytes).
+    pub fn from_scalar_any(b: &[u8]) -> R<EcPriv> {
+        let id = CurveId::by_scalar_len(b.len()).ok_or("an EC private key is 32, 48 or 66 bytes (P-256, P-384 or P-521)")?;
+        Self::from_scalar(id, b)
+    }
+    pub fn generate(curve_id: CurveId) -> EcPriv {
+        let c = curve(curve_id);
         loop {
             let d = Big::random_below(&c.n);
-            if !d.is_zero() { return EcPriv::from_scalar(&d.to_be(32)).unwrap(); }
+            if !d.is_zero() { return EcPriv::from_scalar(curve_id, &d.to_be(c.size)).unwrap(); }
         }
     }
+    pub fn curve(&self) -> CurveId { self.pub_.curve }
 
     /// RFC 6979: the nonce comes from the key and the message (no random number can leak the key).
     fn nonce(&self, h1: &[u8]) -> Big {
-        let c = p256();
-        let x = self.d.to_be(32);
-        let h = Big::from_be(h1).rem(&c.n).to_be(32);
-        let mut v = vec![1u8; 32];
-        let mut k = vec![0u8; 32];
+        let c = curve(self.curve());
+        let nb = c.n.bits();
+        let rlen = (nb + 7) / 8;
+        let x = self.d.to_be(rlen);
+        let h = c.bits2int(h1).rem(&c.n).to_be(rlen);
+        let hl = c.hash.len();
+        let mut v = vec![1u8; hl];
+        let mut k = vec![0u8; hl];
         for sep in [0u8, 1u8] {
-            let mut m = Hmac::<Sha256>::new(&k);
-            m.update(&v);
-            m.update(&[sep]);
-            m.update(&x);
-            m.update(&h);
-            k = m.finish();
-            v = Hmac::<Sha256>::mac(&k, &v);
+            k = c.hash.mac(&k, &[&v, &[sep], &x, &h]);
+            v = c.hash.mac(&k, &[&v]);
         }
         loop {
-            v = Hmac::<Sha256>::mac(&k, &v);
-            let cand = Big::from_be(&v);
+            let mut t = Vec::with_capacity(rlen + hl);
+            while t.len() * 8 < nb {
+                v = c.hash.mac(&k, &[&v]);
+                t.extend_from_slice(&v);
+            }
+            let cand = c.bits2int(&t);
             if !cand.is_zero() && cand.cmp(&c.n) == Ordering::Less { return cand; }
-            let mut m = Hmac::<Sha256>::new(&k);
-            m.update(&v);
-            m.update(&[0]);
-            k = m.finish();
-            v = Hmac::<Sha256>::mac(&k, &v);
+            k = c.hash.mac(&k, &[&v, &[0]]);
+            v = c.hash.mac(&k, &[&v]);
         }
     }
 
     pub fn sign_rs(&self, msg: &[u8]) -> (Big, Big) {
-        let c = p256();
-        let h1 = Sha256::hash(msg);
-        let z = Big::from_be(&h1).rem(&c.n);
+        let c = curve(self.curve());
+        let h1 = c.hash.hash(msg);
+        let z = c.bits2int(&h1).rem(&c.n);
         let k = self.nonce(&h1);
         let (x1, _) = c.base_mul(&k).expect("bad nonce");
         let r = x1.rem(&c.n);
         let kinv = k.mod_pow_secret(&c.n.sub(&Big::from_u64(2)), &c.n);
         // s = k^-1 (z + r d) mod n, with Montgomery arithmetic so the time doesn't depend on d or k
-        let mn = n_mont();
+        let mn = &c.nm;
         let rd = mn.from_m(&mn.mul_l(&mn.to_m(&r), &mn.to_m(&self.d)));
         let sum = z.mod_add(&rd, &c.n);
-        let sm = mn.mul_l(&mn.to_m(&kinv), &mn.to_m(&sum));
-        let s = mn.from_m(&sm);
+        let s = mn.from_m(&mn.mul_l(&mn.to_m(&kinv), &mn.to_m(&sum)));
         // a fault during signing could leak the key: check the signature before releasing it
         assert!(self.pub_.verify_rs(msg, &r, &s), "ECDSA signing failed its check");
         (r, s)
     }
     pub fn sign_der(&self, msg: &[u8]) -> Vec<u8> { let (r, s) = self.sign_rs(msg); der::seq(&[der::int(&r), der::int(&s)]) }
-    pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> { let (r, s) = self.sign_rs(msg); let mut v = r.to_be(32); v.extend(s.to_be(32)); v }
+    pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
+        let n = curve(self.curve()).size;
+        let (r, s) = self.sign_rs(msg);
+        let mut v = r.to_be(n);
+        v.extend(s.to_be(n));
+        v
+    }
 
     pub fn shared_secret(&self, peer: &EcPub) -> R<Vec<u8>> {
-        let (x, _) = p256().point_mul(&self.d, &peer.x, &peer.y).ok_or("ECDH failed")?;
-        Ok(x.to_be(32))
+        if peer.curve != self.curve() {
+            return Err(format!("ECDH needs two keys on the same curve ({} and {})", self.curve().name(), peer.curve.name()));
+        }
+        let c = curve(self.curve());
+        let (x, _) = c.point_mul(&self.d, &peer.x, &peer.y).ok_or("ECDH failed")?;
+        Ok(x.to_be(c.size))
     }
 
     pub fn to_sec1(&self, with_params: bool) -> Vec<u8> {
-        let mut parts = vec![der::small(1), der::octets(&self.d.to_be(32))];
-        if with_params { parts.push(der::tlv(0xa0, OID_P256)); }
+        let mut parts = vec![der::small(1), der::octets(&self.d.to_be(curve(self.curve()).size))];
+        if with_params { parts.push(der::tlv(0xa0, self.curve().oid())); }
         parts.push(der::tlv(0xa1, &der::bits(&self.pub_.point())));
         der::seq(&parts)
     }
     pub fn to_pkcs8(&self) -> Vec<u8> {
-        der::seq(&[der::small(0), der::seq(&[OID_EC.to_vec(), OID_P256.to_vec()]), der::octets(&self.to_sec1(false))])
+        der::seq(&[der::small(0), der::seq(&[OID_EC.to_vec(), self.curve().oid().to_vec()]), der::octets(&self.to_sec1(false))])
     }
-    pub fn from_sec1(b: &[u8]) -> R<EcPriv> {
+    /// SEC1 "EC PRIVATE KEY"; the curve comes from its parameters, or `hint` (from PKCS#8).
+    pub fn from_sec1(b: &[u8], hint: Option<CurveId>) -> R<EcPriv> {
         let mut d = Der::new(b).seq()?;
         let _v = d.int()?;
         let scalar = d.expect(0x04)?;
+        let mut id = hint;
+        let mut embedded: Option<&[u8]> = None;
         while !d.done() {
             let (tag, content) = d.any()?;
-            if tag == 0xa0 && content != OID_P256 { return Err("this EC key isn't on the P-256 curve (only P-256 is supported)".into()); }
+            if tag == 0xa0 {
+                let named = Der::new(content).expect(0x06)?;
+                id = Some(CurveId::by_oid(named).ok_or(UNSUPPORTED_CURVE)?);
+            } else if tag == 0xa1 {
+                embedded = Some(Der::new(content).bits()?);
+            }
         }
-        let mut padded = vec![0u8; 32usize.saturating_sub(scalar.len())];
+        let id = match id { Some(i) => i, None => CurveId::by_scalar_len(scalar.len()).ok_or(UNSUPPORTED_CURVE)? };
+        let size = curve(id).size;
+        if scalar.len() > size { return Err("the EC private key is damaged (too long)".into()); }
+        let mut padded = vec![0u8; size - scalar.len()];
         padded.extend_from_slice(scalar);
-        EcPriv::from_scalar(&padded)
+        let key = EcPriv::from_scalar(id, &padded)?;
+        // the file may also hold the public key: it must be the one the private key gives
+        if let Some(p) = embedded {
+            if p != key.pub_.point().as_slice() { return Err("the EC private key is damaged (its public key doesn't match)".into()); }
+        }
+        Ok(key)
     }
 }
 
@@ -650,9 +934,9 @@ pub fn parse_private(pem: &str) -> R<AnyPriv> {
     let (label, der) = pem_decode(pem)?;
     match label.as_str() {
         "RSA PRIVATE KEY" => Ok(AnyPriv::Rsa(RsaPriv::from_pkcs1(&der)?)),
-        "EC PRIVATE KEY" => Ok(AnyPriv::Ec(EcPriv::from_sec1(&der)?)),
+        "EC PRIVATE KEY" => Ok(AnyPriv::Ec(EcPriv::from_sec1(&der, None)?)),
         "PRIVATE KEY" => parse_pkcs8(&der),
-        "ENCRYPTED PRIVATE KEY" => Err("encrypted private keys aren't supported; decrypt it first (openssl pkey -in key.pem)".into()),
+        "ENCRYPTED PRIVATE KEY" => Err("this private key is encrypted: give its password".into()),
         other => Err(format!("expected a private key, found PEM '{}'", other)),
     }
 }
@@ -665,11 +949,10 @@ pub fn parse_pkcs8(der: &[u8]) -> R<AnyPriv> {
     let key = d.expect(0x04)?;
     if oid == &OID_RSA[2..] { return Ok(AnyPriv::Rsa(RsaPriv::from_pkcs1(key)?)); }
     if oid == &OID_EC[2..] {
-        let curve = alg.expect(0x06)?;
-        if curve != &OID_P256[2..] { return Err("this EC key isn't on the P-256 curve (only P-256 is supported)".into()); }
-        return Ok(AnyPriv::Ec(EcPriv::from_sec1(key)?));
+        let id = CurveId::by_oid(alg.expect(0x06)?).ok_or(UNSUPPORTED_CURVE)?;
+        return Ok(AnyPriv::Ec(EcPriv::from_sec1(key, Some(id))?));
     }
-    Err("this private key type isn't supported (RSA and P-256 are)".into())
+    Err("this private key type isn't supported (RSA and EC keys on P-256, P-384 and P-521 are)".into())
 }
 
 pub fn parse_public(pem: &str) -> R<AnyPub> {
@@ -706,11 +989,10 @@ pub fn parse_spki(der: &[u8]) -> R<AnyPub> {
     let key = d.bits()?;
     if oid == &OID_RSA[2..] { return Ok(AnyPub::Rsa(RsaPub::from_der(key)?)); }
     if oid == &OID_EC[2..] {
-        let curve = alg.expect(0x06)?;
-        if curve != &OID_P256[2..] { return Err("this EC key isn't on the P-256 curve (only P-256 is supported)".into()); }
-        return Ok(AnyPub::Ec(EcPub::from_point(key)?));
+        let id = CurveId::by_oid(alg.expect(0x06)?).ok_or(UNSUPPORTED_CURVE)?;
+        return Ok(AnyPub::Ec(EcPub::from_point(id, key)?));
     }
-    Err("this public key type isn't supported (RSA and P-256 are)".into())
+    Err("this public key type isn't supported (RSA and EC keys on P-256, P-384 and P-521 are)".into())
 }
 
 // ---------------------------------------------------------------- PKCS#12
@@ -830,22 +1112,29 @@ pub struct NRsaPrivateKey(std::sync::Arc<RsaPriv>);
 pub struct NRsaPublicKey(RsaPub);
 #[derive(Clone)]
 pub struct NEcdsaPrivateKey(EcPriv);
+
+fn private_pem(pkcs8: &[u8], password: Option<Str>) -> String {
+    match password {
+        Some(p) => pem_encode("ENCRYPTED PRIVATE KEY", &encrypt_pkcs8(pkcs8, p.as_str())),
+        None => pem_encode("PRIVATE KEY", pkcs8),
+    }
+}
 #[derive(Clone)]
 pub struct NEcdsaPublicKey(EcPub);
 
 impl crate::Show for NRsaPrivateKey { fn show(&self) -> String { format!("RsaPrivateKey({} bits)", self.0.n.bits()) } }
 impl crate::Show for NRsaPublicKey { fn show(&self) -> String { format!("RsaPublicKey({} bits)", self.0.n.bits()) } }
-impl crate::Show for NEcdsaPrivateKey { fn show(&self) -> String { "EcdsaPrivateKey(P-256)".into() } }
-impl crate::Show for NEcdsaPublicKey { fn show(&self) -> String { format!("EcdsaPublicKey(P-256, {})", self.0.point()[1..9].iter().map(|b| format!("{:02x}", b)).collect::<String>()) } }
+impl crate::Show for NEcdsaPrivateKey { fn show(&self) -> String { format!("EcdsaPrivateKey({})", self.0.curve().name()) } }
+impl crate::Show for NEcdsaPublicKey { fn show(&self) -> String { format!("EcdsaPublicKey({}, {})", self.0.curve.name(), self.0.point()[1..9].iter().map(|b| format!("{:02x}", b)).collect::<String>()) } }
 
 impl NRsaPrivateKey {
     pub fn generate(bits: i64) -> NRsaPrivateKey {
         NRsaPrivateKey(std::sync::Arc::new(RsaPriv::generate(bits.max(0) as usize).unwrap_or_else(|e| panic!("{}", e))))
     }
-    pub fn fromPem(pem: Str) -> Result<NRsaPrivateKey, Str> {
-        match parse_private(pem.as_str()).map_err(s)? {
+    pub fn fromPem(pem: Str, password: Option<Str>) -> Result<NRsaPrivateKey, Str> {
+        match parse_private_with(pem.as_str(), password.as_ref().map(|p| p.as_str())).map_err(s)? {
             AnyPriv::Rsa(k) => Ok(NRsaPrivateKey(std::sync::Arc::new(k))),
-            AnyPriv::Ec(_) => Err(s("this is an EC (P-256) key; use EcdsaPrivateKey.fromPem")),
+            AnyPriv::Ec(_) => Err(s("this is an EC key; use EcdsaPrivateKey.fromPem")),
         }
     }
     pub fn bits(&self) -> i64 { self.0.n.bits() as i64 }
@@ -853,14 +1142,15 @@ impl NRsaPrivateKey {
     pub fn signPkcs1(&self, message: &Vec<u8>) -> Vec<u8> { self.0.sign_pkcs1(message) }
     pub fn signPss(&self, message: &Vec<u8>) -> Vec<u8> { self.0.sign_pss(message) }
     pub fn decrypt(&self, encrypted: &Vec<u8>) -> Result<Vec<u8>, Str> { self.0.decrypt_oaep(encrypted).map_err(s) }
-    pub fn toPem(&self) -> Str { s(pem_encode("PRIVATE KEY", &self.0.to_pkcs8())) }
+    /// PKCS#8 PEM; with a password, encrypted (PBKDF2-HMAC-SHA256 and AES-256-CBC).
+    pub fn toPem(&self, password: Option<Str>) -> Str { s(private_pem(&self.0.to_pkcs8(), password)) }
 }
 
 impl NRsaPublicKey {
     pub fn fromPem(pem: Str) -> Result<NRsaPublicKey, Str> {
         match parse_public(pem.as_str()).map_err(s)? {
             AnyPub::Rsa(k) => Ok(NRsaPublicKey(k)),
-            AnyPub::Ec(_) => Err(s("this is an EC (P-256) key; use EcdsaPublicKey.fromPem")),
+            AnyPub::Ec(_) => Err(s("this is an EC key; use EcdsaPublicKey.fromPem")),
         }
     }
     pub fn bits(&self) -> i64 { self.0.n.bits() as i64 }
@@ -871,20 +1161,26 @@ impl NRsaPublicKey {
 }
 
 impl NEcdsaPrivateKey {
-    pub fn generate() -> NEcdsaPrivateKey { NEcdsaPrivateKey(EcPriv::generate()) }
-    pub fn fromPem(pem: Str) -> Result<NEcdsaPrivateKey, Str> {
-        match parse_private(pem.as_str()).map_err(s)? {
+    pub fn generate(curve: Str) -> NEcdsaPrivateKey {
+        let id = CurveId::by_name(curve.as_str())
+            .unwrap_or_else(|| panic!("unknown curve '{}' (use \"P-256\", \"P-384\" or \"P-521\")", curve.as_str()));
+        NEcdsaPrivateKey(EcPriv::generate(id))
+    }
+    pub fn curve(&self) -> Str { s(self.0.curve().name()) }
+    pub fn fromPem(pem: Str, password: Option<Str>) -> Result<NEcdsaPrivateKey, Str> {
+        match parse_private_with(pem.as_str(), password.as_ref().map(|p| p.as_str())).map_err(s)? {
             AnyPriv::Ec(k) => Ok(NEcdsaPrivateKey(k)),
             AnyPriv::Rsa(_) => Err(s("this is an RSA key; use RsaPrivateKey.fromPem")),
         }
     }
-    pub fn fromBytes(bytes: &Vec<u8>) -> Result<NEcdsaPrivateKey, Str> { EcPriv::from_scalar(bytes).map(NEcdsaPrivateKey).map_err(s) }
+    pub fn fromBytes(bytes: &Vec<u8>) -> Result<NEcdsaPrivateKey, Str> { EcPriv::from_scalar_any(bytes).map(NEcdsaPrivateKey).map_err(s) }
     pub fn publicKey(&self) -> NEcdsaPublicKey { NEcdsaPublicKey(self.0.pub_.clone()) }
     pub fn sign(&self, message: &Vec<u8>) -> Vec<u8> { self.0.sign_der(message) }
     pub fn signRaw(&self, message: &Vec<u8>) -> Vec<u8> { self.0.sign_raw(message) }
     pub fn sharedSecret(&self, peer: &NEcdsaPublicKey) -> Vec<u8> { self.0.shared_secret(&peer.0).unwrap_or_else(|e| panic!("{}", e)) }
-    pub fn toBytes(&self) -> Vec<u8> { self.0.d.to_be(32) }
-    pub fn toPem(&self) -> Str { s(pem_encode("PRIVATE KEY", &self.0.to_pkcs8())) }
+    pub fn toBytes(&self) -> Vec<u8> { self.0.d.to_be(curve(self.0.curve()).size) }
+    /// PKCS#8 PEM; with a password, encrypted (PBKDF2-HMAC-SHA256 and AES-256-CBC).
+    pub fn toPem(&self, password: Option<Str>) -> Str { s(private_pem(&self.0.to_pkcs8(), password)) }
 }
 
 impl NEcdsaPublicKey {
@@ -894,7 +1190,8 @@ impl NEcdsaPublicKey {
             AnyPub::Rsa(_) => Err(s("this is an RSA key; use RsaPublicKey.fromPem")),
         }
     }
-    pub fn fromBytes(bytes: &Vec<u8>) -> Result<NEcdsaPublicKey, Str> { EcPub::from_point(bytes).map(NEcdsaPublicKey).map_err(s) }
+    pub fn fromBytes(bytes: &Vec<u8>) -> Result<NEcdsaPublicKey, Str> { EcPub::from_point_any(bytes).map(NEcdsaPublicKey).map_err(s) }
+    pub fn curve(&self) -> Str { s(self.0.curve.name()) }
     pub fn verify(&self, message: &Vec<u8>, signature: &Vec<u8>) -> bool { self.0.verify_der(message, signature) }
     pub fn verifyRaw(&self, message: &Vec<u8>, signature: &Vec<u8>) -> bool { self.0.verify_raw(message, signature) }
     pub fn toBytes(&self) -> Vec<u8> { self.0.point() }
@@ -906,8 +1203,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn curve_constants() {
+        // each base point is on its curve and has the stated order: n * G is the point at infinity
+        for id in [CurveId::P256, CurveId::P384, CurveId::P521] {
+            let c = curve(id);
+            let (gx, gy) = (c.fp.from_m(&c.g.0), c.fp.from_m(&c.g.1));
+            assert!(c.on_curve(&gx, &gy), "{:?}: G is not on the curve", id);
+            let (gx_m, gy_m) = (c.g.0.clone(), c.g.1.clone());
+            let nm1 = c.n.sub(&Big::one());
+            // (n - 1) * G = -G: same x, y = p - y
+            let (x, y) = c.affine(&c.mul(&nm1, &gx_m, &gy_m)).expect("(n-1)G is infinity");
+            assert_eq!(x, gx, "{:?}", id);
+            assert_eq!(y, c.fp.m.sub(&gy), "{:?}", id);
+            // sign and verify round trip, raw and DER
+            let k = EcPriv::generate(id);
+            assert!(k.pub_.verify_der(b"msg", &k.sign_der(b"msg")));
+            assert!(k.pub_.verify_raw(b"msg", &k.sign_raw(b"msg")));
+            assert!(!k.pub_.verify_raw(b"msh", &k.sign_raw(b"msg")));
+            let back = EcPriv::from_sec1(&k.to_sec1(true), None).unwrap();
+            assert_eq!(back.d, k.d);
+        }
+    }
+
+    #[test]
     fn rfc6979_p256_sha256() {
-        let k = EcPriv::from_scalar(&Big::from_hex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721").to_be(32)).unwrap();
+        let k = EcPriv::from_scalar(CurveId::P256, &Big::from_hex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721").to_be(32)).unwrap();
         assert_eq!(k.pub_.x, Big::from_hex("60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6"));
         assert_eq!(k.pub_.y, Big::from_hex("7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299"));
         let (r, s) = k.sign_rs(b"sample");
@@ -919,8 +1239,8 @@ mod tests {
         assert_eq!(r2, Big::from_hex("F1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367"));
         assert_eq!(s2, Big::from_hex("019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083"));
         // ECDH agrees both ways
-        let a = EcPriv::generate();
-        let b = EcPriv::generate();
+        let a = EcPriv::generate(CurveId::P256);
+        let b = EcPriv::generate(CurveId::P256);
         assert_eq!(a.shared_secret(&b.pub_).unwrap(), b.shared_secret(&a.pub_).unwrap());
         // keys survive PEM
         let back = match parse_private(&pem_encode("PRIVATE KEY", &k.to_pkcs8())).unwrap() { AnyPriv::Ec(e) => e, _ => panic!() };

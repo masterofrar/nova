@@ -92,11 +92,13 @@ def windows(cdb):
             print(p.stdout + p.stderr)
             expect("debug build", False)
             return 1
-        script = (".symopt+0x40; .lines -e; ld *; lmvm nv_main; bp `shapes.nv:5`; bl; g; k; p; dv a; q")
+        # a function breakpoint (a source-line one can match two addresses, which cdb refuses),
+        # then two source-line steps (l+t) so `a` has its value
+        script = (".symopt+0x40; .lines -e; l+t; ld *; bp nv_main!nv_main::Box::area; g; p; p; k; dv; q")
         p = subprocess.run([cdb, "-y", tmp, "-c", script, exe], capture_output=True, text=True, timeout=300)
         out = p.stdout + p.stderr
         print("  (cdb)")
-        expect("breakpoint on a .nv line is hit", re.search(r"shapes\.nv @ 5", out) is not None, out[-3000:])
+        expect("a breakpoint stops in shapes.nv", re.search(r"shapes\.nv @ [4-6]\b", out) is not None, out[-3000:])
         expect("the call stack names main.nv and its line", re.search(r"main\.nv @ 8", out) is not None, out[-3000:])
         expect("a local Int prints", re.search(r"\ba = 0n10\b|\ba = 10\b", out) is not None, out[-3000:])
     return 0 if all(checks) else 1

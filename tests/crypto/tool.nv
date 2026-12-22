@@ -20,7 +20,7 @@ fun main(): Int {
         return 0
     }
     if (cmd == "gen-ec") {
-        Fs.writeText(a[2], EcdsaPrivateKey.generate().toPem())!!
+        Fs.writeText(a[2], EcdsaPrivateKey.generate(a[1]).toPem())!!
         return 0
     }
     val pem = Fs.readText(a[1])!!
@@ -47,6 +47,19 @@ fun main(): Int {
             val rsa = RsaPrivateKey.fromPem(pem)
             val ec = EcdsaPrivateKey.fromPem(pem)
             println(if (rsa.isOk() || ec.isOk()) "loaded" else "refused")
+        }
+        "load-private-pw" -> {
+            // the "input" file holds the password
+            val pw = Utf8.decode(ref input)!!
+            val rsa = RsaPrivateKey.fromPem(pem, pw)
+            val ec = EcdsaPrivateKey.fromPem(pem, pw)
+            println(if (rsa.isOk() || ec.isOk()) "loaded" else "refused")
+        }
+        "encrypt-key" -> {
+            val pw = Utf8.decode(ref input)!!
+            val rsa = RsaPrivateKey.fromPem(pem)
+            val out = if (rsa.isOk()) rsa!!.toPem(pw) else EcdsaPrivateKey.fromPem(pem)!!.toPem(pw)
+            Fs.writeText(a[3], out)!!
         }
         "load-public" -> {
             val rsa = RsaPublicKey.fromPem(pem)

@@ -291,6 +291,61 @@ impl Digest for Sha384 {
 
 // SHA-1: broken for signatures; here for protocols that still use it (WebSocket handshakes, Git)
 #[derive(Clone)]
+/// MD5 (RFC 1321). Broken for security; here only because old OpenSSL key files derive their
+/// encryption key with it (EVP_BytesToKey).
+pub struct Md5 { h: [u32; 4], buf: [u8; 64], len: usize, total: u64 }
+impl Md5 {
+    fn compress(h: &mut [u32; 4], block: &[u8]) {
+        const S: [u32; 64] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                              5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                              4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                              6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+        let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32);
+        let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap()));
+        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f2 = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f2.rotate_left(S[i]));
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+    }
+}
+impl Digest for Md5 {
+    const BLOCK: usize = 64;
+    const OUT: usize = 16;
+    fn new() -> Self { Md5 { h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476], buf: [0; 64], len: 0, total: 0 } }
+    fn update(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        while !data.is_empty() {
+            let n = (64 - self.len).min(data.len());
+            self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+            self.len += n;
+            data = &data[n..];
+            if self.len == 64 { let b = self.buf; Self::compress(&mut self.h, &b); self.len = 0; }
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        let bits = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.len != 56 { self.update(&[0]); }
+        self.update(&bits.to_le_bytes());
+        self.h.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+}
+
+#[derive(Clone)]
 pub struct Sha1 { h: [u32; 5], buf: [u8; 64], len: usize, total: u64 }
 impl Sha1 {
     fn compress(h: &mut [u32; 5], block: &[u8]) {
@@ -531,6 +586,16 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 
 /// The AES S-box computed from its definition (inverse, then affine map): no table lookups,
 /// so no cache-timing leaks.
+/// The inverse S-box: undo the affine map, then invert in GF(2^8) (x^254; 0 stays 0).
+fn inv_sbox(x: u8) -> u8 {
+    let b = x.rotate_left(1) ^ x.rotate_left(3) ^ x.rotate_left(6) ^ 0x05;
+    let b2 = gf_mul(b, b);
+    let mut r = b2;                    // b^254 = b^2 * b^4 * ... * b^128
+    let mut p = b2;
+    for _ in 0..6 { p = gf_mul(p, p); r = gf_mul(r, p); }
+    r
+}
+
 fn sbox(x: u8) -> u8 {
     // x^254 = x^-1 (and 0 -> 0)
     let x2 = gf_mul(x, x);
@@ -582,6 +647,29 @@ impl Aes {
             if std::arch::is_aarch64_feature_detected!("aes") { unsafe { self.encrypt_armv8(block) }; return; }
         }
         self.encrypt_soft(block)
+    }
+
+    /// The inverse cipher (only for decrypting key files and zip entries in CBC mode, so it
+    /// uses the portable code).
+    pub fn decrypt_block(&self, s: &mut [u8; 16]) {
+        let nr = self.rk.len() - 1;
+        for i in 0..16 { s[i] ^= self.rk[nr][i]; }
+        for round in (0..nr).rev() {
+            let t = *s;                                   // InvShiftRows
+            for c in 0..4 { for r in 0..4 { s[4 * c + r] = t[4 * ((c + 4 - r) % 4) + r]; } }
+            for b in s.iter_mut() { *b = inv_sbox(*b); }
+            for i in 0..16 { s[i] ^= self.rk[round][i]; }
+            if round != 0 {                               // InvMixColumns
+                for c in 0..4 {
+                    let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
+                    let m = |x: u8, y: u8| gf_mul(x, y);
+                    s[4 * c] = m(a[0], 14) ^ m(a[1], 11) ^ m(a[2], 13) ^ m(a[3], 9);
+                    s[4 * c + 1] = m(a[0], 9) ^ m(a[1], 14) ^ m(a[2], 11) ^ m(a[3], 13);
+                    s[4 * c + 2] = m(a[0], 13) ^ m(a[1], 9) ^ m(a[2], 14) ^ m(a[3], 11);
+                    s[4 * c + 3] = m(a[0], 11) ^ m(a[1], 13) ^ m(a[2], 9) ^ m(a[3], 14);
+                }
+            }
+        }
     }
 
     fn encrypt_soft(&self, s: &mut [u8; 16]) {
@@ -909,6 +997,35 @@ mod tests {
         let mut bad = ct.clone();
         bad[3] ^= 1;
         assert!(chacha_open(&key, &nonce, &bad, &aad).is_none());
+    }
+
+    #[test]
+    fn md5_vectors() {
+        assert_eq!(x(&Md5::hash(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(x(&Md5::hash(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(x(&Md5::hash(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")),
+                   "57edf4a22be3c955ac49da2e2107b67a");
+    }
+
+    #[test]
+    fn aes_decrypt() {
+        for x in 0..=255u8 { assert_eq!(inv_sbox(sbox(x)), x); }
+        // FIPS-197 appendix C.3: AES-256
+        let key: Vec<u8> = (0..32).collect();
+        let mut block: [u8; 16] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let aes = Aes::new(&key).unwrap();
+        let plain = block;
+        aes.encrypt_block(&mut block);
+        assert_eq!(block.to_vec(), h("8ea2b7ca516745bfeafc49904b496089"));
+        aes.decrypt_block(&mut block);
+        assert_eq!(block, plain);
+        for len in [16, 24] {
+            let a = Aes::new(&key[..len]).unwrap();
+            let mut b = plain;
+            a.encrypt_block(&mut b);
+            a.decrypt_block(&mut b);
+            assert_eq!(b, plain);
+        }
     }
 
     #[test]

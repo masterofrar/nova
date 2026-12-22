@@ -486,7 +486,97 @@ pub fn gzip_decompress(data: &[u8], limit: usize) -> R<Vec<u8>> {
 // ---------------------------------------------------------------- zip archives (PKWARE APPNOTE)
 
 #[derive(Clone)]
-pub struct ZipEntry { name: String, method: u16, crc: u32, csize: usize, usize_: usize, offset: usize, mtime: (u16, u16) }
+pub struct ZipEntry {
+    name: String, method: u16, crc: u32, csize: usize, usize_: usize, offset: usize, mtime: (u16, u16),
+    flags: u16,
+    aes: Option<(u16, u8, u16)>,     // WinZip AES: (AE-1 or AE-2, strength 1-3, the real compression method)
+}
+
+// ---------------------------------------------------------------- encrypted entries
+
+const WRONG_PASSWORD: &str = "wrong password (or the entry is damaged)";
+
+/// WinZip AES (AE-1/AE-2): PBKDF2-HMAC-SHA1 (1000 rounds) gives the AES key, an HMAC key and a
+/// 2-byte password check; the data is AES in counter mode (little-endian counter from 1),
+/// followed by the first 10 bytes of HMAC-SHA1 over the encrypted data.
+fn winzip_keys(password: &str, salt: &[u8], klen: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let k = crate::stdcrypto::pbkdf2::<crate::stdcrypto::Sha1>(password.as_bytes(), salt, 1000, 2 * klen + 2);
+    (k[..klen].to_vec(), k[klen..2 * klen].to_vec(), k[2 * klen..].to_vec())
+}
+
+fn winzip_ctr(key: &[u8], data: &mut [u8]) {
+    let aes = crate::stdcrypto::Aes::new(key).expect("AES key");
+    let mut counter = 1u128;
+    for chunk in data.chunks_mut(16) {
+        let mut block = counter.to_le_bytes();
+        aes.encrypt_block(&mut block);
+        for (b, k) in chunk.iter_mut().zip(block.iter()) { *b ^= k; }
+        counter += 1;
+    }
+}
+
+fn winzip_encrypt(password: &str, plain: &[u8]) -> Vec<u8> {
+    let salt = crate::stdcrypto::random_bytes(16);
+    let (ek, ak, check) = winzip_keys(password, &salt, 32);
+    let mut body = plain.to_vec();
+    winzip_ctr(&ek, &mut body);
+    let mac = crate::stdcrypto::Hmac::<crate::stdcrypto::Sha1>::mac(&ak, &body);
+    let mut out = salt;
+    out.extend_from_slice(&check);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&mac[..10]);
+    out
+}
+
+fn winzip_decrypt(password: &str, strength: u8, data: &[u8]) -> R<Vec<u8>> {
+    let klen = match strength { 1 => 16, 2 => 24, 3 => 32, _ => return Err("unknown AES strength in the zip entry".into()) };
+    let slen = klen / 2;
+    if data.len() < slen + 2 + 10 { return Err("the encrypted zip entry is damaged".into()); }
+    let (salt, rest) = data.split_at(slen);
+    let (check, rest) = rest.split_at(2);
+    let (body, mac) = rest.split_at(rest.len() - 10);
+    let (ek, ak, want) = winzip_keys(password, salt, klen);
+    if check != want.as_slice() { return Err(WRONG_PASSWORD.into()); }
+    let got = crate::stdcrypto::Hmac::<crate::stdcrypto::Sha1>::mac(&ak, body);
+    if !crate::stdcrypto::ct_eq(&got[..10], mac) { return Err(WRONG_PASSWORD.into()); }
+    let mut plain = body.to_vec();
+    winzip_ctr(&ek, &mut plain);
+    Ok(plain)
+}
+
+/// The original PKWARE encryption ("ZipCrypto"). It is weak; Nova reads it (old archives,
+/// `zip -P`) but writes AES.
+fn zipcrypto_decrypt(password: &str, data: &[u8], check: u8) -> R<Vec<u8>> {
+    if data.len() < 12 { return Err("the encrypted zip entry is damaged".into()); }
+    let t = crc_table();
+    let step = |c: u32, b: u8| t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    let mut k = [0x12345678u32, 0x23456789, 0x34567890];
+    let update = |k: &mut [u32; 3], b: u8| {
+        k[0] = step(k[0], b);
+        k[1] = k[1].wrapping_add(k[0] & 0xff).wrapping_mul(134775813).wrapping_add(1);
+        k[2] = step(k[2], (k[1] >> 24) as u8);
+    };
+    for &b in password.as_bytes() { update(&mut k, b); }
+    let mut out = Vec::with_capacity(data.len());
+    for &c in data {
+        let tmp = (k[2] | 2) & 0xffff;
+        let p = c ^ ((tmp.wrapping_mul(tmp ^ 1) >> 8) & 0xff) as u8;
+        update(&mut k, p);
+        out.push(p);
+    }
+    if out[11] != check { return Err(WRONG_PASSWORD.into()); }
+    Ok(out.split_off(12))
+}
+
+/// The WinZip AES extra field: version, "AE", strength, the real compression method.
+fn aes_extra((version, strength, real): (u16, u8, u16)) -> Vec<u8> {
+    let mut x = vec![0x01, 0x99, 7, 0];
+    x.extend_from_slice(&version.to_le_bytes());
+    x.extend_from_slice(b"AE");
+    x.push(strength);
+    x.extend_from_slice(&real.to_le_bytes());
+    x
+}
 
 fn dos_time() -> (u16, u16) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -508,28 +598,40 @@ fn dos_time() -> (u16, u16) {
 }
 
 #[derive(Clone)]
-pub struct NZipWriter { data: Vec<u8>, entries: Vec<ZipEntry>, level: u32, force64: bool }
+pub struct NZipWriter { data: Vec<u8>, entries: Vec<ZipEntry>, level: u32, force64: bool, password: Option<String> }
 impl crate::Show for NZipWriter { fn show(&self) -> String { format!("ZipWriter({} files)", self.entries.len()) } }
 
 const MAX32: usize = 0xffff_ffff;
 
 impl NZipWriter {
     pub fn create(level: i64, zip64: bool) -> NZipWriter {
-        NZipWriter { data: Vec::new(), entries: Vec::new(), level: level.clamp(0, 9) as u32, force64: zip64 }
+        NZipWriter { data: Vec::new(), entries: Vec::new(), level: level.clamp(0, 9) as u32, force64: zip64, password: None }
     }
+    /// Files added after this are encrypted with AES-256 (the WinZip format that 7-Zip, WinZip,
+    /// WinRAR and macOS's Archive Utility read).
+    pub fn setPassword(&mut self, password: Str) { self.password = Some(password.as_str().to_string()); }
     pub fn add(&mut self, name: Str, bytes: &Vec<u8>) {
         let name = name.as_str().replace('\\', "/");
         if name.len() > 65535 { panic!("zip entry name too long"); }
         let crc = crc32(bytes);
         let packed = if self.level == 0 { None } else { Some(deflate(bytes, self.level)) };
-        let (method, body) = match packed { Some(p) if p.len() < bytes.len() => (8u16, p), _ => (0u16, bytes.clone()) };
+        let (mut method, mut body) = match packed { Some(p) if p.len() < bytes.len() => (8u16, p), _ => (0u16, bytes.clone()) };
+        let mut flags = 0x0800u16;                               // names are UTF-8
+        let (mut crc, mut aes) = (crc, None);
+        if let Some(pw) = &self.password {
+            body = winzip_encrypt(pw, &body);
+            aes = Some((2u16, 3u8, method));                     // AE-2, AES-256
+            method = 99;
+            flags |= 1;
+            crc = 0;                                             // AE-2: no CRC (it would leak data)
+        }
         let mtime = dos_time();
         let big = self.force64 || body.len() >= MAX32 || bytes.len() >= MAX32;      // Zip64 sizes
-        let e = ZipEntry { name: name.clone(), method, crc, csize: body.len(), usize_: bytes.len(), offset: self.data.len(), mtime };
+        let e = ZipEntry { name: name.clone(), method, crc, csize: body.len(), usize_: bytes.len(), offset: self.data.len(), mtime, flags, aes };
         let d = &mut self.data;
         d.extend_from_slice(&0x04034b50u32.to_le_bytes());
-        d.extend_from_slice(&(if big { 45u16 } else { 20u16 }).to_le_bytes());
-        d.extend_from_slice(&0x0800u16.to_le_bytes());         // names are UTF-8
+        d.extend_from_slice(&(if big { 45u16 } else if aes.is_some() { 51u16 } else { 20u16 }).to_le_bytes());
+        d.extend_from_slice(&flags.to_le_bytes());
         d.extend_from_slice(&method.to_le_bytes());
         d.extend_from_slice(&mtime.0.to_le_bytes());
         d.extend_from_slice(&mtime.1.to_le_bytes());
@@ -537,7 +639,7 @@ impl NZipWriter {
         d.extend_from_slice(&(if big { MAX32 as u32 } else { body.len() as u32 }).to_le_bytes());
         d.extend_from_slice(&(if big { MAX32 as u32 } else { bytes.len() as u32 }).to_le_bytes());
         d.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        d.extend_from_slice(&(if big { 20u16 } else { 0u16 }).to_le_bytes());
+        d.extend_from_slice(&((if big { 20u16 } else { 0u16 }) + if aes.is_some() { 11 } else { 0 }).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
         if big {
             d.extend_from_slice(&1u16.to_le_bytes());           // Zip64 extra: both sizes
@@ -545,6 +647,7 @@ impl NZipWriter {
             d.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             d.extend_from_slice(&(body.len() as u64).to_le_bytes());
         }
+        if let Some(a) = aes { d.extend_from_slice(&aes_extra(a)); }
         d.extend_from_slice(&body);
         self.entries.push(e);
     }
@@ -560,8 +663,8 @@ impl NZipWriter {
             if bo { extra.extend_from_slice(&(e.offset as u64).to_le_bytes()); }
             d.extend_from_slice(&0x02014b50u32.to_le_bytes());
             d.extend_from_slice(&0x032du16.to_le_bytes());       // made by: Unix, 4.5
-            d.extend_from_slice(&(if extra.is_empty() { 20u16 } else { 45u16 }).to_le_bytes());
-            d.extend_from_slice(&0x0800u16.to_le_bytes());
+            d.extend_from_slice(&(if !extra.is_empty() { 45u16 } else if e.aes.is_some() { 51u16 } else { 20u16 }).to_le_bytes());
+            d.extend_from_slice(&e.flags.to_le_bytes());
             d.extend_from_slice(&e.method.to_le_bytes());
             d.extend_from_slice(&e.mtime.0.to_le_bytes());
             d.extend_from_slice(&e.mtime.1.to_le_bytes());
@@ -569,7 +672,8 @@ impl NZipWriter {
             d.extend_from_slice(&(if bc { MAX32 as u32 } else { e.csize as u32 }).to_le_bytes());
             d.extend_from_slice(&(if bu { MAX32 as u32 } else { e.usize_ as u32 }).to_le_bytes());
             d.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            d.extend_from_slice(&(if extra.is_empty() { 0u16 } else { extra.len() as u16 + 4 }).to_le_bytes());
+            let aes_len = if e.aes.is_some() { 11u16 } else { 0 };
+            d.extend_from_slice(&((if extra.is_empty() { 0u16 } else { extra.len() as u16 + 4 }) + aes_len).to_le_bytes());
             d.extend_from_slice(&[0u8; 6]);                      // comment, disk, internal attrs
             d.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
             d.extend_from_slice(&(if bo { MAX32 as u32 } else { e.offset as u32 }).to_le_bytes());
@@ -579,6 +683,7 @@ impl NZipWriter {
                 d.extend_from_slice(&(extra.len() as u16).to_le_bytes());
                 d.extend_from_slice(&extra);
             }
+            if let Some(a) = e.aes { d.extend_from_slice(&aes_extra(a)); }
         }
         let cd_len = d.len() - cd_start;
         let n = self.entries.len();
@@ -612,11 +717,17 @@ impl NZipWriter {
 }
 
 #[derive(Clone)]
-pub struct NZipArchive { data: std::sync::Arc<Vec<u8>>, entries: Vec<ZipEntry> }
+pub struct NZipArchive { data: std::sync::Arc<Vec<u8>>, entries: Vec<ZipEntry>, password: Option<String> }
 impl crate::Show for NZipArchive { fn show(&self) -> String { format!("ZipArchive({} files)", self.entries.len()) } }
 
 impl NZipArchive {
-    pub fn open(bytes: &Vec<u8>) -> Result<NZipArchive, Str> { Self::parse(bytes.clone()).map_err(s) }
+    pub fn open(bytes: &Vec<u8>, password: Option<Str>) -> Result<NZipArchive, Str> {
+        let mut z = Self::parse(bytes.clone()).map_err(s)?;
+        z.password = password.map(|p| p.as_str().to_string());
+        Ok(z)
+    }
+    pub(crate) fn set_password(&mut self, p: &str) { self.password = Some(p.to_string()); }
+    pub fn isEncrypted(&self, name: Str) -> bool { self.entries.iter().any(|e| e.name == name.as_str() && e.flags & 1 != 0) }
 
     pub(crate) fn parse(data: Vec<u8>) -> R<NZipArchive> {
         let damaged = || -> String { "the zip archive is damaged".into() };
@@ -649,8 +760,9 @@ impl NZipArchive {
             let mut offset = le32(p + 42)?;
             let raw = data.get(p + 46..p + 46 + nlen).ok_or_else(damaged)?;
             let name = if flags & 0x800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { raw.iter().map(|&b| b as char).collect() };
-            if flags & 1 != 0 { return Err(format!("'{}' is encrypted: encrypted zip entries aren't supported", name)); }
-            // Zip64 extra field: the 8-byte values of the fields that hold 0xffffffff, in order
+            // extra fields: Zip64 (the 8-byte values of the fields that hold 0xffffffff, in order)
+            // and WinZip AES (0x9901)
+            let mut aes = None;
             let mut x = p + 46 + nlen;
             let xend = x + xlen;
             while x + 4 <= xend {
@@ -660,13 +772,16 @@ impl NZipArchive {
                     if usize_ == MAX32 { usize_ = le64(q)?; q += 8; }
                     if csize == MAX32 { csize = le64(q)?; q += 8; }
                     if offset == MAX32 { offset = le64(q)?; }
+                } else if id == 0x9901 && len >= 7 {
+                    let strength = *data.get(x + 8).ok_or_else(damaged)?;
+                    aes = Some((le16(x + 4)? as u16, strength, le16(x + 9)? as u16));
                 }
                 x += 4 + len;
             }
-            entries.push(ZipEntry { name, method, crc, csize, usize_, offset, mtime: (mt, md) });
+            entries.push(ZipEntry { name, method, crc, csize, usize_, offset, mtime: (mt, md), flags: flags as u16, aes });
             p += 46 + nlen + xlen + clen;
         }
-        Ok(NZipArchive { data: std::sync::Arc::new(data), entries })
+        Ok(NZipArchive { data: std::sync::Arc::new(data), entries, password: None })
     }
 
     pub fn names(&self) -> Vec<Str> { self.entries.iter().map(|e| s(e.name.clone())).collect() }
@@ -685,12 +800,35 @@ impl NZipArchive {
         let xlen = u16::from_le_bytes([d[p + 28], d[p + 29]]) as usize;
         let start = p + 30 + nlen + xlen;
         let body = d.get(start..start + e.csize).ok_or(format!("'{}': the zip archive is damaged", e.name))?;
-        let out = match e.method {
+        let mut method = e.method;
+        let mut check_crc = true;
+        let decrypted;
+        let body: &[u8] = if e.flags & 1 != 0 {
+            let pw = self.password.as_deref()
+                .ok_or_else(|| format!("'{}' is encrypted: open the archive with its password", e.name))?;
+            decrypted = match e.aes {
+                Some((version, strength, real)) => {
+                    method = real;
+                    check_crc = version == 1;          // AE-2 leaves the CRC out (it would leak data)
+                    winzip_decrypt(pw, strength, body)
+                }
+                None => {
+                    // the check byte: the CRC's top byte, or the time's when sizes follow the data
+                    let check = if e.flags & 8 != 0 { (e.mtime.0 >> 8) as u8 } else { (e.crc >> 24) as u8 };
+                    zipcrypto_decrypt(pw, body, check)
+                }
+            }.map_err(|m| format!("'{}': {}", e.name, m))?;
+            &decrypted
+        } else { body };
+        let out = match method {
             0 => body.to_vec(),
             8 => inflate(body, e.usize_.max(1) * 2 + 1024)?.0,
             m => return Err(format!("'{}' uses compression method {}, which isn't supported (only stored and deflate)", e.name, m)),
         };
-        if out.len() != e.usize_ || crc32(&out) != e.crc { return Err(format!("'{}': the checksum doesn't match, the data is damaged", e.name)); }
+        if out.len() != e.usize_ || (check_crc && crc32(&out) != e.crc) {
+            return Err(format!("'{}': the checksum doesn't match: {}", e.name,
+                               if e.flags & 1 != 0 { "wrong password, or damaged data" } else { "the data is damaged" }));
+        }
         Ok(out)
     }
 
@@ -800,10 +938,52 @@ mod tests {
         w.addText(Str::from("readme.txt".to_string()), Str::from("hello zip ".repeat(100)));
         w.add(Str::from("data/bin.dat".to_string()), &vec![1, 2, 3]);
         let z = w.finish();
-        let a = NZipArchive::open(&z).unwrap();
+        let a = NZipArchive::open(&z, None).unwrap();
         assert_eq!(a.names().iter().map(|n| n.as_str().to_string()).collect::<Vec<_>>(), vec!["readme.txt", "data/bin.dat"]);
         assert_eq!(a.readText(Str::from("readme.txt".to_string())).unwrap().as_str(), "hello zip ".repeat(100));
         assert_eq!(a.read(Str::from("data/bin.dat".to_string())).unwrap(), vec![1, 2, 3]);
         assert!(a.read(Str::from("nope".to_string())).is_err());
+    }
+
+    #[test]
+    fn zip_encrypted() {
+        let mut w = NZipWriter::create(6, false);
+        w.addText(Str::from("open.txt"), Str::from("not secret"));
+        w.setPassword(Str::from("pa55"));
+        w.addText(Str::from("secret.txt"), Str::from("hidden ".repeat(50)));
+        w.add(Str::from("tiny.bin"), &vec![7]);
+        let z = w.finish();
+        let a = NZipArchive::open(&z, Some(Str::from("pa55"))).unwrap();
+        assert!(!a.isEncrypted(Str::from("open.txt")) && a.isEncrypted(Str::from("secret.txt")));
+        assert_eq!(a.readText(Str::from("secret.txt")).unwrap().as_str(), "hidden ".repeat(50));
+        assert_eq!(a.read(Str::from("tiny.bin")).unwrap(), vec![7]);
+        let wrong = NZipArchive::open(&z, Some(Str::from("nope"))).unwrap();
+        assert!(wrong.read(Str::from("secret.txt")).is_err());
+        let none = NZipArchive::open(&z, None).unwrap();
+        assert!(none.read(Str::from("secret.txt")).is_err());
+        assert_eq!(none.readText(Str::from("open.txt")).unwrap().as_str(), "not secret");
+        // ZipCrypto, made by Info-ZIP's `zip -P pw` (one 3-byte file "abc")
+        let mut k = [0x12345678u32, 0x23456789, 0x34567890];
+        let t = crc_table();
+        let step = |c: u32, b: u8| t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        let update = |k: &mut [u32; 3], b: u8| {
+            k[0] = step(k[0], b);
+            k[1] = k[1].wrapping_add(k[0] & 0xff).wrapping_mul(134775813).wrapping_add(1);
+            k[2] = step(k[2], (k[1] >> 24) as u8);
+        };
+        for &b in b"pw" { update(&mut k, b); }
+        // encrypt a header whose last byte is the CRC's top byte, then "abc"
+        let crc = crc32(b"abc");
+        let mut plain = vec![0x5au8; 11];
+        plain.push((crc >> 24) as u8);
+        plain.extend_from_slice(b"abc");
+        let enc: Vec<u8> = plain.iter().map(|&p| {
+            let tmp = (k[2] | 2) & 0xffff;
+            let c = p ^ ((tmp.wrapping_mul(tmp ^ 1) >> 8) & 0xff) as u8;
+            update(&mut k, p);
+            c
+        }).collect();
+        assert_eq!(zipcrypto_decrypt("pw", &enc, (crc >> 24) as u8).unwrap(), b"abc");
+        assert!(zipcrypto_decrypt("px", &enc, (crc >> 24) as u8).is_err() || zipcrypto_decrypt("px", &enc, (crc >> 24) as u8).unwrap() != b"abc");
     }
 }

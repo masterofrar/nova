@@ -225,6 +225,19 @@ def main():
         else:
             failed.append("crypto/openssl")
             print("  FAIL  crypto/openssl\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-40:]))
+    # password-protected zip archives against zip and 7-Zip (skipped when neither is installed)
+    if not TARGET and (flt == "" or flt in "zip/interop"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "zip_interop.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.stdout.startswith("skip"):
+            skipped.append("zip/interop")
+            print("  skip  zip/interop (neither zip nor 7z is installed)")
+        elif r.returncode == 0:
+            passed += 1
+            print(f"  ok    zip/interop ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("zip/interop")
+            print("  FAIL  zip/interop\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # debugging: gdb or lldb stop on .nv lines and show Nova values (skipped with no debugger)
     if not TARGET and (flt == "" or flt in "debugger"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "debug_test.py")], capture_output=True, text=True,

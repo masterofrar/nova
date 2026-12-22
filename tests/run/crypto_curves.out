@@ -1,0 +1,3 @@
+P-256 P-256 key=32 point=65 raw=64 verify=true wrong=false pem=P-256 same=true bytes=true ecdh=true
+P-384 P-384 key=48 point=97 raw=96 verify=true wrong=false pem=P-384 same=true bytes=true ecdh=true
+P-521 P-521 key=66 point=133 raw=132 verify=true wrong=false pem=P-521 same=true bytes=true ecdh=true
