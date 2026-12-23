@@ -212,15 +212,11 @@ jobs:
           path: examples/android/app/build/outputs/apk/debug/nova-sample-debug.apk
           archive: false                  # the APK itself, not in a zip: a phone can install it right away
           if-no-files-found: error
-      - name: The same app with the library copied into it, the way the README describes
+      - name: The app in the README, from the code and the commands that it gives
         run: |
-          cp -r examples/android "$RUNNER_TEMP/copied"
-          cd "$RUNNER_TEMP/copied"
-          sed -i '/shop-android/d' app/build.gradle.kts
-          cp -r shop-android/* app/src/main/
-          rm -r shop-android app/build
+          python tests/android/readme_app.py "$RUNNER_TEMP/readme_app"
+          cd "$RUNNER_TEMP/readme_app"
           gradle assembleDebug
-          unzip -l app/build/outputs/apk/debug/nova-sample-debug.apk | grep "lib/arm64-v8a/libshop.so"
       - name: Allow the emulator to use KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -239,6 +235,15 @@ jobs:
         run: gradle connectedCheck
       - name: The sample app, on Android 14
         run: python tests/android/run_sample.py examples/android/app/build/outputs/apk/debug/nova-sample-debug.apk screens
+      - name: The app in the README, on Android 14
+        run: |
+          adb() { "$ANDROID_HOME/platform-tools/adb" "$@"; }
+          adb install "$RUNNER_TEMP/readme_app/app/build/outputs/apk/debug/nova-sample-debug.apk"
+          adb shell am start -W -n com.example.myapp/.MainActivity
+          for i in $(seq 20); do
+            adb shell "uiautomator dump /data/local/tmp/screen.xml; cat /data/local/tmp/screen.xml" | grep "tea costs 2.5" && exit
+          done
+          exit 1
       - name: Test suite, every program run on the emulator
         if: false
         run: python tests/run_tests.py --target android-x64
@@ -255,6 +260,9 @@ jobs:
         with:
           name: sample-app-screens
           path: screens
+      - name: TEMPORARY the pictures, in the log
+        if: ${{ !cancelled() }}
+        run: for f in screens/*.png; do echo "PICTURE $f"; base64 -w 2000 "$f"; echo END; done
       - name: Time zones on Android 7, which keeps them in an older place
         if: false
         run: python tests/run_tests.py run/timezones --target android-x64
@@ -264,6 +272,54 @@ jobs:
           find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
           timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
           cat tls_servers.log
+
+  # ---------------------------------------------------------------- cross: Windows -> Android
+  android-windows:
+    name: android (libraries built on Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/nova/sqlite/*/*.zip
+          key: sqlite-${{ hashFiles('compiler/sqlitelib.py') }}
+          enableCrossOsArchive: true
+      - name: The sample app's library, with the NDK found where Android Studio puts it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Android" | Out-Null
+          New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\Android\Sdk" -Target $env:ANDROID_HOME | Out-Null
+          Get-ChildItem env:ANDROID* | Remove-Item
+          rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
+          python nova targets
+          cd examples/android
+          python ../../nova build shop.nv --lib --target android --package com.example.shop
+          Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
+          python ../../tools/exe_arch.py shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
+
+      - name: TEMPORARY spaces in the path of the SDK, the cache and the project
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sdk = (Get-Item "$env:LOCALAPPDATA\Android\Sdk").Target
+          Get-ChildItem env:ANDROID* | Remove-Item
+          New-Item -ItemType Directory -Force "C:\Users\First Last\AppData\Local\Android", "C:\Users\First Last\my app" | Out-Null
+          New-Item -ItemType Junction -Path "C:\Users\First Last\AppData\Local\Android\Sdk" -Target "$sdk" | Out-Null
+          $env:LOCALAPPDATA = "C:\Users\First Last\AppData\Local"
+          $env:NOVA_BUILD_DIR = "C:\Users\First Last\.cache\nova"
+          $nova = "$pwd\nova"
+          Copy-Item examples/android/shop.nv "C:\Users\First Last\my app"
+          cd "C:\Users\First Last\my app"
+          python $nova build shop.nv --lib --target android
+          Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:

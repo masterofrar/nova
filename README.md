@@ -1192,9 +1192,12 @@ fun main() {
 | `macos-arm64` (`macos-arm`) | ARM64 (Apple silicon) | 1 | a Mac |
 | `macos-universal` | both, in one file | 1 | a Mac |
 | `linux-riscv64`, `linux-armv7`, `linux-x86` | RISC-V, 32-bit ARM, 32-bit x86 | 2 | Linux |
+| `android-arm64`, `android-x64`, `android-armv7` | ARM64 (phones), x86-64 (the emulator), 32-bit ARM (old phones) | 2 | Linux, Windows or a Mac, with the Android NDK |
+| `android` | all three, for `nova build --lib` | 2 | the same |
 
 Tier 1 targets run the full test suite in CI on real machines. Tier 2 targets build and run
-under emulation, and a failure there doesn't block a release.
+under emulation, and a failure there doesn't block a release. Of the Android ones, CI runs
+`android-x64` on the emulator and only builds the other two (see [Android](#android)).
 
 ```text
 nova build app.nv                          # for this machine
@@ -1214,6 +1217,178 @@ sudo apt install gcc-aarch64-linux-gnu qemu-user    # qemu-user only for `nova r
 
 Building Windows programs on Linux, or Mac programs anywhere but a Mac, isn't supported;
 build those on the OS itself (or let CI do it).
+
+### Android
+
+A Nova library can be the inside of an Android app: the screens are Kotlin, and what happens
+behind them (network, database, files, cryptography, threads) is Nova. `nova build` makes the
+native libraries and a Kotlin file that calls them, so you never touch the NDK yourself. It runs
+on Android 7 (API 24) and newer.
+
+**What you need, once.** Install [Nova](#install) and [Android Studio](https://developer.android.com/studio).
+In Android Studio, open SDK Manager > SDK Tools, tick "NDK (Side by side)" and press Apply. Then
+give Rust the three kinds of phone processor, in a terminal (on Windows, PowerShell):
+
+```text
+rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
+```
+
+Nova finds the NDK where Android Studio puts it. If yours is somewhere else, set
+`ANDROID_NDK_HOME` to its folder. `nova targets` shows whether everything is there.
+
+**1. Write the library.** Kotlin sees the functions marked `@export`:
+
+```kotlin
+// shop.nv
+@export
+fun findPrice(item: String): Result<Float, String> {
+    val prices = mapOf("tea" to 2.5, "coffee" to 4.0)
+    val price = prices.get(item)
+    if (price == null) return Err("there is no $item in this shop")
+    return Ok(price)
+}
+```
+
+**2. Build it.** `--package` is the Kotlin package that the library gets. Add `--release` for the
+app that you publish: the libraries are then smaller and faster.
+
+```text
+nova build shop.nv --lib --target android --package com.example.shop
+```
+
+```text
+shop-android/
+  jniLibs/arm64-v8a/libshop.so            phones
+  jniLibs/armeabi-v7a/libshop.so          old 32-bit phones
+  jniLibs/x86_64/libshop.so               the emulator
+  kotlin/com/example/shop/Shop.kt         what your code calls
+```
+
+**3. Put it into the app.** Copy both folders, `jniLibs` and `kotlin`, into `app/src/main` of your
+Android Studio project, and copy them again after each build. (Or let Gradle read them from
+where they are, with two lines in `app/build.gradle.kts`, as the
+[sample app](examples/android/README.md) does.) If the library uses the network, add this line
+to `AndroidManifest.xml`, above `<application>`:
+
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
+```
+
+**4. Start it once,** in the app's `Application` class. Its name goes into the manifest too:
+`<application android:name=".ShopApp"`.
+
+```kotlin
+// ShopApp.kt
+package com.example.myapp
+
+import android.app.Application
+import com.example.shop.Shop
+
+class ShopApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Shop.init(this)
+    }
+}
+```
+
+**5. Call it, off the main thread.** A call runs on the thread that makes it until it is done, and
+Android closes apps whose main thread is busy for seconds. `Dispatchers.IO` is for this:
+
+```kotlin
+// MainActivity.kt
+package com.example.myapp
+
+import android.os.Bundle
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import com.example.shop.NovaException
+import com.example.shop.Shop
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val view = TextView(this)
+        setContentView(view)
+        lifecycleScope.launch {
+            view.text = try {
+                val price = withContext(Dispatchers.IO) { Shop.findPrice("tea") }
+                "tea costs $price"
+            } catch (e: NovaException) {
+                e.message                        // the text from Err(...)
+            }
+        }
+    }
+}
+```
+
+This uses the libraries `androidx.activity:activity-ktx` and
+`org.jetbrains.kotlinx:kotlinx-coroutines-android`.
+
+What an exported function can take and return:
+
+| Nova | Kotlin |
+|---|---|
+| `Int` | `Long` |
+| `Int32` | `Int` |
+| `Float` | `Double` |
+| `Bool` | `Boolean` |
+| `String` | `String` |
+| `List<UInt8>` | `ByteArray` |
+| any of these with `?` | the same with `?` |
+| `Result<T, String>` (only returned) | `T`, or a `NovaException` with the error's text |
+| no result | no result |
+
+For anything else, pass JSON text.
+
+Good to know:
+
+- **Errors never end the app.** An `Err`, and also an error that would stop a program (an index
+  out of range, a failed `!!`), arrives as a `NovaException`. The one exception is a function
+  that calls itself without end: when the stack is full, Android ends the app.
+- `println` and `Log` write to Logcat, under the tag `Nova`.
+- `Os.homeDir()` is the app's own folder for files, and `Fs.tempDir()` its cache folder. The time
+  zone is the phone's.
+- **Give each library its own `--package`.** Two libraries with the same one don't compile in one
+  app.
+- Default values of an `@export fun`'s parameters don't reach Kotlin: pass every argument.
+- **Database files belong to one side.** Don't open the same SQLite file from Nova and from
+  Android's own SQLite or Room at the same time, nor from two Nova libraries. Each has its own
+  copy of SQLite, the copies don't see each other's locks, and the file can be damaged.
+- Apps can't use Android's SQLite, so Nova builds SQLite into a library that opens a database.
+  That adds about 1.15 MB for each kind of phone. The first such build downloads SQLite's source
+  from sqlite.org and checks its fingerprint; later ones need no internet. Without internet,
+  Nova says which file to download and where to put it.
+- HTTPS uses Android's own TLS and certificates, and follows the app's network security settings.
+  Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
+  settings. For them the system's certificates are read once, so a change in the phone's
+  settings counts after the app starts again.
+- 64-bit libraries are ready for phones with 16 KB memory pages, which Google Play asks for.
+  `nova build` checks each one.
+
+To try something quickly, run an ordinary program on the emulator or a phone (with USB debugging
+on): `nova run app.nv --target android-x64`, or `android-arm64` for a phone. Such a program has no
+app around it, so TLS that checks certificates doesn't work there.
+
+Not there yet, or different on Android:
+
+- **ARM64 and ARMv7 libraries are built and checked by CI, but haven't run on a phone yet.** The
+  tests run on the emulator, which is x86-64. The [sample app](examples/android/README.md) is made
+  to try Nova on a real phone.
+- Nova can't call back into Kotlin, and screens can't be written in Nova.
+- HTTPS servers (`listenTls`, `TlsListener`), ODBC and starting other programs (`Process`) don't
+  work in apps.
+- On Android 7 to 9, HTTPS uses TLS 1.2 and HTTP/1.1. A server that speaks only TLS 1.3 needs
+  Android 10.
+- A server's certificate must list its names as alternative names, as public ones do. One that
+  only has a common name is refused.
+- TLS without a certificate check (`acceptInvalidCertificates`, and a database's default
+  `sslmode=prefer`) works only with servers that speak TLS 1.3. For others, and for SQL Server
+  always, use `sslmode=verify-full`, with `sslrootcert=` for a certificate authority of your own.
 
 ### Portable by default
 

@@ -41,20 +41,20 @@ def wait_for(what, ready, seconds):
 
 
 def on_screen(name):
-    """The view with this id, as uiautomator describes it, or None."""
+    """What uiautomator says about the view with this id (its text, its bounds...), or None."""
     shell("uiautomator dump /data/local/tmp/screen.xml", check=False)
     try:
         tree = ET.fromstring(shell("cat /data/local/tmp/screen.xml", check=False))
     except ET.ParseError:                # the screen was still moving
         return None
-    return next((node for node in tree.iter("node") if node.get("resource-id") == f"{APP}:id/{name}"), None)
+    return next((node.attrib for node in tree.iter("node") if node.get("resource-id") == f"{APP}:id/{name}"), None)
 
 
 def summary(text):
     """Waits until the line at the top of the screen has this in it."""
     def there():
         view = on_screen("summary")
-        return view is not None and text in view.get("text")
+        return view and text in view["text"]
     wait_for(f"'{text}' at the top of the screen", there, 60)
 
 
@@ -72,7 +72,7 @@ def press():
     """Presses the button. -> how many runs there are then"""
     before = len(runs())
     button = wait_for("the button", lambda: on_screen("start"), 60)
-    left, top, right, bottom = map(int, re.findall(r"\d+", button.get("bounds")))
+    left, top, right, bottom = map(int, re.findall(r"\d+", button["bounds"]))
     shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
     wait_for("the start of the checks", lambda: len(runs()) > before, 30)
     return before + 1
@@ -110,6 +110,7 @@ def main():
 
     adb("uninstall", APP, check=False)
     adb("install", apk)
+    shell("wm size 1080x2400; wm density 420")          # like most phones; the emulator's own is 320x640
     shell("settings put system accelerometer_rotation 0; settings put system user_rotation 0")
     open_app()
     summary("Press the button")
@@ -123,6 +124,10 @@ def main():
         summary(f"{CHECKS} of {CHECKS} passed")          # the screen was made again, and kept its results
         picture("dark")
         shell("cmd uimode night no")
+    shell("wm size reset; wm density reset; settings put system font_scale 1.3")
+    summary(f"{CHECKS} of {CHECKS} passed")
+    picture("small-phone-large-text")
+    shell("wm size 1080x2400; wm density 420; settings put system font_scale 1.0")
 
     print("Without internet, and turned during the run:", flush=True)
     internet(False)
