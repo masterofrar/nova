@@ -222,7 +222,8 @@ fun sql(url: String, script: String, query: String): Result<String, String> {
 
 @export
 fun sqlPool(url: String): Result<String, String> {
-    val row = Db.pool(url, 2)?.use { it.queryOne("select 1 as n") }?
+    val pool = Db.pool(url, 2)?
+    val row = pool.use { it.queryOne("select 1 as n") }?
     return Ok("$row")
 }
 

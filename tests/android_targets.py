@@ -311,7 +311,7 @@ def sqlite_from(tmp, served, wanted=None, tls=None):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     old = S.SQLITE_URL, S.SQLITE_SHA3, S.CACHE
-    S.SQLITE_URL = f"http{'s' if tls else ''}://localhost:{server.server_port}/2026/sqlite.zip"
+    S.SQLITE_URL = f"http{'s' if tls else ''}://127.0.0.1:{server.server_port}/2026/sqlite.zip"
     S.SQLITE_SHA3 = hashlib.sha3_256(wanted or served).hexdigest()
     S.CACHE = os.path.join(tmp, "the cache", "sqlite")
     try:
@@ -357,7 +357,7 @@ def test_offline_message(tmp):
     with sqlite_from(tmp, zip_of()):
         with socket.socket() as nobody:                      # a port where nothing answers
             nobody.bind(("127.0.0.1", 0))
-            S.SQLITE_URL = f"http://localhost:{nobody.getsockname()[1]}/2026/sqlite.zip"
+            S.SQLITE_URL = f"http://127.0.0.1:{nobody.getsockname()[1]}/2026/sqlite.zip"
             err = error_of(S.ensure_sqlite, arm64, env)
             assert S.SQLITE_URL in err.hint and S.zip_folder() in err.hint, err.hint
             by_hand = os.path.join(S.zip_folder(), "sqlite.zip")

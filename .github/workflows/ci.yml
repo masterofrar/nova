@@ -113,6 +113,6 @@ jobs:
         if: always()
         run: |
           find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
-          "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
+          timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
           cat tls_servers.log
 
