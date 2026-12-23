@@ -20,10 +20,16 @@
 - **Breaking:** SQLite columns declared `BOOL`/`BOOLEAN` come back as `true`/`false` instead of
   `1`/`0` (read them with `asBool()`).
 
+- `lastInsertId()` works on PostgreSQL (the last `serial`/identity value); MySQL statements
+  without parameters go over the text protocol (so ones that can't be prepared work); SQL
+  Server follows Azure SQL's redirects; MongoDB filters must be objects, `find(limit = n)`
+  closes its cursor and write-concern errors are reported; a closed pool stops lending.
+
 **Language**
 
 - `?` works inside a lambda that is passed where a function returning a Result is expected.
-- `if (...) Ok(x) else Err(e)` has one Result type; `obj.method<T>(...)` passes `T`.
+- `if (...) Ok(x) else Err(e)` has one Result type; `obj.method<T>(...)` passes `T`, and the
+  wrong number of type arguments is an error.
 - A value moved in a branch that returns is still usable after the `if`.
 
 ## 1.3.0

@@ -128,11 +128,9 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   MySQL's prepared statements, SQL Server's `sp_executesql`, ODBC's bound parameters), so a
   value can't change the statement; `?` inside quotes and comments is left alone when it is
   rewritten. Every length and count from a server is checked before it's used, nesting is
-  capped (Redis 64, BSON 100), and a reply that ends early or times out retires that
-  connection. Most malformed replies do too; a few (a PostgreSQL row with more values than
-  columns, a MySQL column list without its end marker) are still reported as plain errors
-  on a connection that stays open (see "Still open"). A Redis error inside a larger reply is
-  reported after the whole reply is read, so the next reply stays in step.
+  capped (Redis 64, BSON 100, SQL Server's sql_variant can't nest), and a reply that ends
+  early, times out or doesn't parse retires that connection. A Redis error inside a larger
+  reply is reported after the whole reply is read, so the next reply stays in step.
 - **Database logins.** SCRAM checks the server's signature, and PostgreSQL refuses a login
   that skips it, so a server that doesn't know the password can't pretend the login worked.
   MySQL never sends the password in clear text without TLS, and fetches the server's RSA key
@@ -191,8 +189,6 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
   system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
   own TLS 1.3 (QUIC needs it), with the system checking certificates.
-- **Some malformed database replies leave the connection open** (listed above); a hostile
-  server could then confuse later calls on that connection, though not other connections.
 - **SQL Server VARCHAR text in the double-byte Asian code pages** (Japanese, Chinese,
   Korean collations) isn't converted yet; NVARCHAR is.
 - **Database TLS isn't checked by default** (`sslmode=prefer`), the same trade-off as

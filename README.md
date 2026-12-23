@@ -1477,14 +1477,15 @@ fun main() {
 |---|---|
 | `postgres://user:password@host:5432/db` (or `postgresql://`) | PostgreSQL 10 and newer (password, MD5 and SCRAM-SHA-256 logins) |
 | `mysql://user:password@host:3306/db`, `mariadb://...` | MySQL 5.7 and 8.x, MariaDB (caching_sha2_password, also without TLS; mysql_native_password) |
-| `sqlserver://user:password@host:1433/db` (or `mssql://`) | SQL Server 2012 and newer, Azure SQL (SQL Server logins) |
-| `sqlite:path/to/app.db`, `sqlite::memory:` | SQLite |
+| `sqlserver://user:password@host:1433/db` (or `mssql://`) | SQL Server 2012 and newer, Azure SQL (SQL Server logins; Azure's redirects are followed) |
+| `sqlite:path/to/app.db`, `app.db`, `sqlite::memory:` | SQLite (a plain path ending in `.db`, `.sqlite`, `.sqlite3` or `.db3` works too) |
 | `odbc:Driver={...};Server=...;` or `odbc:DSN=name;UID=...;PWD=...` | anything with an ODBC driver |
 
 Options go after `?`: `sslmode=disable|prefer|require|verify-full` (prefer, the default, uses
 TLS when the server offers it without checking the certificate; verify-full checks it, with
 `sslrootcert=ca.pem` for your own CA), `connectTimeout=` and `timeout=` in seconds (30 by
-default). SQL Server also takes `encrypt=true|false` and `trustServerCertificate=true`.
+default; `connectTimeout` covers connecting and logging in, `timeout` each call after).
+SQL Server also takes `encrypt=true|false` and `trustServerCertificate=true`.
 Special characters in a user name or password are %-escaped (`p%40ss` for `p@ss`).
 MySQL 8 without TLS needs the server's RSA key to log in a user the first time; Nova fetches
 it only with `allowPublicKeyRetrieval=true` (like MySQL's own clients), since on an untrusted
@@ -1538,7 +1539,10 @@ MongoDB's own types use its extended JSON: `{"$oid": "..."}`, `{"$date": "2024-0
 
 Not there yet: an ORM or query builder, migrations, async database calls, LISTEN/NOTIFY and
 COPY (PostgreSQL), Windows logins for SQL Server, MongoDB transactions, change streams,
-GridFS and `mongodb+srv://` URLs, Redis Cluster, Sentinel and pub/sub subscribing.
+GridFS, `mongodb+srv://` URLs and replica-set failover (the first host is used), Redis
+Cluster, Sentinel and pub/sub subscribing, and SQL Server VARCHAR text in the Japanese,
+Chinese and Korean code pages (NVARCHAR works). `lastInsertId()` is 0 over ODBC; use the
+database's own way (`RETURNING`, `SCOPE_IDENTITY()`).
 
 ### Code generators (`@macro`)
 
