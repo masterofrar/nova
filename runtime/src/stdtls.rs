@@ -244,8 +244,8 @@ impl TlsStream {
     pub fn set_timeout(&self, t: Option<Duration>) { *self.timeout.lock().unwrap() = t; }
     pub fn raw(&self) -> Raw { self.raw }
 
-    fn drive<T>(&self, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
-        let timeout = *self.timeout.lock().unwrap();
+    /// Runs a step until it's done; each wait for the socket may take as long as `timeout` says.
+    fn drive<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
             let r = { let mut e = self.engine.lock().unwrap(); step(&mut **e) };
             let ev = match r.map_err(io_err)? {
@@ -259,16 +259,20 @@ impl TlsStream {
         }
     }
 
-    pub fn read_some(&self, buf: &mut [u8]) -> std::io::Result<usize> { self.drive(|e| e.read(buf)) }
+    pub fn read_some(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let timeout = *self.timeout.lock().unwrap();
+        self.drive(timeout, |e| e.read(buf))
+    }
 
-    /// Writes all of `buf`, after any write that another thread has begun. If this stops part-way
+    /// Writes all of `buf`, after any write that another thread has begun, with the timeout that is
+    /// set now, whatever is set while it runs. If this stops part-way
     /// (a timeout), nothing more can be written on the connection; reading goes on.
     pub fn write_all_bytes(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
         let mut turn = self.turns.take(timeout)?;
         while !buf.is_empty() {
             turn.started = true;
-            let n = self.drive(|e| self.write_step(e, buf))?;
+            let n = self.drive(timeout, |e| self.write_step(e, buf))?;
             buf = &buf[n..];
         }
         turn.done();
@@ -1628,14 +1632,17 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// Two ends of a connection on this machine, with this system's TLS: (client, server).
-    fn pair() -> (Arc<TlsStream>, Arc<TlsStream>) {
+    /// Two ends of a connection on this machine: (client, server). The client uses this system's
+    /// TLS, or Nova's own, which takes one record of a write at a time as most systems' do.
+    fn pair(own: bool) -> (Arc<TlsStream>, Arc<TlsStream>) {
         let cert = ServerCert::Pem { chain: include_str!("../testdata/quic_rsa_cert.pem").into(), key: include_str!("../testdata/quic_rsa_key.pem").into() };
         let ctx = Arc::new(backend::server_ctx(&cert, &[]).unwrap());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let server = std::thread::spawn(move || TlsStream::accept(l.accept().unwrap().0, &ctx, 10 * SECOND).unwrap());
-        let client = TlsStream::connect(sock, "localhost", &ClientOptions { insecure: true, ..Default::default() }, 10 * SECOND).unwrap();
+        let opts = ClientOptions { insecure: true, ..Default::default() };
+        let client = if own { crate::stdtls13::client(&sock, "localhost", &opts, verify13).and_then(|engine| TlsStream::finish(sock, engine)) }
+            else { TlsStream::connect(sock, "localhost", &opts, 10 * SECOND) }.unwrap();
         (Arc::new(client), Arc::new(server.join().unwrap()))
     }
 
@@ -1643,10 +1650,10 @@ mod tests {
     fn count(t: &TlsStream, n: usize) -> [usize; 256] {
         let (mut counts, mut left, mut buf) = ([0; 256], n, vec![0u8; 65536]);
         while left > 0 {
-            let k = t.read_some(&mut buf).unwrap();
+            let k = t.read_some(&mut buf[..left.min(65536)]).unwrap();
             assert!(k > 0, "it ended {left} bytes early");
             for b in &buf[..k] { counts[*b as usize] += 1; }
-            left -= k.min(left);
+            left -= k;
         }
         counts
     }
@@ -1663,9 +1670,12 @@ mod tests {
     }
 
     const BIG: usize = 12_000_000;
+    /// (Windows Server's SChannel may speak only TLS 1.2, which Nova's own doesn't.)
+    const OWN: &[bool] = if cfg!(windows) { &[false] } else { &[false, true] };
 
-    #[test] fn writers_take_turns() {
-        let (c, s) = pair();
+    #[test] fn writers_take_turns() { for own in OWN { writers_take_turns_on(*own) } }
+    fn writers_take_turns_on(own: bool) {
+        let (c, s) = pair(own);
         s.set_timeout(Some(20 * SECOND));
         let writers = [(b'a', false), (b'b', false), (b'c', true), (b'd', true)].map(|(byte, later)| {
             let c = c.clone();
@@ -1682,9 +1692,10 @@ mod tests {
         for w in writers { w.join().unwrap().unwrap(); }
     }
 
-    #[test] fn nothing_is_sent_after_half_a_write() {
+    #[test] fn nothing_is_sent_after_half_a_write() { for own in OWN { nothing_is_sent_after_half_a_write_on(*own) } }
+    fn nothing_is_sent_after_half_a_write_on(own: bool) {
         for later in [false, true] {
-            let (c, s) = pair();
+            let (c, s) = pair(own);
             c.set_timeout(Some(SECOND / 5));
             if later {
                 let data = vec![1; 3 * BIG];
@@ -1701,7 +1712,7 @@ mod tests {
             assert_eq!(count(&c, 10)[b'e' as usize], 2);
         }
         // a write that never started leaves the connection as it was
-        let (c, s) = pair();
+        let (c, s) = pair(own);
         let mut writing = Box::pin(c.write_async(b"never"));
         drop(writing.as_mut());
         drop(writing);
@@ -1709,8 +1720,9 @@ mod tests {
         assert_eq!(count(&s, 4)[b'f' as usize], 1);
     }
 
-    #[test] fn waiting_writers_give_up_by_themselves_and_close_waits_for_none() {
-        let (c, _s) = pair();
+    #[test] fn waiting_writers_give_up_by_themselves_and_close_waits_for_none() { for own in OWN { waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(*own) } }
+    fn waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(own: bool) {
+        let (c, _s) = pair(own);
         let stuck = { let c = c.clone(); std::thread::spawn(move || (c.write_all_bytes(&vec![1; 3 * BIG]), Instant::now())) };
         std::thread::sleep(SECOND / 5);
         c.set_timeout(Some(SECOND));                                 // for the next ones
@@ -1736,8 +1748,23 @@ mod tests {
         assert!(c.write_all_bytes(b"x").unwrap_err().to_string().contains("closed"));
     }
 
-    #[test] fn reading_goes_on_during_a_long_write() {
-        let (c, s) = pair();
+    #[test] fn a_write_keeps_the_timeout_it_started_with() { for own in OWN { a_write_keeps_the_timeout_it_started_with_on(*own) } }
+    fn a_write_keeps_the_timeout_it_started_with_on(own: bool) {
+        let (c, s) = pair(own);
+        s.set_timeout(Some(20 * SECOND));
+        let writer = { let c = c.clone(); std::thread::spawn(move || c.write_all_bytes(&vec![1; 3 * BIG])) };
+        std::thread::sleep(SECOND / 5);
+        c.set_timeout(Some(SECOND / 5));                             // for a read, say, on another thread
+        count(&s, BIG);                                              // the write goes on a little, then waits again
+        std::thread::sleep(SECOND);
+        assert!(!writer.is_finished());
+        count(&s, 2 * BIG);
+        writer.join().unwrap().unwrap();
+    }
+
+    #[test] fn reading_goes_on_during_a_long_write() { for own in OWN { reading_goes_on_during_a_long_write_on(*own) } }
+    fn reading_goes_on_during_a_long_write_on(own: bool) {
+        let (c, s) = pair(own);
         for t in [&c, &s] { t.set_timeout(Some(20 * SECOND)); }
         let writer = { let c = c.clone(); std::thread::spawn(move || c.write_all_bytes(&vec![7; BIG])) };
         // the server sends back what it gets, and gets no more until that has gone out
