@@ -1,6 +1,6 @@
 # Android, step 1: Nova libraries inside Android apps
 
-Status: waiting for approval. Nothing is built yet.
+Status: approved 2026-12-23. The plan (docs/superpowers/plans/2026-12-23-android.md) lists what changed while planning.
 
 ## Why
 Nova should reach phones before it gets a GUI, so the GUI can be designed with phones in mind.
@@ -53,7 +53,7 @@ How TLS works (Android gives apps no OpenSSL):
 
 How SQLite works (apps can't load the system's copy):
 1. **Compile SQLite into the library, only when the program uses a database (chosen).** Its source is
-   downloaded once from sqlite.org, checked against a fixed SHA-256, and cached.
+   downloaded once from sqlite.org, checked against a fixed SHA3-256, and cached.
 2. Android's Java SQLite classes through JNI. No download, but values lose their types and it behaves
    differently from other platforms.
 
