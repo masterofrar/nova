@@ -19,7 +19,7 @@ VERSION = "3540000"         # 3.54.0
 SQLITE_URL = f"https://sqlite.org/2026/sqlite-amalgamation-{VERSION}.zip"
 SQLITE_SHA3 = "7b670a62fdfbd672b75fef004cb703c8a3e87d3a5cc7d675b4a08337004a2d93"        # SHA3-256, as sqlite.org gives it
 # TEMP_STORE=3: large sorts and VACUUM use memory instead of temporary files, which Android has no folder for
-FLAGS = ["-O2", "-fPIC", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+FLAGS = ["-O2", "-fPIC", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3"]
 CACHE = os.path.join(os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova")), "sqlite")
 
 
