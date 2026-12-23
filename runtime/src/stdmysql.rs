@@ -245,7 +245,7 @@ impl My {
         let mut cols = Vec::with_capacity(n.min(4096));
         for _ in 0..n { let p = self.recv()?; cols.push(parse_col(&p)?); }
         let eof = self.recv()?;
-        if eof.first() != Some(&0xfe) { return Err("mysql: expected the end of the column list".into()); }
+        if eof.first() != Some(&0xfe) { return Err("mysql: the server sent a malformed result (no end to the column list)".into()); }
         Ok(cols)
     }
 
@@ -297,7 +297,13 @@ impl My {
             let status = match p.first() {
                 Some(0x00) => { let (n, st) = self.ok_packet(&p)?; count = n; st }
                 Some(0xff) => { first_err.get_or_insert(err_text(&p)); 0 }
-                Some(0xfb) => return Err("mysql: the server asked to read a local file, which Nova doesn't allow".into()),
+                Some(0xfb) => {
+                    // LOAD DATA LOCAL: answer "no file" (an empty packet) and read the server's reply
+                    self.send(&[])?;
+                    let _ = self.recv()?;
+                    first_err.get_or_insert("mysql: the server asked to read a local file, which Nova doesn't allow".into());
+                    0
+                }
                 _ => {
                     let n = Rd::new(&p).lenenc()?.unwrap_or(0) as usize;
                     let cols = self.read_cols(n)?;
@@ -590,5 +596,56 @@ mod login_tests {
         r.extend(pkt(2, b"\x01\x04"));
         let e = login(r, "");
         assert!(e.contains("allowPublicKeyRetrieval"), "{}", e);
+    }
+}
+
+#[cfg(test)]
+mod malformed_tests {
+    use super::*;
+    use super::login_tests_support::*;
+    #[test] fn mysql_missing_column_end_retires_the_connection() {
+        let mut r = handshake();
+        r.extend(pkt(2, &[0, 0, 0, 2, 0, 0, 0]));
+        r.extend(pkt(1, &[1]));                              // one column...
+        r.extend(pkt(2, &col("a")));
+        r.extend(pkt(3, &[0, 1, 2]));                       // ...and no end-of-columns marker
+        let port = one_shot(r);
+        let mut c = connect_mysql(&parse_db_url(&format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).unwrap();
+        assert!(c.script("select 1").is_err());
+        let next = c.script("select 1").err().unwrap();
+        assert!(next.contains("connection was lost"), "{}", next);
+    }
+    #[test] fn mysql_local_infile_refused_and_stays_in_step() {
+        let mut r = handshake();
+        r.extend(pkt(2, &[0, 0, 0, 2, 0, 0, 0]));
+        r.extend(pkt(1, b"\xfb/etc/passwd"));               // the server asks for a local file
+        r.extend(pkt(3, b"\xff\x15\x04#HY000no file"));     // its answer to the empty "no file" packet
+        r.extend(pkt(1, &[0, 0, 0, 2, 0, 0, 0]));           // the next command's OK
+        let port = one_shot(r);
+        let mut c = connect_mysql(&parse_db_url(&format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).unwrap();
+        let e = c.script("load data local infile '/etc/passwd' into table t").err().unwrap();
+        assert!(e.contains("local file"), "{}", e);
+        assert!(c.script("do 1").is_ok());
+    }
+}
+
+#[cfg(test)]
+pub mod login_tests_support {
+    pub fn pkt(seq: u8, body: &[u8]) -> Vec<u8> { let mut m = (body.len() as u32).to_le_bytes()[..3].to_vec(); m.push(seq); m.extend_from_slice(body); m }
+    pub fn handshake() -> Vec<u8> {
+        let mut hs = vec![10];
+        hs.extend_from_slice(b"8.4.0\0");
+        hs.extend_from_slice(&7u32.to_le_bytes());
+        hs.extend_from_slice(b"abcdefgh\0");
+        hs.extend_from_slice(&0xf7ffu16.to_le_bytes()); hs.push(45); hs.extend_from_slice(&2u16.to_le_bytes());
+        hs.extend_from_slice(&0x81ffu16.to_le_bytes()); hs.push(21); hs.extend_from_slice(&[0; 10]);
+        hs.extend_from_slice(b"ijklmnopqrst\0mysql_native_password\0");
+        pkt(0, &hs)
+    }
+    pub fn col(name: &str) -> Vec<u8> {
+        let mut c = vec![];
+        for s in ["def", "db", "t", "t", name, name] { c.push(s.len() as u8); c.extend_from_slice(s.as_bytes()); }
+        c.push(0x0c); c.extend_from_slice(&45u16.to_le_bytes()); c.extend_from_slice(&10u32.to_le_bytes()); c.push(0xfd); c.extend_from_slice(&[0, 0, 0, 0, 0]);
+        c
     }
 }

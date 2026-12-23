@@ -233,7 +233,7 @@ impl Pg {
                     let mut o = Vec::with_capacity(n);
                     for i in 0..n {
                         let len = r.i32()?;
-                        let c = cols.get(i).ok_or("postgres: a row has more values than columns")?;
+                        let c = cols.get(i).ok_or("postgres: the server sent a malformed row (more values than columns)")?;
                         let v = if len < 0 { NJson::null() } else { convert(c.oid, &String::from_utf8_lossy(r.take(len as usize)?)) };
                         o.push((c.name.clone(), v));
                     }
@@ -349,5 +349,27 @@ mod login_tests {
         let port = one_shot(r);
         let e = connect_pg(&parse_db_url(&format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).err().unwrap();
         assert!(e.contains("signature"), "{}", e);
+    }
+}
+
+#[cfg(test)]
+mod malformed_tests {
+    use super::*;
+    #[test] fn pg_malformed_row_retires_the_connection() {
+        let mut r = msg(b'R', &[0, 0, 0, 0]);
+        r.extend(msg(b'Z', b"I"));
+        r.extend(msg(b'1', &[]));
+        r.extend(msg(b'2', &[]));
+        let mut desc = vec![0, 1];
+        desc.extend_from_slice(b"a\0"); desc.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]);
+        r.extend(msg(b'T', &desc));
+        r.extend(msg(b'D', &[0, 2, 0, 0, 0, 1, b'1', 0, 0, 0, 1, b'2']));       // two values, one column
+        r.extend(msg(b'C', b"SELECT 1\0"));
+        r.extend(msg(b'Z', b"I"));
+        let port = one_shot(r);
+        let mut c = connect_pg(&parse_db_url(&format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).unwrap();
+        assert!(c.query("select 1", &[]).is_err());
+        let next = c.query("select 1", &[]).err().unwrap();
+        assert!(next.contains("connection was lost"), "{}", next);
     }
 }
