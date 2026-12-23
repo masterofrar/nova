@@ -421,7 +421,8 @@ impl NSqlConn {
             let k = d.kind();
             match savepoint(k, depth - 1).1 { Some(sql) => d.script(&sql), None => Ok(()) }
         };
-        g.depth = depth.saturating_sub(1);
+        // a failed COMMIT can leave the transaction open: then rollback() still has it to undo
+        if r.is_ok() || depth > 1 || !d.in_transaction() { g.depth = depth.saturating_sub(1); }
         r.map_err(s)
     }
     pub fn rollback(&self) -> Result<(), Str> {
@@ -457,7 +458,15 @@ impl NSqlConn {
 
 // ---------------------------------------------------------------- DbPool
 
-struct PoolIn { idle: Vec<NSqlConn>, open: usize }
+struct PoolIn { idle: Vec<NSqlConn>, open: usize, closed: bool }
+
+/// Gives back a pool slot if a new connection fails or panics on the way.
+struct Slot<'a>(&'a (Mutex<PoolIn>, Condvar), bool);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if !self.1 { self.0.0.lock().unwrap_or_else(|e| e.into_inner()).open -= 1; self.0.1.notify_one(); }
+    }
+}
 
 /// Up to `size` connections to one database, shared between threads (the native side of `DbPool`).
 #[derive(Clone)]
@@ -471,7 +480,7 @@ impl NDbPool {
         if size < 1 { return Err(Str::from("a pool needs a size of at least 1")); }
         let wait = parse_db_url(url.as_str()).map(|u| u.connect_timeout()).map_err(s)?;
         let first = NSqlConn::connect(url.clone())?;
-        Ok(NDbPool(Arc::new((Mutex::new(PoolIn { idle: vec![first], open: 1 }), Condvar::new())), url, size as usize, wait))
+        Ok(NDbPool(Arc::new((Mutex::new(PoolIn { idle: vec![first], open: 1, closed: false }), Condvar::new())), url, size as usize, wait))
     }
     /// A connection: an idle one that still works, a new one, or (when `size` are in use) the
     /// next one given back, waiting up to the connect timeout.
@@ -480,6 +489,7 @@ impl NDbPool {
         let deadline = Instant::now() + self.3;
         let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if g.closed { return Err(Str::from("the pool is closed")); }
             while let Some(c) = g.idle.pop() {
                 drop(g);
                 if c.usable() { return Ok(c); }
@@ -490,10 +500,10 @@ impl NDbPool {
             if g.open < self.2 {
                 g.open += 1;
                 drop(g);
-                return NSqlConn::connect(self.1.clone()).inspect_err(|_| {
-                    m.lock().unwrap_or_else(|e| e.into_inner()).open -= 1;
-                    cv.notify_one();
-                });
+                let mut slot = Slot(&self.0, false);
+                let c = NSqlConn::connect(self.1.clone())?;
+                slot.1 = true;
+                return Ok(c);
             }
             let now = Instant::now();
             if now >= deadline { return Err(s(format!("all {} connections in the pool stayed busy for {} s", self.2, self.3.as_secs_f64()))); }
@@ -505,7 +515,7 @@ impl NDbPool {
         let (m, cv) = &*self.0;
         let usable = c.clean();
         let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        if !usable { g.open -= 1; drop(g); c.close(); } else { g.idle.push(c); }
+        if !usable || g.closed { g.open -= 1; drop(g); c.close(); } else { g.idle.push(c); }
         cv.notify_one();
     }
     /// Close a connection instead of giving it back (it broke, or a block stopped with an error).
@@ -517,9 +527,14 @@ impl NDbPool {
     }
     pub fn size(&self) -> i64 { self.2 as i64 }
     pub fn idle(&self) -> i64 { self.0.0.lock().unwrap_or_else(|e| e.into_inner()).idle.len() as i64 }
+    /// Close the idle connections; ones lent out close when they come back, and acquire() fails.
     pub fn close(&self) {
         let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        let n = g.idle.len();
         for c in g.idle.drain(..) { c.close(); }
+        g.open -= n;
+        self.0.1.notify_all();
     }
 }
 
@@ -535,6 +550,14 @@ mod tests {
         assert_eq!(rewrite_placeholders("[a?] = ?", Style::AtP).0, "[a?] = @p1");
         assert_eq!(rewrite_placeholders("select $1::int, ?", Style::Dollar).0, "select $1::int, $1");
         assert_eq!(rewrite_placeholders("'unterminated ?", Style::Dollar), ("'unterminated ?".to_string(), 0));
+    }
+    #[test] fn pool_close_stops_lending() {
+        let p = NDbPool::open(Str::from("sqlite::memory:"), 2).unwrap();
+        let c = p.acquire().unwrap();
+        p.close();
+        assert!(p.acquire().err().unwrap().as_str().contains("closed"));
+        p.release(c);
+        assert_eq!(p.idle(), 0);
     }
     #[test] fn placeholders_identifiers_brackets_nested_comments() {
         // $ inside a name isn't a $tag$ (PostgreSQL and MySQL allow it in identifiers)

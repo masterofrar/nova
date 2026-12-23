@@ -14,6 +14,8 @@ another connection sees: [{"n":200}]
 inner: Ok(inner done)
 inner undone: inner undo, rows [{"n":1}, {"n":2}]
 outer: outer undo, rows []
+failed commit: SQL error: FOREIGN KEY constraint failed
+next transaction: Ok(1)
 closed port refused: true
 'oracle:' databases aren't supported; the URL starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:
 'not a url' isn't a database URL (it starts with one of: postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, sqlite:, odbc:)

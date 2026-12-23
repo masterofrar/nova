@@ -54,7 +54,11 @@ shared class Sqlite(private val conn: SqliteConnection) : Database {
             val _ = rollback()
             return inner
         }
-        commit()?
+        val done = commit()
+        if (done.isErr()) {
+            val _ = rollback()
+            return Err(done.errorOrNull()!!)
+        }
         return inner
     }
     /// Rows as objects of a @derive(Json) class (columns are matched to properties by name).
@@ -121,7 +125,11 @@ shared class SqlDatabase(private val conn: SqlConnection) : Database {
             val _ = rollback()
             return inner
         }
-        commit()?
+        val done = commit()
+        if (done.isErr()) {
+            val _ = rollback()
+            return Err(done.errorOrNull()!!)
+        }
         return inner
     }
     /// Rows as objects of a @derive(Json) class (columns are matched to properties by name).

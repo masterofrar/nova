@@ -78,6 +78,11 @@ fun main() {
         Err("outer undo")
     }
     println("outer: ${outer.errorOrNull()}, rows ${db.query("select n from nest")!!}")
+    // a COMMIT that fails (a deferred foreign key) rolls the transaction back
+    db.executeScript("pragma foreign_keys = on; create table parent (id integer primary key); create table child (p integer references parent(id) deferrable initially deferred)")!!
+    val bad_commit = db.transaction { t -> t.execute("insert into child (p) values (?)", Json.of(42)) }
+    println("failed commit: ${bad_commit.errorOrNull()}")
+    println("next transaction: ${db.transaction { t -> t.execute("insert into parent (id) values (1)") }}")
     val started = Instant.now()
     val closed = Db.connect("postgres://x@127.0.0.1:1/none?connectTimeout=2")
     println("closed port refused: ${closed.isErr() && started.elapsed() < 3.sec}")
