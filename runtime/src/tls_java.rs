@@ -125,20 +125,29 @@ fn key_store(e: &Env, roots: &[String], only_these: bool) -> Result<Obj, String>
 }
 
 fn certificate(e: &Env, der: &[u8]) -> Result<Obj, String> {
-    let factory = e.call_static_object(c"java/security/cert/CertificateFactory", c"getInstance",
-                                       c"(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;", &[text(e, "X.509")])?;
-    let input = e.new_object(c"java/io/ByteArrayInputStream", c"([B)V", &[Value { l: e.vec_to_bytes(der) }])?;
-    let made = e.call_object(factory, c"generateCertificate", c"(Ljava/io/InputStream;)Ljava/security/cert/Certificate;", &[Value { l: input }])?;
-    if made.is_null() { Err("it isn't a certificate".into()) } else { Ok(made) }
+    e.making(|| {
+        let factory = e.call_static_object(c"java/security/cert/CertificateFactory", c"getInstance",
+                                           c"(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;", &[text(e, "X.509")])?;
+        let input = e.new_object(c"java/io/ByteArrayInputStream", c"([B)V", &[Value { l: e.vec_to_bytes(der) }])?;
+        let made = e.call_object(factory, c"generateCertificate", c"(Ljava/io/InputStream;)Ljava/security/cert/Certificate;", &[Value { l: input }])?;
+        if made.is_null() { Err("it isn't a certificate".into()) } else { Ok(made) }
+    })
 }
 
 // ---------------------------------------------------------------- checking a certificate
 
 const UNTRUSTED: &str = "the server's certificate isn't trusted";
 
+/// The longest chain that is checked. The server chooses the length, before it's trusted, and each
+/// certificate is a Java object: Android 7 ends the app when there are more than 512.
+const LONGEST_CHAIN: usize = 16;
+
 /// Check a server's certificate chain (leaf first) for a host name. HTTP/3 uses this.
 pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
     if chain.is_empty() { return Err("the server sent no certificate".into()); }
+    if chain.len() > LONGEST_CHAIN {
+        return Err(format!("{UNTRUSTED}: the server sent a chain of {} certificates, more than {LONGEST_CHAIN}", chain.len()));
+    }
     let host = host.trim_start_matches('[').trim_end_matches(']');
     java(|e| {
         let trust = trust(e, opts)?;

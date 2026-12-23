@@ -30,6 +30,12 @@ def make_certificates(d):
     certs.make_server(d, "expired", "ca", NAMES, expired=True)
     certs.make_server(d, "other", "ca", "DNS:other.nova.test", title="other.nova.test")
     certs.make_server(d, "public", "system", NAMES)
+    # chains with the CA again and again: as long as Nova takes, and one that would fill the 512
+    # places that Android 7 has for Java objects in native code
+    good, ca = (open(os.path.join(d, name + ".pem")).read() for name in ("good", "ca"))
+    for name, length in ("chain16", 16), ("chain121", 121):
+        with open(os.path.join(d, name + ".pem"), "w") as f:
+            f.write(good + ca * (length - 1))
 
 
 def context(d, cert, lowest=V12, highest=V13):
@@ -171,9 +177,11 @@ def running(d):
     exe = file("h3_server")
     subprocess.run([sys.executable, os.path.join(ROOT, "nova"), "build", os.path.join(HERE, "h3_server.nv"), "-o", exe],
                    check=True, stdout=subprocess.DEVNULL)
-    web = subprocess.Popen([exe, "0.0.0.0"] + [file(n + ext) for n in ("good", "other", "expired") for ext in (".pem", ".key")],
+    webs = {"web": "good", "webOther": "other", "webExpired": "expired", "webChain16": "chain16", "webChain121": "chain121"}
+    files = [f for cert in webs.values() for f in (file(cert + ".pem"), file(("good" if cert.startswith("chain") else cert) + ".key"))]
+    web = subprocess.Popen([exe, "0.0.0.0", *files],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    for name in ("web", "webOther", "webExpired"):
+    for name in webs:
         info[name] = int(web.stdout.readline())
         info[name + "Udp"] = udp_only(info[name])
     try:

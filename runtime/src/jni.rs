@@ -269,6 +269,14 @@ impl Env {
         f()
     }
 
+    /// Like `scope`, for making one object: that one stays, and what it took to make it is freed.
+    pub fn making(&self, f: impl FnOnce() -> Result<Obj, String>) -> Result<Obj, String> {
+        let frame = Frame::new(self)?;
+        let made = f()?;
+        std::mem::forget(frame);
+        Ok(unsafe { jni!(self.0, POP_LOCAL_FRAME, (made => Obj) -> Obj) })
+    }
+
     pub fn find_class(&self, name: &CStr) -> Result<Obj, String> {
         let class = unsafe { jni!(self.0, FIND_CLASS, (name.as_ptr() => *const c_char) -> Obj) };
         self.check()?;

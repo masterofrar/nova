@@ -171,6 +171,9 @@ object Checks {
             same("HTTP/3 200 hello 3", Androidlib.httpGet("https://$HOST:${port("webUdp")}/hello?name=3", 3))
             has(OTHER_NAME + HOST, errorOf { Androidlib.httpGet("https://$HOST:${port("webOtherUdp")}/hello", 3) })
             has(EXPIRED, errorOf { Androidlib.httpGet("https://$HOST:${port("webExpiredUdp")}/hello", 3) })
+            same("HTTP/3 200 hello ", Androidlib.httpGet("https://$HOST:${port("webChain16Udp")}/hello", 3))
+            // unless it's refused by its length, this ends the app on Android 7
+            has("a chain of 121 certificates", errorOf { Androidlib.httpGet("https://$HOST:${port("webChain121Udp")}/hello", 3) })
         },
         check("httpsServer") {
             val certificate = servers.getString("ca")

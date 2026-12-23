@@ -274,6 +274,8 @@ public class NovaJvmTest {
                 same("HTTP/3 200 hello 3", nova.n_httpGet("https://" + host + ":" + port("webUdp") + "/hello?name=3", 3));
             has(OTHER_NAME + "localhost", errorOf(() -> nova.n_httpGet("https://localhost:" + port("webOtherUdp") + "/hello", 3)));
             has(EXPIRED, errorOf(() -> nova.n_httpGet("https://localhost:" + port("webExpiredUdp") + "/hello", 3)));
+            same("HTTP/3 200 hello ", nova.n_httpGet("https://localhost:" + port("webChain16Udp") + "/hello", 3));
+            has("a chain of 121 certificates", errorOf(() -> nova.n_httpGet("https://localhost:" + port("webChain121Udp") + "/hello", 3)));
         });
         check("httpsServer", () -> same("HTTPS servers aren't supported on Android yet",
             errorOf(() -> nova.n_httpsServer(file("good.pem"), file("good.key")))));
