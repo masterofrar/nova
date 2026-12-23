@@ -1,4 +1,4 @@
-androidlib-android/
+*-android/
 build/
 .gradle/
 .kotlin/

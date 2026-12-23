@@ -1,5 +1,5 @@
 // The test app for Nova's Android libraries. In this folder, with an emulator running:
-//   python3 ../../../nova build ../androidlib.nv --lib --target android
+//   for lib in androidlib 2nd_lib; do python3 ../../../nova build ../$lib.nv --lib --target android; done
 //   gradle connectedCheck
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -17,9 +17,11 @@ android {
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    // what `nova build` made: an app would have these two copied into src/main
-    sourceSets["main"].jniLibs.srcDir("androidlib-android/jniLibs")
-    sourceSets["main"].kotlin.srcDir("androidlib-android/kotlin")
+    // what `nova build` made: an app would have these copied into src/main
+    for (lib in listOf("androidlib", "2nd_lib")) {
+        sourceSets["main"].jniLibs.srcDir("$lib-android/jniLibs")
+        sourceSets["main"].kotlin.srcDir("$lib-android/kotlin")
+    }
     // the tests run on a release build, so R8 has renamed and removed what it can
     testBuildType = "release"
     buildTypes["release"].apply {

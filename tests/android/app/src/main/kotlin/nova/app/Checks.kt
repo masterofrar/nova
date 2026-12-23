@@ -3,6 +3,7 @@ package nova.app
 import android.content.Context
 import java.util.TimeZone
 import kotlin.concurrent.thread
+import nova._2nd_lib._2ndLib
 import nova.androidlib.Androidlib
 import nova.androidlib.NovaException
 
@@ -60,7 +61,8 @@ object Checks {
             failed.firstOrNull()?.let { throw it }
             same(50L, Androidlib.threads(50))       // Android stops an app whose threads end without detaching
         },
-        check("logcat") {
+        check("secondLibrary") { same(42L, _2ndLib.`when`(_2ndLib.get_it())) },
+        check("logcat") {                                          // both libraries print to it by now
             val long = "long " + "é".repeat(3000)                  // 6,005 bytes: more than one message holds
             Androidlib.say("printed by println 👋")
             Androidlib.say(long)

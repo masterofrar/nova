@@ -22,7 +22,6 @@ env:
 jobs:
   # ---------------------------------------------------------------- tier 1, native
   test:
-    if: false      # temporary
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
     strategy:
@@ -94,7 +93,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
-    if: false      # temporary
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     steps:
@@ -119,7 +117,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
-    if: false      # temporary
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     steps:
@@ -168,6 +165,7 @@ jobs:
           python tools/exe_arch.py hello-android-armv7 --expect ARM32
           cd tests/android/app
           python ../../../nova build ../androidlib.nv --lib --target android
+          python ../../../nova build ../2nd_lib.nv --lib --target android
           cd androidlib-android/jniLibs
           python "$GITHUB_WORKSPACE/tools/exe_arch.py" arm64-v8a/libandroidlib.so --expect ARM64
           python "$GITHUB_WORKSPACE/tools/exe_arch.py" x86_64/libandroidlib.so --expect x86-64
@@ -207,7 +205,6 @@ jobs:
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
-    if: false      # temporary
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     services:
@@ -251,7 +248,6 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
-    if: false      # temporary
     name: macos-universal (lipo)
     runs-on: macos-15
     steps:
@@ -275,7 +271,6 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
-    if: false      # temporary
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     continue-on-error: true
