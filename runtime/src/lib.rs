@@ -44,6 +44,7 @@ pub mod seq;
 pub use seq::*;
 pub mod template;
 pub use template::*;
+pub mod android;
 pub mod platform;
 pub mod delegate;
 pub mod flow;
