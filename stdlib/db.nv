@@ -1,5 +1,7 @@
-// std.db: a database interface and a SQLite driver (uses the system libsqlite3).
+// std.db: one interface for SQL databases, with drivers of Nova's own for PostgreSQL, MySQL/MariaDB
+// and SQL Server, SQLite through the system library, and ODBC for everything else; plus Redis and MongoDB.
 // Values go in and come out as Json: Json.of("text"), Json.of(42), Json.of(1.5), Json.of(true), Json.ofNull().
+// Use ? for each parameter, whatever the database.
 
 interface Database {
     fun run(query: SqlQuery): Result<Int, String>
@@ -9,10 +11,12 @@ interface Database {
     fun queryOne(sql: String, vararg params: Json): Result<Json?, String>
     fun executeScript(sql: String): Result<Unit, String>
     fun lastInsertId(): Int
+    fun begin(): Result<Unit, String> = executeScript("BEGIN")
+    fun commit(): Result<Unit, String> = executeScript("COMMIT")
+    fun rollback(): Result<Unit, String> = executeScript("ROLLBACK")
 }
 
 @native("NSqlite")
-@feature("sqlite")
 class SqliteConnection {
     fun execute(sql: String, params: List<Json>): Result<Int, String>
     fun query(sql: String, params: List<Json>): Result<List<Json>, String>
@@ -26,8 +30,7 @@ class SqliteConnection {
 }
 
 /// SQLite through the Database interface. Use ":memory:" for an in-memory database.
-@feature("sqlite")
-class Sqlite(private val conn: SqliteConnection) : Database {
+shared class Sqlite(private val conn: SqliteConnection) : Database {
     override fun run(query: SqlQuery): Result<Int, String> = conn.execute(query.text, query.params)
     override fun select(query: SqlQuery): Result<List<Json>, String> = conn.query(query.text, query.params)
     override fun execute(sql: String, vararg params: Json): Result<Int, String> = conn.execute(sql, params)
@@ -36,6 +39,41 @@ class Sqlite(private val conn: SqliteConnection) : Database {
     override fun executeScript(sql: String): Result<Unit, String> = conn.executeScript(sql)
     override fun lastInsertId(): Int = conn.lastInsertId()
 
+    /// Run `block` in a transaction: it commits when the block returns Ok, and rolls back when the
+    /// block returns Err or stops with an error (the error then comes back as Err).
+    fun <R> transaction(block: (Sqlite) -> Result<R, String>): Result<R, String> {
+        begin()?
+        val r = catchPanic { block(this) }
+        val crash = r.errorOrNull()
+        if (crash != null) {
+            val _ = rollback()
+            return Err(crash)
+        }
+        val inner = r!!
+        if (inner.isErr()) {
+            val _ = rollback()
+            return inner
+        }
+        val done = commit()
+        if (done.isErr()) {
+            val _ = rollback()
+            return Err(done.errorOrNull()!!)
+        }
+        return inner
+    }
+    /// Rows as objects of a @derive(Json) class (columns are matched to properties by name).
+    fun <T : JsonCodable> queryAs(sql: String, vararg params: Json): Result<List<T>, String> {
+        val rows = conn.query(sql, params)?
+        val out = mutableListOf<T>()
+        for (row in rows) out.add(Json.decode<T>(row)?)
+        return Ok(out)
+    }
+    fun <T : JsonCodable> queryOneAs(sql: String, vararg params: Json): Result<T?, String> {
+        val row = conn.queryOne(sql, params)?
+        if (row == null) return Ok(null)
+        return Ok(Json.decode<T>(row)?)
+    }
+
     companion {
         fun open(path: String): Result<Sqlite, String> {
             val c = SqliteConnection.open(path)?
@@ -43,4 +81,239 @@ class Sqlite(private val conn: SqliteConnection) : Database {
         }
         fun version(): String = SqliteConnection.version()
     }
+}
+
+@native("NSqlConn")
+class SqlConnection {
+    fun execute(sql: String, params: List<Json>): Result<Int, String>
+    fun query(sql: String, params: List<Json>): Result<List<Json>, String>
+    fun queryOne(sql: String, params: List<Json>): Result<Json?, String>
+    fun executeScript(sql: String): Result<Unit, String>
+    fun lastInsertId(): Int
+    fun begin(): Result<Unit, String>
+    fun commit(): Result<Unit, String>
+    fun rollback(): Result<Unit, String>
+    fun kind(): String
+    fun close()
+    companion {
+        fun connect(url: String): Result<SqlConnection, String>
+    }
+}
+
+/// A connection made by Db.connect (or lent by a DbPool).
+shared class SqlDatabase(private val conn: SqlConnection) : Database {
+    override fun run(query: SqlQuery): Result<Int, String> = conn.execute(query.text, query.params)
+    override fun select(query: SqlQuery): Result<List<Json>, String> = conn.query(query.text, query.params)
+    override fun execute(sql: String, vararg params: Json): Result<Int, String> = conn.execute(sql, params)
+    override fun query(sql: String, vararg params: Json): Result<List<Json>, String> = conn.query(sql, params)
+    override fun queryOne(sql: String, vararg params: Json): Result<Json?, String> = conn.queryOne(sql, params)
+    override fun executeScript(sql: String): Result<Unit, String> = conn.executeScript(sql)
+    override fun lastInsertId(): Int = conn.lastInsertId()
+
+    /// Run `block` in a transaction: it commits when the block returns Ok, and rolls back when the
+    /// block returns Err or stops with an error (the error then comes back as Err).
+    fun <R> transaction(block: (SqlDatabase) -> Result<R, String>): Result<R, String> {
+        begin()?
+        val r = catchPanic { block(this) }
+        val crash = r.errorOrNull()
+        if (crash != null) {
+            val _ = rollback()
+            return Err(crash)
+        }
+        val inner = r!!
+        if (inner.isErr()) {
+            val _ = rollback()
+            return inner
+        }
+        val done = commit()
+        if (done.isErr()) {
+            val _ = rollback()
+            return Err(done.errorOrNull()!!)
+        }
+        return inner
+    }
+    /// Rows as objects of a @derive(Json) class (columns are matched to properties by name).
+    fun <T : JsonCodable> queryAs(sql: String, vararg params: Json): Result<List<T>, String> {
+        val rows = conn.query(sql, params)?
+        val out = mutableListOf<T>()
+        for (row in rows) out.add(Json.decode<T>(row)?)
+        return Ok(out)
+    }
+    fun <T : JsonCodable> queryOneAs(sql: String, vararg params: Json): Result<T?, String> {
+        val row = conn.queryOne(sql, params)?
+        if (row == null) return Ok(null)
+        return Ok(Json.decode<T>(row)?)
+    }
+    override fun begin(): Result<Unit, String> = conn.begin()
+    override fun commit(): Result<Unit, String> = conn.commit()
+    override fun rollback(): Result<Unit, String> = conn.rollback()
+    /// "postgres", "mysql", "sqlserver", "sqlite" or "odbc".
+    fun kind(): String = conn.kind()
+    fun close() = conn.close()
+    fun connection(): SqlConnection = conn
+}
+
+@native("NDbPool")
+class DbPoolHandle {
+    fun acquire(): Result<SqlConnection, String>
+    fun release(c: SqlConnection)
+    fun discard(c: SqlConnection)
+    fun size(): Int
+    fun idle(): Int
+    fun close()
+    companion {
+        fun open(url: String, size: Int): Result<DbPoolHandle, String>
+    }
+}
+
+/// Connections to one database, shared by threads. Make one with Db.pool(url, size).
+shared class DbPool(private val h: DbPoolHandle) {
+    /// Lend a connection to `block`, then take it back (a block that stops with an error, or a
+    /// connection the server dropped, closes the connection instead).
+    fun <R> use(block: (SqlDatabase) -> Result<R, String>): Result<R, String> {
+        val c = h.acquire()?
+        val r = catchPanic { block(SqlDatabase(c)) }
+        val crash = r.errorOrNull()
+        if (crash != null) {
+            h.discard(c)
+            return Err(crash)
+        }
+        h.release(c)
+        return r!!
+    }
+    fun size(): Int = h.size()
+    fun idle(): Int = h.idle()
+    fun close() = h.close()
+}
+
+object Db {
+    /// Open a database by URL:
+    ///   postgres://user:password@host:5432/database   mysql://...:3306/...   mariadb://...
+    ///   sqlserver://user:password@host:1433/database  sqlite:path/to/file.db  sqlite::memory:
+    ///   odbc:Driver={...};Server=...;   (any database with an ODBC driver)
+    /// Options after ?: sslmode=disable|prefer|require|verify-full, sslrootcert=ca.pem,
+    /// connectTimeout=seconds, timeout=seconds (SQL Server also: trustServerCertificate=true).
+    fun connect(url: String): Result<SqlDatabase, String> {
+        val c = SqlConnection.connect(url)?
+        return Ok(SqlDatabase(c))
+    }
+    /// A pool of up to `size` connections, for programs with many threads.
+    fun pool(url: String, size: Int = 10): Result<DbPool, String> {
+        val h = DbPoolHandle.open(url, size)?
+        return Ok(DbPool(h))
+    }
+}
+
+// ---------------------------------------------------------------- Redis
+
+@native("NRedis")
+class RedisConnection {
+    fun get(key: String): Result<String?, String>
+    fun set(key: String, value: String, ttl: Duration?): Result<Unit, String>
+    fun delete(keys: List<String>): Result<Int, String>
+    fun exists(key: String): Result<Bool, String>
+    fun increment(key: String, by: Int): Result<Int, String>
+    fun expire(key: String, ttl: Duration): Result<Bool, String>
+    fun hashGet(key: String, field: String): Result<String?, String>
+    fun hashSet(key: String, field: String, value: String): Result<Unit, String>
+    fun hashGetAll(key: String): Result<Map<String, String>, String>
+    fun listPush(key: String, value: String): Result<Int, String>
+    fun listPop(key: String): Result<String?, String>
+    fun publish(channel: String, message: String): Result<Int, String>
+    fun command(args: List<String>): Result<Json, String>
+    fun close()
+    companion {
+        fun connect(url: String): Result<RedisConnection, String>
+    }
+}
+
+/// A Redis connection, safe to share between threads. Redis.connect("redis://:password@host:6379/0"),
+/// or rediss://... for TLS.
+shared class Redis(private val c: RedisConnection) {
+    fun get(key: String): Result<String?, String> = c.get(key)
+    /// With a ttl, the key disappears after that long (e.g. 30.sec).
+    fun set(key: String, value: String, ttl: Duration? = null): Result<Unit, String> = c.set(key, value, ttl)
+    /// How many of the keys existed.
+    fun delete(vararg keys: String): Result<Int, String> = c.delete(keys)
+    fun exists(key: String): Result<Bool, String> = c.exists(key)
+    /// The new value.
+    fun increment(key: String, by: Int = 1): Result<Int, String> = c.increment(key, by)
+    fun expire(key: String, ttl: Duration): Result<Bool, String> = c.expire(key, ttl)
+    fun hashGet(key: String, field: String): Result<String?, String> = c.hashGet(key, field)
+    fun hashSet(key: String, field: String, value: String): Result<Unit, String> = c.hashSet(key, field, value)
+    fun hashGetAll(key: String): Result<Map<String, String>, String> = c.hashGetAll(key)
+    /// Add at the end; the list's new length.
+    fun listPush(key: String, value: String): Result<Int, String> = c.listPush(key, value)
+    /// Take from the front.
+    fun listPop(key: String): Result<String?, String> = c.listPop(key)
+    /// How many subscribers got it.
+    fun publish(channel: String, message: String): Result<Int, String> = c.publish(channel, message)
+    /// Any Redis command, e.g. command("ZADD", "board", "10", "ana"); the reply as Json.
+    fun command(vararg args: String): Result<Json, String> = c.command(args)
+    fun close() = c.close()
+    companion {
+        fun connect(url: String): Result<Redis, String> {
+            val c = RedisConnection.connect(url)?
+            return Ok(Redis(c))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- MongoDB
+
+@native("NMongo")
+class MongoConnection {
+    fun collection(db: String, name: String): MongoCollectionHandle
+    fun runCommand(db: String, cmd: Json): Result<Json, String>
+    fun close()
+    companion {
+        fun connect(url: String): Result<MongoConnection, String>
+    }
+}
+
+@native("NMongoCollection")
+class MongoCollectionHandle {
+    fun insertOne(doc: Json): Result<Json, String>
+    fun insertMany(docs: List<Json>): Result<Int, String>
+    fun find(filter: Json, limit: Int): Result<List<Json>, String>
+    fun findOne(filter: Json): Result<Json?, String>
+    fun updateOne(filter: Json, update: Json): Result<Int, String>
+    fun updateMany(filter: Json, update: Json): Result<Int, String>
+    fun deleteOne(filter: Json): Result<Int, String>
+    fun deleteMany(filter: Json): Result<Int, String>
+    fun count(filter: Json): Result<Int, String>
+    fun drop(): Result<Unit, String>
+}
+
+/// A MongoDB connection, safe to share between threads:
+/// Mongo.connect("mongodb://user:password@host:27017/?authSource=admin") (add &tls=true for TLS).
+shared class Mongo(private val c: MongoConnection) {
+    fun collection(db: String, name: String): MongoCollection = MongoCollection(c.collection(db, name))
+    /// Any command, e.g. command("admin", Json.parse("""{"ping": 1}""")!!); the reply as Json.
+    fun command(db: String, cmd: Json): Result<Json, String> = c.runCommand(db, cmd)
+    fun close() = c.close()
+    companion {
+        fun connect(url: String): Result<Mongo, String> {
+            val c = MongoConnection.connect(url)?
+            return Ok(Mongo(c))
+        }
+    }
+}
+
+/// One collection. Filters and updates are MongoDB's usual documents, as Json:
+/// find(Json.parse("""{"age": {"$gt": 30}}""")!!), updateOne(filter, Json.parse("""{"$set": {"ok": true}}""")!!).
+shared class MongoCollection(private val c: MongoCollectionHandle) {
+    /// Adds an `_id` when the document has none; returns the `_id`.
+    fun insertOne(doc: Json): Result<Json, String> = c.insertOne(doc)
+    fun insertMany(docs: List<Json>): Result<Int, String> = c.insertMany(docs)
+    /// Every match, or the first `limit`.
+    fun find(filter: Json = Json.parse("{}")!!, limit: Int = 0): Result<List<Json>, String> = c.find(filter, limit)
+    fun findOne(filter: Json): Result<Json?, String> = c.findOne(filter)
+    /// How many documents matched.
+    fun updateOne(filter: Json, update: Json): Result<Int, String> = c.updateOne(filter, update)
+    fun updateMany(filter: Json, update: Json): Result<Int, String> = c.updateMany(filter, update)
+    fun deleteOne(filter: Json): Result<Int, String> = c.deleteOne(filter)
+    fun deleteMany(filter: Json): Result<Int, String> = c.deleteMany(filter)
+    fun count(filter: Json = Json.parse("{}")!!): Result<Int, String> = c.count(filter)
+    fun drop(): Result<Unit, String> = c.drop()
 }

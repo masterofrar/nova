@@ -1,0 +1,3 @@
+// expect: 'count' takes 1 type argument, but 2 were given
+fun <T> count(xs: List<T>): Int = xs.size
+fun main() { println(count<Int, Int>([1])) }

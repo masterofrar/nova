@@ -52,10 +52,20 @@ pub use arena::*;
 pub use flow::*;
 pub use delegate::*;
 pub use platform::*;
-#[cfg(feature = "sqlite")]
+pub mod dynlib;
 pub mod stdsqlite;
-#[cfg(feature = "sqlite")]
 pub use stdsqlite::*;
+pub mod stdsql;
+pub use stdsql::{NSqlConn, NDbPool};
+pub mod stdpg;
+pub mod stdmysql;
+pub mod stdtds;
+pub mod codepages;
+pub mod stdodbc;
+pub mod stdredis;
+pub use stdredis::NRedis;
+pub mod stdmongo;
+pub use stdmongo::{NMongo, NMongoCollection};
 
 // ---------------------------------------------------------------- Str
 

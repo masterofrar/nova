@@ -1,0 +1,67 @@
+// MariaDB (the MySQL driver): run by tests/run_tests.py when NOVA_TEST_MYSQL is a URL (CI starts a mariadb:11 container)
+@derive(Json)
+data class Row(val id: Int, val name: String, val ok: Bool)
+
+fun withUser(url: String, user: String, password: String): String {
+    val at = url.indexOf("@")
+    return "mysql://" + user + ":" + password + url.substring(at)
+}
+
+fun main() {
+    val url = Os.env("NOVA_TEST_" + "MARIADB")!!
+    val db = Db.connect(url)!!
+    println("kind: ${db.kind()}")
+    db.executeScript("""
+        drop table if exists nova_t;
+        create table nova_t (id int auto_increment primary key, small int, big bigint unsigned, huge decimal(30,0), f double,
+                             ok bool, name text, at datetime(3), raw blob, doc json, maybe varchar(10))
+    """)!!
+    val n = db.execute("insert into nova_t (small, big, huge, f, ok, name, at, raw, doc, maybe) values (?, ?, ?, ?, ?, ?, ?, unhex(?), ?, ?)",
+        Json.of(7), Json.of("18446744073709551615"), Json.of("12345678901234567890123"), Json.of(1.5), Json.of(true),
+        Json.of("سلام 👋 'quoted' ?"), Json.of("2024-05-06 07:08:09.5"), Json.of("0102ff"), Json.of("""{"a": [1, 2]}"""), Json.ofNull())!!
+    println("inserted $n, id ${db.lastInsertId()}")
+    println(db.queryOne("select small, big, huge, f, ok, name, at, raw, doc, maybe from nova_t")!!)
+    println("question mark kept: " + db.queryOne("select '?' as q, ? as p", Json.of("x"))!!.toString())
+    val tx = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("gone"), Json.of(false))?
+        if (t.queryOne("select count(*) as c from nova_t")?!!.get("c")!!.asInt()!! > 10) Ok(0) else Err("undo")
+    }
+    println("transaction: ${tx.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    println(db.queryAs<Row>("select id, name, ok from nova_t order by id")!!)
+    db.execute("insert into nova_t (name, ok) values (?, ?), (?, ?)", Json.of("b"), Json.of(true), Json.of("c"), Json.of(false))!!
+    println("updated ${db.execute("update nova_t set ok = ? where ok = ?", Json.of(true), Json.of(false))!!}")
+    println("deleted ${db.execute("delete from nova_t where name in (?, ?)", Json.of("b"), Json.of("c"))!!}")
+    println(db.query("selec 1").errorOrNull()!!.contains("(1064)"))
+    println(db.execute("select ?", Json.of(1), Json.of(2)).errorOrNull())
+    println("still works: ${db.queryOne("select 1 + 1 as two")!!}")
+    println("wrong password: ${Db.connect(withUser(url, "root", "not-the-password")).errorOrNull()!!.contains("(1045)")}")
+    val tls = Db.connect(url + "?sslmode=require")!!
+    println("tls: ${tls.queryOne("show session status like 'Ssl_cipher'")!!!!.get("Value")!!.asString()!! != ""}")
+    // a user that never logged in: without TLS, caching_sha2_password needs the RSA exchange
+    db.executeScript("drop user if exists nova_rsa; create user nova_rsa identified by 'pw-rsa'; grant all on nova.* to nova_rsa")!!
+    val refused = Db.connect(withUser(url, "nova_rsa", "pw-rsa") + "?sslmode=disable")
+    println("login without TLS: ${refused.isOk() || refused.errorOrNull()!!.contains("allowPublicKeyRetrieval")}")
+    val rsa = Db.connect(withUser(url, "nova_rsa", "pw-rsa") + "?sslmode=disable&allowPublicKeyRetrieval=true")
+    println("login without TLS, key retrieval allowed: ${rsa.isOk()} ${rsa.errorOrNull() ?: ""}")
+    val outer = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("outer"), Json.of(true))?
+        val inner = t.transaction { u -> u.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("inner"), Json.of(true)) }
+        println("inner: $inner")
+        Err("outer undo")
+    }
+    println("nested: ${outer.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val one = Db.pool(url, 1)!!
+    val stuck = one.use { d ->
+        d.begin()?
+        d.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("left open"), Json.of(true))?
+        Ok(0)
+    }
+    one.use { d -> d.execute("update nova_t set small = 1") }!!
+    println("pool after a block left a transaction open: ${stuck.isOk()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val pool = Db.pool(url, 3)!!
+    val cid = pool.use { d -> d.queryOne("select connection_id() as id") }!!!!.get("id")!!
+    db.executeScript("kill " + cid.toString())!!
+    val after = pool.use { d -> d.queryOne("select connection_id() as id") }!!!!.get("id")!!
+    println("pool replaced a dropped connection: ${after != cid}")
+    db.executeScript("drop table nova_t; drop user nova_rsa")!!
+}

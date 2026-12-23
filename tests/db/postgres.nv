@@ -1,0 +1,73 @@
+// PostgreSQL: run by tests/run_tests.py when NOVA_TEST_POSTGRES is a URL (or a local server can start)
+@derive(Json)
+data class Row(val id: Int, val name: String, val ok: Bool)
+
+fun wrongPassword(url: String): String {
+    val at = url.indexOf("@")
+    val colon = url.substring(0, at).lastIndexOf(":")
+    return url.substring(0, colon + 1) + "not-the-password" + url.substring(at)
+}
+
+fun main() {
+    val url = Os.env("NOVA_TEST_POSTGRES")!!
+    val db = Db.connect(url)!!
+    println("kind: ${db.kind()}")
+    db.executeScript("""
+        drop table if exists nova_t;
+        create table nova_t (id serial primary key, small int, big bigint, huge numeric(30,0), f float8, ok bool,
+                             name text, at timestamptz, raw bytea, doc jsonb, maybe text)
+    """)!!
+    val n = db.execute("insert into nova_t (small, big, huge, f, ok, name, at, raw, doc, maybe) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        Json.of(7), Json.of(9007199254740993), Json.of("12345678901234567890123"), Json.of(1.5), Json.of(true),
+        Json.of("سلام 👋 'quoted' ?"), Json.of("2024-05-06T07:08:09Z"), Json.of("\\x0102ff"), Json.parse("""{"a": [1, 2]}""")!!,
+        Json.ofNull())!!
+    println("inserted $n, id ${db.lastInsertId()}")
+    val row = db.queryOne("select small, big, huge, f, ok, name, at at time zone 'UTC' as at_utc, raw, doc, maybe from nova_t")!!!!
+    println(row)
+    println("question mark kept: " + db.queryOne("select '?' as q, ? as p", Json.of("x"))!!!!.toString())
+    val tx = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("gone"), Json.of(false))?
+        if (t.queryOne("select count(*) as c from nova_t")?!!.get("c")!!.asInt()!! > 10) Ok(0) else Err("undo")
+    }
+    println("transaction: ${tx.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    println(db.queryAs<Row>("select id, name, ok from nova_t order by id")!!)
+    db.execute("insert into nova_t (name, ok) values (?, ?), (?, ?)", Json.of("b"), Json.of(true), Json.of("c"), Json.of(false))!!
+    println("updated ${db.execute("update nova_t set ok = ? where ok = ?", Json.of(true), Json.of(false))!!}")
+    println("deleted ${db.execute("delete from nova_t where name in (?, ?)", Json.of("b"), Json.of("c"))!!}")
+    println(db.query("selec 1").errorOrNull()!!.startsWith("postgres: syntax error"))
+    println(db.execute("select ?", Json.of(1), Json.of(2)).errorOrNull())
+    println("still works: ${db.queryOne("select 1 + 1 as two")!!}")
+    val bad = Db.connect(wrongPassword(url))
+    println("wrong password: ${bad.errorOrNull()!!.contains("password authentication failed")}")
+    val tls = Db.connect(url + "?sslmode=require")!!
+    println("tls: " + tls.queryOne("select ssl from pg_stat_ssl where pid = pg_backend_pid()")!!.toString())
+    println("no tls: " + Db.connect(url + "?sslmode=disable")!!.queryOne("select ssl from pg_stat_ssl where pid = pg_backend_pid()")!!.toString())
+
+    // a statement that failed inside the block aborts the transaction: COMMIT must not report success
+    val aborted = db.transaction { t ->
+        val _ = t.execute("insert into nova_t (small) values (?)", Json.of("not a number"))
+        Ok("saved")
+    }
+    println("commit after a failed statement: ${aborted.errorOrNull()!!.contains("rolled back")}")
+    val outer = db.transaction { t ->
+        t.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("outer"), Json.of(true))?
+        val inner = t.transaction { u -> u.execute("insert into nova_t (name, ok) values (?, ?)", Json.of("inner"), Json.of(true)) }
+        println("inner: $inner")
+        Err("outer undo")
+    }
+    println("nested: ${outer.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val one = Db.pool(url, 1)!!
+    val stuck = one.use { d ->
+        d.begin()?
+        val _ = d.execute("selec 1")
+        Ok(0)
+    }
+    println("pool after an aborted transaction: ${stuck.isOk()} ${one.use { d -> d.queryOne("select 1 as one") }}")
+    println("plain path: ${Db.connect(Fs.tempDir() + "/nova-plain.db")!!.kind()}")
+    val pool = Db.pool(url, 3)!!
+    val pid = pool.use { d -> d.queryOne("select pg_backend_pid() as pid") }!!!!.get("pid")!!
+    db.queryOne("select pg_terminate_backend(?::int) as gone", pid)!!
+    val after = pool.use { d -> d.queryOne("select pg_backend_pid() as pid") }!!!!.get("pid")!!
+    println("pool replaced a dropped connection: ${after != pid}")
+    db.executeScript("drop table nova_t")!!
+}

@@ -138,6 +138,49 @@ jobs:
           name: hello-windows-arm64
           path: hello-windows-arm64.exe
 
+  # ---------------------------------------------------------------- databases (real servers in containers)
+  databases:
+    name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
+    runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: nova, MYSQL_DATABASE: nova }
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pnova" --health-interval 3s --health-retries 40
+      mariadb:
+        image: mariadb:11
+        env: { MARIADB_ROOT_PASSWORD: nova, MARIADB_DATABASE: nova }
+        ports: ["3307:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 3s --health-retries 40
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: Nova-Test-1x }
+        ports: ["1433:1433"]
+        options: --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Nova-Test-1x -i /dev/null" --health-interval 3s --health-retries 60
+      mongo:
+        image: mongo:7
+        env: { MONGO_INITDB_ROOT_USERNAME: nova, MONGO_INITDB_ROOT_PASSWORD: nova }
+        ports: ["27017:27017"]
+        options: --health-cmd "mongosh --quiet --eval 1" --health-interval 3s --health-retries 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: PostgreSQL and Redis (tests/db_servers.py starts throwaway servers from these, with TLS); unixODBC with the SQLite driver
+        run: sudo apt-get update && sudo apt-get install -y postgresql redis-server unixodbc odbcinst libsqliteodbc
+      - name: Database tests against the servers
+        run: python tests/run_tests.py db/
+        env:
+          NOVA_DB_REQUIRE: "1"
+          NOVA_TEST_MYSQL: mysql://root:nova@127.0.0.1:3306/nova
+          NOVA_TEST_MARIADB: mariadb://root:nova@127.0.0.1:3307/nova
+          NOVA_TEST_SQLSERVER: sqlserver://sa:Nova-Test-1x@localhost:1433/master?trustServerCertificate=true
+          NOVA_TEST_MONGO: mongodb://nova:nova@localhost:27017/?authSource=admin
+          NOVA_TEST_ODBC: odbc:Driver=SQLite3;Database=/tmp/nova-odbc.db
+
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
     name: macos-universal (lipo)

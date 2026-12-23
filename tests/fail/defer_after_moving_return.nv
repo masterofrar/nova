@@ -1,0 +1,13 @@
+// expect: 'xs' was moved and can't be used again
+fun consume(xs: List<Int>) = println(xs.size)
+fun f(c: Bool) {
+    val xs = [1, 2, 3]
+    defer { println(xs) }
+    if (c) {
+        consume(xs)
+        return
+    }
+    println("kept")
+}
+
+fun main() { f(true) }
