@@ -952,3 +952,50 @@ pub fn show_object(id: usize, name: &str, body: impl FnOnce() -> String) -> Stri
     let _p = Pop;
     body()
 }
+
+/// A limit for tests whose threads wait for each other: one that hangs fails, and says what hung,
+/// instead of holding up everything after it.
+#[cfg(test)]
+pub(crate) mod limited {
+    use super::*;
+    use std::thread::JoinHandle;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The named parts of a test that are running.
+    #[derive(Clone, Default)]
+    pub(crate) struct Parts(Arc<Mutex<Vec<String>>>);
+    struct Running(Parts, String);
+    impl Drop for Running {
+        fn drop(&mut self) { let mut parts = lock(&self.0.0); if let Some(i) = parts.iter().position(|p| *p == self.1) { parts.remove(i); } }
+    }
+    impl Parts {
+        pub(crate) fn spawn<T: Send + 'static>(&self, name: &str, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+            lock(&self.0).push(name.to_string());
+            let running = Running(self.clone(), name.to_string());
+            std::thread::spawn(move || { let _running = running; f() })
+        }
+    }
+
+    pub(crate) fn limited(test: impl FnOnce(&Parts) + Send + 'static) {
+        let parts = Parts::default();
+        let (inner, (done, ended)) = (parts.clone(), std::sync::mpsc::channel());
+        let thread = std::thread::spawn(move || { let _done = done; test(&inner) });
+        match ended.recv_timeout(LIMIT) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => if let Err(e) = thread.join() { resume_unwind(e) },
+            _ => panic!("the test hangs: it hasn't ended after {LIMIT:?}, nor have its threads {:?}", lock(&parts.0)),
+        }
+    }
+
+    /// Waits for a future on this thread.
+    pub(crate) fn wait<T>(f: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { return v; }
+            std::thread::park();
+        }
+    }
+}

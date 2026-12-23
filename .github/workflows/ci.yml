@@ -42,7 +42,7 @@ jobs:
       - name: Probe (temporary)
         timeout-minutes: 12
         working-directory: runtime
-        run: cargo test --release --lib probe_ -- --nocapture --test-threads=1
+        run: cargo test --release --lib
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:

@@ -1481,3 +1481,42 @@ impl NWebSocket {
         if let Some(f) = self.0.on_close.lock().unwrap().take() { f(); }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conc::limited::{limited, wait};
+    use std::time::{Duration, Instant};
+
+    /// As for TLS (stdtls.rs): closing this side ends the waits on it, though the other side stays.
+    #[test] fn close_ends_every_wait_over_tcp() {
+        limited(|parts| {
+            type Wait = fn(&NTcpConnection) -> bool;                    // -> did it get anything through?
+            let waits: [(&str, bool, Wait); 4] = [
+                ("a read", false, |c| !c.read(10).is_empty()),
+                ("an async read", false, |c| !wait(c.read_async(10)).is_empty()),
+                ("an async line", false, |c| wait(c.readLine_async()).is_some()),
+                ("an async write", true, |c| wait(c.writeBytes_async(&vec![1; 10])).is_ok()),
+            ];
+            for (name, full, f) in waits {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let c = NTcpConnection::connect(s("127.0.0.1"), l.local_addr().unwrap().port() as i64, None).ok().unwrap();
+                let _other = l.accept().unwrap();
+                if full {
+                    let w = c.0.writer.lock().unwrap();
+                    w.set_nonblocking(true).unwrap();
+                    for _ in 0..3 { while (&*w).write(&[1; 16384]).is_ok() {} std::thread::sleep(Duration::from_millis(100)); }
+                    w.set_nonblocking(false).unwrap();
+                }
+                let c2 = c.clone();
+                let waiting = parts.spawn(name, move || (f(&c2), Instant::now()));
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!waiting.is_finished(), "{name}");
+                let start = Instant::now();
+                c.close();
+                let (through, end) = waiting.join().unwrap();
+                assert!(!through && end - start < Duration::from_secs(1), "{name}: {through}, {:?}", end - start);
+            }
+        });
+    }
+}

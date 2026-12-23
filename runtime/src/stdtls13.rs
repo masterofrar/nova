@@ -809,7 +809,8 @@ mod tests {
 
     /// New keys that arrive while a write waits: the answer goes out behind that write's data, which
     /// is sent once.
-    #[test] fn new_keys_during_a_write() {
+    #[test] fn new_keys_during_a_write() { crate::conc::limited::limited(|_| new_keys_during_a_write_on()) }
+    fn new_keys_during_a_write_on() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (mut peer, _) = l.accept().unwrap();

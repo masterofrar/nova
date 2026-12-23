@@ -1625,10 +1625,9 @@ pub mod apple {
 #[cfg(all(test, not(feature = "jvm")))]
 mod tests {
     use super::*;
+    use crate::conc::limited::{limited, wait, Parts};
     use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
+    use std::task::Context;
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -1658,28 +1657,17 @@ mod tests {
         counts
     }
 
-    fn wait<T>(f: impl Future<Output = T>) -> T {
-        struct Unpark(std::thread::Thread);
-        impl std::task::Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut f = pin!(f);
-        loop {
-            if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { return v; }
-            std::thread::park();
-        }
-    }
-
     const BIG: usize = 12_000_000;
     /// (Windows Server's SChannel may speak only TLS 1.2, which Nova's own doesn't.)
     const OWN: &[bool] = if cfg!(windows) { &[false] } else { &[false, true] };
 
-    #[test] fn writers_take_turns() { for own in OWN { writers_take_turns_on(*own) } }
-    fn writers_take_turns_on(own: bool) {
+    #[test] fn writers_take_turns() { for own in OWN { limited(move |parts| writers_take_turns_on(*own, parts)) } }
+    fn writers_take_turns_on(own: bool, parts: &Parts) {
         let (c, s) = pair(own);
         s.set_timeout(Some(20 * SECOND));
         let writers = [(b'a', false), (b'b', false), (b'c', true), (b'd', true)].map(|(byte, later)| {
             let c = c.clone();
-            std::thread::spawn(move || {
+            parts.spawn(&format!("writer {}", byte as char), move || {
                 let data = vec![byte; BIG];
                 if later { wait(c.write_async(&data)) } else { c.write_all_bytes(&data) }
             })
@@ -1692,8 +1680,8 @@ mod tests {
         for w in writers { w.join().unwrap().unwrap(); }
     }
 
-    #[test] fn nothing_is_sent_after_half_a_write() { for own in OWN { nothing_is_sent_after_half_a_write_on(*own) } }
-    fn nothing_is_sent_after_half_a_write_on(own: bool) {
+    #[test] fn nothing_is_sent_after_half_a_write() { for own in OWN { limited(move |parts| nothing_is_sent_after_half_a_write_on(*own, parts)) } }
+    fn nothing_is_sent_after_half_a_write_on(own: bool, parts: &Parts) {
         for later in [false, true] {
             let (c, s) = pair(own);
             c.set_timeout(Some(SECOND / 5));
@@ -1720,10 +1708,10 @@ mod tests {
         assert_eq!(count(&s, 4)[b'f' as usize], 1);
     }
 
-    #[test] fn waiting_writers_give_up_by_themselves_and_close_waits_for_none() { for own in OWN { waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(*own) } }
-    fn waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(own: bool) {
+    #[test] fn waiting_writers_give_up_by_themselves_and_close_waits_for_none() { for own in OWN { limited(move |parts| waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(*own, parts)) } }
+    fn waiting_writers_give_up_by_themselves_and_close_waits_for_none_on(own: bool, parts: &Parts) {
         let (c, _s) = pair(own);
-        let stuck = { let c = c.clone(); std::thread::spawn(move || (c.write_all_bytes(&vec![1; 3 * BIG]), Instant::now())) };
+        let stuck = { let c = c.clone(); parts.spawn("the stuck writer", move || (c.write_all_bytes(&vec![1; 3 * BIG]), Instant::now())) };
         std::thread::sleep(SECOND / 5);
         c.set_timeout(Some(SECOND));                                 // for the next ones
         let start = Instant::now();
@@ -1736,7 +1724,7 @@ mod tests {
         assert!(start.elapsed() < 5 * SECOND);
         assert!(!stuck.is_finished());
         c.set_timeout(None);
-        let last = { let c = c.clone(); std::thread::spawn(move || (c.write_all_bytes(b"x"), Instant::now())) };
+        let last = { let c = c.clone(); parts.spawn("the writer waiting for its turn", move || (c.write_all_bytes(b"x"), Instant::now())) };
         std::thread::sleep(SECOND / 10);
         let start = Instant::now();
         c.close();
@@ -1748,11 +1736,11 @@ mod tests {
         assert!(c.write_all_bytes(b"x").unwrap_err().to_string().contains("closed"));
     }
 
-    #[test] fn a_write_keeps_the_timeout_it_started_with() { for own in OWN { a_write_keeps_the_timeout_it_started_with_on(*own) } }
-    fn a_write_keeps_the_timeout_it_started_with_on(own: bool) {
+    #[test] fn a_write_keeps_the_timeout_it_started_with() { for own in OWN { limited(move |parts| a_write_keeps_the_timeout_it_started_with_on(*own, parts)) } }
+    fn a_write_keeps_the_timeout_it_started_with_on(own: bool, parts: &Parts) {
         let (c, s) = pair(own);
         s.set_timeout(Some(20 * SECOND));
-        let writer = { let c = c.clone(); std::thread::spawn(move || c.write_all_bytes(&vec![1; 3 * BIG])) };
+        let writer = { let c = c.clone(); parts.spawn("the writer", move || c.write_all_bytes(&vec![1; 3 * BIG])) };
         std::thread::sleep(SECOND / 5);
         c.set_timeout(Some(SECOND / 5));                             // for a read, say, on another thread
         count(&s, BIG);                                              // the write goes on a little, then waits again
@@ -1762,13 +1750,13 @@ mod tests {
         writer.join().unwrap().unwrap();
     }
 
-    #[test] fn reading_goes_on_during_a_long_write() { for own in OWN { reading_goes_on_during_a_long_write_on(*own) } }
-    fn reading_goes_on_during_a_long_write_on(own: bool) {
+    #[test] fn reading_goes_on_during_a_long_write() { for own in OWN { limited(move |parts| reading_goes_on_during_a_long_write_on(*own, parts)) } }
+    fn reading_goes_on_during_a_long_write_on(own: bool, parts: &Parts) {
         let (c, s) = pair(own);
         for t in [&c, &s] { t.set_timeout(Some(20 * SECOND)); }
-        let writer = { let c = c.clone(); std::thread::spawn(move || c.write_all_bytes(&vec![7; BIG])) };
+        let writer = { let c = c.clone(); parts.spawn("the writer", move || c.write_all_bytes(&vec![7; BIG])) };
         // the server sends back what it gets, and gets no more until that has gone out
-        let echo = std::thread::spawn(move || {
+        let echo = parts.spawn("the echo", move || {
             let (mut left, mut buf) = (BIG, vec![0u8; 65536]);
             while left > 0 { let n = s.read_some(&mut buf).unwrap(); s.write_all_bytes(&buf[..n]).unwrap(); left -= n; }
         });
@@ -1777,88 +1765,33 @@ mod tests {
         echo.join().unwrap();
     }
 
-    // ------------------------------------------------ temporary probes
-    fn say(start: Instant, what: &str) { println!("PROBE {:6} ms  {what}", start.elapsed().as_millis()); }
 
-    #[cfg(windows)]
-    fn poll_raw(raw: usize, events: i16, ms: i32) -> (i32, i16) {
-        #[repr(C)] struct Fd { fd: usize, events: i16, revents: i16 }
-        #[link(name = "ws2_32")]
-        unsafe extern "system" { fn WSAPoll(fds: *mut Fd, n: u32, timeout: i32) -> i32; }
-        let mut f = Fd { fd: raw, events, revents: 0 };
-        let n = unsafe { WSAPoll(&mut f, 1, ms) };
-        (n, f.revents)
-    }
-    #[cfg(windows)] const POLLS: [(&str, i16); 2] = [("write", 0x10), ("read", 0x100)];
-    #[cfg(unix)]
-    fn poll_raw(raw: i32, events: i16, ms: i32) -> (i32, i16) {
-        #[repr(C)] struct Fd { fd: i32, events: i16, revents: i16 }
-        unsafe extern "C" { fn poll(fds: *mut Fd, n: usize, timeout: i32) -> i32; }
-        let mut f = Fd { fd: raw, events, revents: 0 };
-        let n = unsafe { poll(&mut f, 1, ms) };
-        (n, f.revents)
-    }
-    #[cfg(unix)] const POLLS: [(&str, i16); 2] = [("write", 0x4), ("read", 0x1)];
-
-    #[test] fn probe_1_poll_after_shutdown() {
-        use std::net::Shutdown;
-        for (what, how) in [("both", Shutdown::Both), ("write", Shutdown::Write), ("read", Shutdown::Read)] {
-            for full in [true, false] {
-                for (wants, events) in POLLS {
-                    let start = Instant::now();
-                    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-                    let _peer = l.accept().unwrap().0;
-                    c.set_nonblocking(true).unwrap();
-                    let mut sent = 0;
-                    if full {
-                        for _ in 0..3 { while let Ok(n) = (&c).write(&[1; 16384]) { sent += n; } std::thread::sleep(SECOND / 20); }
-                    }
-                    let before = poll_raw(raw_of(&c), events, 0);
-                    let c2 = c.try_clone().unwrap();
-                    let waiter = std::thread::spawn(move || { let r = poll_raw(raw_of(&c2), events, 3000); (r, Instant::now()) });
-                    std::thread::sleep(SECOND / 5);
-                    let at = Instant::now();
-                    let shut = c.shutdown(how);
-                    let (r, end) = waiter.join().unwrap();
-                    let again = poll_raw(raw_of(&c), events, 1000);
-                    let w = (&c).write(&[1; 10]).map_err(|e| (e.kind(), e.raw_os_error()));
-                    let rd = (&c).read(&mut [0; 10]).map_err(|e| (e.kind(), e.raw_os_error()));
-                    say(start, &format!("shutdown({what}) full={full} ({sent} bytes) poll({wants}): before {before:?}, waiting {r:?} {} ms after, new {again:?}, shutdown {shut:?}, write {w:?}, read {rd:?}",
-                        end.saturating_duration_since(at).as_millis()));
-                }
-            }
-        }
-    }
-
-    #[test] fn probe_2_trace() {
-        for own in OWN {
+    /// Whatever waits on a connection without a timeout ends when this side closes it, though the
+    /// other side stays and does nothing.
+    #[test] fn close_ends_every_wait() { for own in OWN { limited(move |parts| close_ends_every_wait_on(*own, parts)) } }
+    fn close_ends_every_wait_on(own: bool, parts: &Parts) {
+        type Wait = fn(&TlsStream) -> std::io::Result<usize>;
+        let waits: [(&str, bool, Wait); 4] = [
+            ("a read", false, |c| c.read_some(&mut [0; 10])),
+            ("an async read", false, |c| wait(c.read_async(&mut [0; 10]))),
+            ("a write", true, |c| c.write_all_bytes(&vec![1; 3 * BIG]).map(|_| 1)),
+            ("an async write", true, |c| wait(c.write_async(&vec![1; 3 * BIG])).map(|_| 1)),
+        ];
+        let all = waits.map(|(name, writes, f)| {
+            let (c, s) = pair(own);
+            let (c1, c2) = (c.clone(), c.clone());
+            (name, writes, f, c, s, parts.spawn(name, move || (f(&c1), Instant::now())), c2)
+        });
+        std::thread::sleep(SECOND / 2);
+        for (name, writes, f, c, _s, waiting, c2) in all {
+            assert!(!waiting.is_finished(), "{name}");
             let start = Instant::now();
-            let (c, _s) = pair(*own);
-            say(start, &format!("own={own} connected"));
-            let c1 = c.clone();
-            std::thread::spawn(move || { let r = c1.write_all_bytes(&vec![1; 3 * BIG]); say(start, &format!("stuck writer ended: {r:?}")); });
-            std::thread::sleep(SECOND / 2);
-            let c2 = c.clone();
-            std::thread::spawn(move || { let r = c2.write_all_bytes(b"x"); say(start, &format!("waiting writer ended: {r:?}")); });
-            let c3 = c.clone();
-            std::thread::spawn(move || { let r = c3.read_some(&mut [0; 10]); say(start, &format!("reader ended: {r:?}")); });
-            std::thread::sleep(SECOND / 2);
-            let c4 = c.clone();
-            std::thread::spawn(move || {
-                say(start, "closing: the turn");
-                c4.turns.change(|s| s.ended = Some(CLOSED));
-                let mut e = c4.engine.lock().unwrap();
-                say(start, "closing: has the engine");
-                e.close();
-                drop(e);
-                say(start, "closing: the engine is closed");
-                let r = c4.sock.shutdown(std::net::Shutdown::Both);
-                say(start, &format!("closing: shutdown {r:?}"));
-            });
-            for _ in 0..4 {
-                std::thread::sleep(SECOND);
-                say(start, &format!("poll write {:?}, read {:?}, engine free: {}", poll_raw(c.raw, POLLS[0].1, 0), poll_raw(c.raw, POLLS[1].1, 0), c.engine.try_lock().is_ok()));
+            c.close();
+            let (result, end) = waiting.join().unwrap();
+            assert!(end - start < SECOND, "{name} ended after {:?}", end - start);
+            // one that begins after the close ends too
+            for result in [result, parts.spawn(&format!("{name} after the close"), move || f(&c2)).join().unwrap()] {
+                assert!(if writes { result.is_err() } else { result.is_err() || matches!(result, Ok(0)) }, "{name}: {result:?}");
             }
         }
     }
