@@ -60,6 +60,21 @@ pub struct ClientOptions {
     pub max_tls12: bool,                 // TLS 1.2 at most (SQL Server's TLS inside TDS 7.4)
 }
 
+/// Everything in the options that decides which servers are accepted. A connection or a session
+/// that is kept for later is only for connections with an equal key: it was checked by these
+/// rules and no others. (A new option that changes what is trusted belongs here too.)
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TrustKey { roots: Vec<String>, only_these_roots: bool, insecure: bool, server_name: Option<String> }
+
+impl ClientOptions {
+    pub fn trust_key(&self) -> TrustKey {
+        let mut roots = self.roots_pem.clone();           // `Http.trust` may be called with the same one again
+        roots.sort();
+        roots.dedup();
+        TrustKey { roots, only_these_roots: self.only_these_roots, insecure: self.insecure, server_name: self.server_name.clone() }
+    }
+}
+
 /// A server's certificate chain and private key.
 #[derive(Clone)]
 pub enum ServerCert {

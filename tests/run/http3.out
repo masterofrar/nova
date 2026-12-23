@@ -1,4 +1,7 @@
 untrusted refused: true
+unchecked: true
+checked again: true
+on a new connection: true
 HTTP/3 200 hi 3
 HTTP/3 200 200000
 new connection: HTTP/3 200 hi 4

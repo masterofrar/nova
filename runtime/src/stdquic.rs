@@ -7,7 +7,7 @@
 //! connection migration, and sending key updates (a peer's key update is followed).
 
 use crate::stdcrypto::{chacha20_xor, chacha_open, chacha_seal, ct_eq, gcm_open, gcm_seal, random_bytes, Aes};
-use crate::stdtls::ClientOptions;
+use crate::stdtls::{ClientOptions, TrustKey};
 use crate::stdtls13::{client_hello, ext, handshake, order, parse_server_hello, put16, put24, u16be, u24be, Share, Suite};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -247,13 +247,17 @@ enum TlsEvent { Send(Level, Vec<u8>), Keys(Level, Suite, Vec<u8>, Vec<u8>), Earl
 #[derive(Clone)]
 struct Resume { ticket: Vec<u8>, psk: Vec<u8>, suite: Suite, issued: Instant, lifetime: u32, age_add: u32, alpn: String, early: bool, params: Params }
 
-fn tickets() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<Resume>>> {
-    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<Resume>>>> = std::sync::OnceLock::new();
+/// Which connections a ticket is for: the server, and the rules by which it was checked.
+type TicketKey = (String, TrustKey);
+type Tickets = std::sync::Mutex<std::collections::HashMap<TicketKey, Vec<Resume>>>;
+
+fn tickets() -> &'static Tickets {
+    static T: std::sync::OnceLock<Tickets> = std::sync::OnceLock::new();
     T.get_or_init(Default::default)
 }
 
 /// A fresh ticket for this server (each ticket is used once).
-fn take_ticket(key: &str, alpn: &[String]) -> Option<Resume> {
+fn take_ticket(key: &TicketKey, alpn: &[String]) -> Option<Resume> {
     let mut t = tickets().lock().unwrap();
     let list = t.get_mut(key)?;
     list.retain(|r| r.issued.elapsed() < Duration::from_secs(r.lifetime.min(7 * 86400) as u64));
@@ -331,7 +335,7 @@ struct TlsClient {
     name: String, opts: ClientOptions, verify: crate::stdtls13::Verifier, share: Share, ch: Vec<u8>, params: Vec<u8>,
     transcript: Vec<u8>, suite: Option<Suite>, hs_secret: Vec<u8>, c_hs: Vec<u8>, s_hs: Vec<u8>,
     order: order::Order, alpn: Option<String>, peer_params: Option<Params>, bufs: [MsgBuf; 3],
-    resume: Option<Resume>, cache_key: Option<String>, early_secret: Vec<u8>, psk_accepted: bool, early_accepted: bool, res_master: Vec<u8>,
+    resume: Option<Resume>, cache_key: Option<TicketKey>, early_secret: Vec<u8>, psk_accepted: bool, early_accepted: bool, res_master: Vec<u8>,
 }
 
 impl TlsClient {
@@ -339,7 +343,9 @@ impl TlsClient {
     fn new(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, params: Vec<u8>, cache_key: Option<String>)
            -> (TlsClient, Vec<u8>, Option<(Suite, Vec<u8>, Params)>) {
         let share = Share::new(0x001d);
-        let resume = cache_key.as_deref().and_then(|k| take_ticket(k, &opts.alpn));
+        // a resumed connection shows no certificate, so an unchecked one must never leave a ticket
+        let cache_key = cache_key.filter(|_| !opts.insecure).map(|server| (server, opts.trust_key()));
+        let resume = cache_key.as_ref().and_then(|k| take_ticket(k, &opts.alpn));
         let (ch, early_secret, early) = TlsClient::hello(name, &opts.alpn, &share, &params, resume.as_ref());
         let c = TlsClient { name: name.to_string(), opts, verify, share, ch: ch.clone(), params, transcript: ch.clone(), suite: None,
                             hs_secret: vec![], c_hs: vec![], s_hs: vec![], order: order::Order::new(), alpn: None, peer_params: None,
@@ -946,8 +952,9 @@ impl Conn {
     }
 
     /// A client connection to `name`, speaking `opts.alpn`. With a `cache_key` (host and port),
-    /// session tickets from this server are kept, and the next connection resumes with one:
-    /// no certificate exchange, and requests can go out at once (0-RTT).
+    /// session tickets from this server are kept, and the next connection with the same trust
+    /// options resumes with one: no certificate exchange, and requests can go out at once (0-RTT).
+    /// Connections that don't check the certificate leave and use none.
     pub fn client(name: &str, opts: ClientOptions, verify: crate::stdtls13::Verifier, cache_key: Option<String>) -> Conn {
         let dcid = random_bytes(CID_LEN);
         let scid = random_bytes(CID_LEN);
@@ -2226,7 +2233,7 @@ mod tests {
         let key = ticket.then(|| format!("order:{}", u64::from_be_bytes(random_bytes(8).try_into().unwrap())));
         let psk = [7u8; 32];
         if let Some(k) = &key {
-            tickets().lock().unwrap().entry(k.clone()).or_default().push(Resume {
+            tickets().lock().unwrap().entry((k.clone(), opts.trust_key())).or_default().push(Resume {
                 ticket: vec![1; 40], psk: psk.to_vec(), suite: Suite::Aes128, issued: Instant::now(), lifetime: 3600, age_add: 0,
                 alpn: "h3".into(), early: false, params: Params::ours(b"12345678") });
         }

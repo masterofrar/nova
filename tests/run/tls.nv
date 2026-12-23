@@ -101,6 +101,16 @@ fun main() {
     println(refused.errorOrNull()!!.contains("certificate"))
     val _ = s2.join()
 
+    // refused also right after an unchecked connection to it, which could have left a session
+    for (check in listOf(false, true, true)) {
+        val l = TlsListener.bind("127.0.0.1", 0, cert)!!
+        val s = spawn { l.accept() }
+        val options = if (check) TlsOptions.create() else TlsOptions.create().acceptInvalidCertificates()
+        val c = TlsConnection.connect("localhost", l.localPort, options)
+        println("check: $check, connected: ${c.isOk()}")
+        val _ = s.join()
+    }
+
     // the wrong name is refused too, even when the certificate itself is trusted
     val l3 = TlsListener.bind("127.0.0.1", 0, cert)!!
     val s3 = spawn { l3.accept() }
@@ -115,6 +125,13 @@ fun main() {
     web.get("/big") { req -> HttpResponse.text("x".repeat(5000)) }
     web.setCompression(true)
     val wport = web.startTls(0, pfx)!!
+    for (http2 in listOf(false, true)) {
+        Http.setHttp2(http2)
+        Http.acceptInvalidCertificates(true)
+        println("unchecked: ${Http.get("https://localhost:$wport/hello/nova").isOk()}")
+        Http.acceptInvalidCertificates(false)
+        println("checked again: ${Http.get("https://localhost:$wport/hello/nova").isErr()}")
+    }
     Http.trust(CERT)
     val r = Http.get("https://localhost:$wport/hello/nova")!!
     println("${r.status} ${r.body}")
