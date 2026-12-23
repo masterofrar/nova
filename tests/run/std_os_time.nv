@@ -11,7 +11,7 @@ fun main() {
     println(Path.normalize("a/b/../c/./d") == Path.join("a", "c", "d"))
     Fs.remove(dir)!!
     println(Fs.exists(dir))
-    println(Os.platform() == "linux" || Os.platform() == "macos" || Os.platform() == "windows")
+    println(Os.platform() == "linux" || Os.platform() == "android" || Os.platform() == "macos" || Os.platform() == "windows")
     Os.setEnv("NOVA_TEST_VAR", "hi")
     println(Os.env("NOVA_TEST_VAR"))
     val out = Process.shell("echo hello from echo")!!

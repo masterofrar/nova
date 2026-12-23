@@ -2,9 +2,9 @@
 
 @native("NPlatform")
 object Platform {
-    fun os(): String              // "linux", "windows" or "macos"
+    fun os(): String              // "linux", "windows", "macos" or "android"
     fun arch(): String            // "x86_64" or "aarch64"
-    fun osName(): String          // Linux, Windows, MacOS (the names `when (os)` uses)
+    fun osName(): String          // Linux, Windows, MacOS, Android (the names `when (os)` uses)
     fun archName(): String        // X86_64, Arm64 (the names `when (arch)` uses)
     fun target(): String          // the --target it was built for, e.g. linux-arm64
     fun family(): String          // "unix" or "windows"

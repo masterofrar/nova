@@ -61,7 +61,8 @@ usage:
 
   --target <name>  with run, build, test, bench, check or emit-rust: build for another OS or CPU, e.g.
                    linux-arm64, windows-arm64, macos-arm64, linux-x64, windows-x64, macos-x64,
-                   macos-universal (build only)
+                   macos-universal (build only), android-arm64 (phones), android-x64 (the Android
+                   emulator), or android with --lib (every kind of phone)
 """.format(v=VERSION)
 
 
@@ -81,8 +82,9 @@ def target_error(ex):
     sys.exit(2)
 
 
-def take_target(argv):
-    """Remove `--target <name>` from argv; return the Target (the host if absent)."""
+def take_target(cmd, argv):
+    """Remove `--target <name>` from argv; return the Target (the host if absent), or the name of a
+    group of targets that `cmd` can build together."""
     if "--target" not in argv:
         return T.host(), False
     i = argv.index("--target")
@@ -90,7 +92,7 @@ def take_target(argv):
         target_error(T.TargetError("--target needs a name", hint="see `nova targets`"))
     name = argv[i + 1]
     del argv[i:i + 2]
-    if name == T.UNIVERSAL:
+    if name == T.UNIVERSAL or (name == T.ANDROID and cmd == "build" and "--lib" in argv):
         return name, True
     try:
         return T.resolve(name), True
@@ -460,6 +462,7 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
         if cross and re.search(r"linking with .* failed|LNK\d{4}|cannot find -l|undefined reference|ld returned", out):
             hint = {"windows": "in the Visual Studio Installer, add \"MSVC ARM64 build tools\" (or x64 tools) to C++ Build Tools",
                     "macos": "install Xcode's command line tools: xcode-select --install",
+                    "android": "update the Android NDK (Android Studio: SDK Manager > SDK Tools > NDK), or set ANDROID_NDK_HOME to a newer one",
                     "linux": f"install the cross C library and linker: sudo apt install {T.APT_PACKAGE.get(tgt.arch, 'gcc-cross')}"}[tgt.os]
             print(f"error: linking the {tgt.name} program failed\nhint: {hint}", file=sys.stderr)
             if os.environ.get("NOVA_DEBUG"):
@@ -670,8 +673,7 @@ def fmt_command(argv):
 
 def project_command(cmd, proj, argv, tgt, explicit_target):
     """`nova run` / `nova build` / `nova test` / `nova check` inside a project folder."""
-    target_args = ["--target", tgt.name] if explicit_target and tgt != T.UNIVERSAL else (
-        ["--target", "macos-universal"] if tgt == T.UNIVERSAL else [])
+    target_args = ["--target", tgt if isinstance(tgt, str) else tgt.name] if explicit_target else []
     try:
         if cmd == "test":
             files = proj.test_files()
@@ -742,7 +744,7 @@ def main(argv=None):
     if cmd == "lsp":
         from .lsp import main as lsp_main
         return lsp_main()
-    tgt, explicit_target = take_target(argv)
+    tgt, explicit_target = take_target(cmd, argv)
     if cmd in ("run", "build", "test", "bench", "check", "debug") and argv and argv[0] in ("-g", "--release", "--small", "--lib"):
         # options before the file name: `nova build -g app.nv` is `nova build app.nv -g`
         for i, a in enumerate(argv):
@@ -821,6 +823,8 @@ def main(argv=None):
         return run_exe(exe, [a for a in argv if a not in ("--release", "-g")], tgt)
     if cmd == "build" and tgt == T.UNIVERSAL:
         return build_universal(path, argv)
+    if tgt == T.ANDROID:
+        return max(main(["build", path] + argv + ["--target", t.name]) for t in T.TARGETS.values() if t.os == "android")
     if cmd == "build" and "--lib" in argv:
         release = "small" if "--small" in argv else "--release" in argv
         checker, _ = front_end(path, lib=True, target=tgt)

@@ -38,6 +38,12 @@ def read(path):
         return f.read()
 
 
+def android_skips():
+    """tests/android/skip.txt: the tests that can't pass on Android -> why."""
+    lines = [l for l in read(os.path.join(HERE, "android", "skip.txt")).splitlines() if l and not l.startswith("#")]
+    return {name: reason.strip() for name, _, reason in (l.partition(": ") for l in lines)}
+
+
 def main():
     args = sys.argv[1:]
     if "--target" in args:
@@ -45,6 +51,8 @@ def main():
         TARGET.extend(["--target", args[i + 1]])
         del args[i:i + 2]
         print(f"target: {args and args[0] or 'all tests'} for {TARGET[1]}")
+    android = bool(TARGET) and TARGET[1].startswith("android")
+    cant = android_skips() if android else {}
     flt = args[0] if args else ""
     passed, failed, skipped = 0, [], []
     examples = os.path.join(os.path.dirname(HERE), "examples")
@@ -80,6 +88,11 @@ def main():
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
             continue
+        why = cant.get(name.replace(os.sep, "/"))
+        if why:
+            skipped.append(name)
+            print(f"  skip  {name} ({why})")
+            continue
         want = read(path[:-3] + ".out")
         stdin_path = path[:-3] + ".in"
         stdin = read(stdin_path) if os.path.exists(stdin_path) else None
@@ -90,10 +103,10 @@ def main():
         if p.returncode == 0 and p.stdout == want:
             passed += 1
             print(f"  ok    {name}")
-        elif "SQLite library (libsqlite3) isn't installed" in p.stderr:
+        elif "SQLite library (libsqlite3) isn't installed" in p.stderr and not android:
             skipped.append(name)
             print(f"  skip  {name} (SQLite isn't installed on this machine)")
-        elif "TLS needs OpenSSL, which isn't installed" in p.stderr:
+        elif "TLS needs OpenSSL, which isn't installed" in p.stderr and not android:
             skipped.append(name)
             print(f"  skip  {name} (OpenSSL isn't installed for this target)")
         else:
@@ -271,6 +284,16 @@ def main():
         else:
             failed.append("sqlserver/tls")
             print("  FAIL  sqlserver/tls\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # Android: finding the NDK, cargo's settings, and running through adb (with stand-ins for both)
+    if not TARGET and (flt == "" or flt in "android/targets"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "android_targets.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    android/targets ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("android/targets")
+            print("  FAIL  android/targets\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # HTTP/3 against a real browser (skipped when Chrome isn't installed)
     if not TARGET and (flt == "" or flt in "http3/browser"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,

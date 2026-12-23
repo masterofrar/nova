@@ -1,5 +1,6 @@
 # Nova CI: the whole test suite on real x86-64 and ARM64 machines for Linux, Windows and macOS,
-# plus cross builds (x86-64 -> ARM64 under QEMU, Windows ARM64, macOS universal) and tier-2 RISC-V.
+# plus cross builds (x86-64 -> ARM64 under QEMU, Windows ARM64, macOS universal), Android on an
+# emulator, and tier-2 RISC-V.
 name: CI
 
 on:
@@ -137,6 +138,51 @@ jobs:
         with:
           name: hello-windows-arm64
           path: hello-windows-arm64.exe
+
+  # ---------------------------------------------------------------- cross: Linux -> Android
+  android:
+    name: android (x86-64 on the emulator; ARM64 and ARMv7 built)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_AVD_HOME: /home/runner/.android/avd      # the same folder for avdmanager and the emulator
+      IMAGE: system-images;android-34;default;x86_64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+      - name: The Android SDK and NDKs on this machine
+        run: |
+          env | grep ANDROID
+          ls "$ANDROID_HOME" "$ANDROID_HOME/ndk"
+          python nova targets
+      - name: Programs and libraries for ARM64 and ARMv7
+        run: |
+          python nova build examples/hello.nv --target android-arm64
+          python tools/exe_arch.py hello-android-arm64 --expect ARM64
+          python nova build examples/hello.nv --target android-armv7
+          python tools/exe_arch.py hello-android-armv7 --expect ARM32
+          python nova build tests/lib/mathlib.nv --lib --target android
+          python tools/exe_arch.py libmathlib-android-arm64.so --expect ARM64
+          python tools/exe_arch.py libmathlib-android-x64.so --expect x86-64
+          python tools/exe_arch.py libmathlib-android-armv7.so --expect ARM32
+      - name: Start an Android 14 emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          yes | sdkmanager --install emulator platform-tools "$IMAGE" > sdkmanager.log || { cat sdkmanager.log; exit 1; }
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --name nova --package "$IMAGE"
+          nohup emulator -avd nova -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' || { cat emulator.log; exit 1; }
+          adb shell getprop ro.build.version.release
+      - name: Test suite, every program run on the emulator
+        run: python tests/run_tests.py --target android-x64
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:

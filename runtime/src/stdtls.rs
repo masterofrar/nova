@@ -390,6 +390,7 @@ pub mod openssl {
     pub fn api() -> Result<&'static Api, String> {
         static A: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
         A.get_or_init(|| {
+            if cfg!(target_os = "android") { return Err("TLS isn't available on Android yet".into()); }
             #[cfg(target_os = "linux")]
             let names: &[(&str, &str)] = &[("libssl.so.3", "libcrypto.so.3"), ("libssl.so.1.1", "libcrypto.so.1.1"), ("libssl.so", "libcrypto.so")];
             #[cfg(not(target_os = "linux"))]
