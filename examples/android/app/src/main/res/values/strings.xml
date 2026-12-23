@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Numbers go in as text (%s): with %d, a phone set to Arabic would show them in Arabic digits. -->
+    <string name="app_name">Nova sample</string>
+    <string name="start">Run the checks</string>
+    <string name="ready">Press the button to check Nova on this phone.</string>
+    <string name="ended">The app ended during the last run, in this check: %1$s</string>
+    <string name="running">Running %1$s of %2$s: %3$s</string>
+    <string name="summary">%1$s of %2$s passed</string>
+    <string name="phone">%1$s, Android %2$s (API %3$s)\n%4$s, memory pages of %5$s KB</string>
+    <string name="passed">PASS  %1$s</string>
+    <string name="failed">FAIL  %1$s</string>
+</resources>

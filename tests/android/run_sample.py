@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Installs the sample app (examples/android) on the emulator that runs, presses its button as a person
+would, and fails unless every line on the screen says PASS. Used by CI:
+
+    python3 tests/android/run_sample.py nova-sample-debug.apk screens
+
+It also turns the phone and takes the internet away during a run, ends the app in the middle of one, and
+puts pictures of the screen in the folder. Needs ANDROID_HOME.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+APP = "com.example.novasample"
+CHECKS = 9
+ADB = os.path.join(os.environ["ANDROID_HOME"], "platform-tools", "adb")
+
+
+def adb(*args, check=True):
+    p = subprocess.run([ADB, *args], capture_output=True, timeout=300)
+    if check and p.returncode != 0:
+        raise SystemExit(f"adb {' '.join(args)}: {p.stdout.decode()}{p.stderr.decode()}")
+    return p.stdout
+
+
+def shell(command, check=True):
+    return adb("shell", command, check=check).decode("utf-8", "replace").strip()
+
+
+def wait_for(what, ready, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        found = ready()
+        if found:
+            return found
+        time.sleep(0.5)
+    raise SystemExit(f"{what}: not within {seconds} seconds\n{shell('logcat -d', check=False)[-20000:]}")
+
+
+def on_screen(name):
+    """The view with this id, as uiautomator describes it, or None."""
+    shell("uiautomator dump /data/local/tmp/screen.xml", check=False)
+    try:
+        tree = ET.fromstring(shell("cat /data/local/tmp/screen.xml", check=False))
+    except ET.ParseError:                # the screen was still moving
+        return None
+    return next((node for node in tree.iter("node") if node.get("resource-id") == f"{APP}:id/{name}"), None)
+
+
+def summary(text):
+    """Waits until the line at the top of the screen has this in it."""
+    def there():
+        view = on_screen("summary")
+        return view is not None and text in view.get("text")
+    wait_for(f"'{text}' at the top of the screen", there, 60)
+
+
+def runs():
+    """What the app wrote to Logcat, one list of lines for each time that its checks started."""
+    log = shell("logcat -d -v raw -s NovaSample:V")
+    return [part.splitlines() for part in re.split(r"^started$", log, flags=re.M)[1:]]
+
+
+def open_app():
+    shell(f"am start -W -n {APP}/.MainActivity")
+
+
+def press():
+    """Presses the button. -> how many runs there are then"""
+    before = len(runs())
+    button = wait_for("the button", lambda: on_screen("start"), 60)
+    left, top, right, bottom = map(int, re.findall(r"\d+", button.get("bounds")))
+    shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+    wait_for("the start of the checks", lambda: len(runs()) > before, 30)
+    return before + 1
+
+
+def finish(run, passed):
+    """Waits until a run is over, prints its lines, and checks how many passed. -> its lines"""
+    want = f"{passed} of {CHECKS} passed"
+    wait_for("the end of the checks", lambda: runs()[run - 1][-1:] and runs()[run - 1][-1].endswith(" passed"), 180)
+    lines = runs()[run - 1]
+    print("\n".join(line for line in lines if line.startswith(("PASS", "FAIL")) or line.endswith(" passed")), flush=True)
+    if len(runs()) != run or lines[-1] != want or sum(line.startswith("PASS") for line in lines) != passed:
+        raise SystemExit(f"wanted one run with {want}")
+    summary(want)
+    return lines
+
+
+def internet(on):
+    for what in ("wifi", "data"):
+        shell(f"svc {what} {'enable' if on else 'disable'}")
+    wait_for(f"internet {'on' if on else 'off'}",
+             lambda: ("1 received" in shell("ping -c 1 -W 2 10.0.2.2", check=False)) == on, 60)
+
+
+def main():
+    apk, folder = sys.argv[1:]
+    os.makedirs(folder, exist_ok=True)
+    version = shell("getprop ro.build.version.release")
+    api = int(shell("getprop ro.build.version.sdk"))
+
+    def picture(name):
+        time.sleep(2)                    # until the screen stands still
+        with open(os.path.join(folder, f"android-{version}-{name}.png"), "wb") as f:
+            f.write(adb("exec-out", "screencap", "-p"))
+
+    adb("uninstall", APP, check=False)
+    adb("install", apk)
+    shell("settings put system accelerometer_rotation 0; settings put system user_rotation 0")
+    open_app()
+    summary("Press the button")
+    picture("start")
+
+    print(f"Android {version}:", flush=True)
+    finish(press(), CHECKS)
+    picture("light")
+    if api >= 29:                        # dark mode came with Android 10
+        shell("cmd uimode night yes")
+        summary(f"{CHECKS} of {CHECKS} passed")          # the screen was made again, and kept its results
+        picture("dark")
+        shell("cmd uimode night no")
+
+    print("Without internet, and turned during the run:", flush=True)
+    internet(False)
+    process = shell(f"pidof {APP}")
+    run = press()
+    shell("settings put system user_rotation 1")
+    lines = finish(run, CHECKS - 2)
+    for name, site in (("HTTPS", "https://example.com/"), ("HTTP/3", "https://www.cloudflare.com/")):
+        if not any(line.startswith(f"FAIL {name}: {site}") for line in lines):
+            raise SystemExit(f"{name} should fail and name {site}")
+    if shell(f"pidof {APP}") != process:
+        raise SystemExit("the app ended")
+    picture("no-internet-turned")
+    shell("settings put system user_rotation 0")
+    picture("no-internet")
+
+    print("Ended during a run:", flush=True)
+    press()
+    wait_for("HTTPS", lambda: any(line.startswith("PASS Errors") for line in runs()[-1]), 30)
+    shell(f"am force-stop {APP}")
+    open_app()
+    summary("The app ended during the last run, in this check: HTTPS")
+    internet(True)
+    print("ok")
+
+
+if __name__ == "__main__":
+    main()
