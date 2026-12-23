@@ -8,7 +8,7 @@
 
 use crate::stdcrypto::{chacha20_xor, chacha_open, chacha_seal, ct_eq, gcm_open, gcm_seal, random_bytes, Aes};
 use crate::stdtls::ClientOptions;
-use crate::stdtls13::{check_signature, client_hello, ext, handshake, parse_server_hello, put16, put24, u16be, u24be, Share, Suite};
+use crate::stdtls13::{client_hello, ext, handshake, order, parse_server_hello, put16, put24, u16be, u24be, Share, Suite};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -279,7 +279,7 @@ impl SignKey {
             SignKey::Ec(k) => match k.curve() { crate::stdpk::CurveId::P256 => 0x0403, crate::stdpk::CurveId::P384 => 0x0503, _ => 0x0603 },
         }
     }
-    fn sign(&self, content: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign(&self, content: &[u8]) -> Vec<u8> {
         match self { SignKey::Rsa(k) => k.sign_pss(content), SignKey::Ec(k) => k.sign_der(content) }
     }
 }
@@ -320,10 +320,17 @@ impl MsgBuf {
     }
 }
 
+/// Handshake data at any but the level whose turn it is means that messages are out of order, or
+/// that one goes on after new keys.
+fn in_place(level: Level, now: Level, left: &MsgBuf) -> R<()> {
+    if level == now || left.0.is_empty() { return Ok(()); }
+    Err(format!("TLS handshake data came at the wrong time (level {:?}, not {:?})", level, now))
+}
+
 struct TlsClient {
     name: String, opts: ClientOptions, verify: crate::stdtls13::Verifier, share: Share, ch: Vec<u8>, params: Vec<u8>,
     transcript: Vec<u8>, suite: Option<Suite>, hs_secret: Vec<u8>, c_hs: Vec<u8>, s_hs: Vec<u8>,
-    chain: Vec<Vec<u8>>, alpn: Option<String>, peer_params: Option<Params>, retried: bool, done: bool, bufs: [MsgBuf; 3],
+    order: order::Order, alpn: Option<String>, peer_params: Option<Params>, bufs: [MsgBuf; 3],
     resume: Option<Resume>, cache_key: Option<String>, early_secret: Vec<u8>, psk_accepted: bool, early_accepted: bool, res_master: Vec<u8>,
 }
 
@@ -335,8 +342,8 @@ impl TlsClient {
         let resume = cache_key.as_deref().and_then(|k| take_ticket(k, &opts.alpn));
         let (ch, early_secret, early) = TlsClient::hello(name, &opts.alpn, &share, &params, resume.as_ref());
         let c = TlsClient { name: name.to_string(), opts, verify, share, ch: ch.clone(), params, transcript: ch.clone(), suite: None,
-                            hs_secret: vec![], c_hs: vec![], s_hs: vec![], chain: vec![], alpn: None, peer_params: None,
-                            retried: false, done: false, bufs: Default::default(), resume: resume.clone(), cache_key, early_secret,
+                            hs_secret: vec![], c_hs: vec![], s_hs: vec![], order: order::Order::new(), alpn: None, peer_params: None,
+                            bufs: Default::default(), resume: resume.clone(), cache_key, early_secret,
                             psk_accepted: false, early_accepted: false, res_master: vec![] };
         let early = early.map(|(s, k)| (s, k, resume.unwrap().params));
         (c, ch, early)
@@ -373,12 +380,17 @@ impl TlsClient {
         (ch, es, early)
     }
 
+    /// The level at which the server's next message has to come.
+    fn level(&self) -> Level { if self.order.is_over() { Level::App } else if self.suite.is_some() { Level::Handshake } else { Level::Initial } }
+
     fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
         let mut out = Vec::new();
         self.bufs[level as usize].0.extend_from_slice(data);
-        while let Some(msg) = self.bufs[level as usize].next()? {
+        while level == self.level() {
+            let Some(msg) = self.bufs[level as usize].next()? else { break };
             self.message(level, msg, &mut out)?;
         }
+        in_place(level, self.level(), &self.bufs[level as usize])?;
         Ok(out)
     }
 
@@ -390,10 +402,9 @@ impl TlsClient {
                 if !sh.version13 { return Err("the server doesn't speak TLS 1.3".into()); }
                 let suite = Suite::from(sh.suite).ok_or("the server chose an unknown TLS cipher suite")?;
                 if sh.hrr {
-                    if self.retried { return Err("the server asked twice to retry the TLS handshake".into()); }
-                    self.retried = true;
                     let g = sh.share.as_ref().map(|s| s.0).ok_or("the server's retry request has no group")?;
                     if g != 0x0017 && g != 0x001d { return Err("the server wants a key exchange group Nova doesn't have".into()); }
+                    self.order.retry(suite, self.share.group(), g)?;
                     self.share = Share::new(g);
                     self.resume = None;                 // retried hellos don't offer the ticket (no 0-RTT)
                     let mut t = vec![254u8, 0, 0, suite.hash_len() as u8];
@@ -407,6 +418,7 @@ impl TlsClient {
                     out.push(TlsEvent::Send(Level::Initial, ch2));
                     return Ok(());
                 }
+                self.order.hello(suite, sh.psk)?;
                 self.transcript.extend_from_slice(&msg);
                 let (group, peer) = sh.share.ok_or("the server sent no key share")?;
                 if group != self.share.group() { return Err("the server answered with a key share Nova didn't offer".into()); }
@@ -428,6 +440,7 @@ impl TlsClient {
                 out.push(TlsEvent::Keys(Level::Handshake, suite, self.s_hs.clone(), self.c_hs.clone()));
             }
             (Level::Handshake, 8) => {                                       // EncryptedExtensions
+                self.order.extensions()?;
                 let end = 2 + u16be(body, 0)?;
                 let mut p = 2;
                 while p + 4 <= end {
@@ -449,39 +462,17 @@ impl TlsClient {
                 self.transcript.extend_from_slice(&msg);
             }
             (Level::Handshake, 13) => return Err("the server asks for a client certificate, which Nova's HTTP/3 doesn't send".into()),
-            (Level::Handshake, 11) => {
-                let ctx = *body.first().ok_or("bad Certificate")? as usize;
-                let mut p = 1 + ctx;
-                let end = p + 3 + u24be(body, p)?;
-                p += 3;
-                while p + 3 <= end {
-                    let l = u24be(body, p)?;
-                    self.chain.push(body.get(p + 3..p + 3 + l).ok_or("bad Certificate")?.to_vec());
-                    p += 3 + l;
-                    p += 2 + u16be(body, p)?;
-                }
-                if self.chain.is_empty() { return Err("the server sent no certificate".into()); }
-                self.transcript.extend_from_slice(&msg);
-            }
+            (Level::Handshake, 11) => { self.order.certificate(body)?; self.transcript.extend_from_slice(&msg); }
             (Level::Handshake, 15) => {
                 let suite = self.suite.ok_or("TLS messages out of order")?;
-                let scheme = u16be(body, 0)? as u16;
-                let sig = body.get(4..4 + u16be(body, 2)?).ok_or("bad CertificateVerify")?;
-                let mut content = vec![0x20u8; 64];
-                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                content.extend_from_slice(&suite.hash(&self.transcript));
-                let leaf = self.chain.first().ok_or("the server sent no certificate")?;
-                check_signature(leaf, scheme, sig, &content).map_err(|e| if e == crate::stdtls13::FALLBACK {
+                let check = order::Check { name: &self.name, opts: &self.opts, verify: self.verify };
+                self.order.signature(body, suite, &self.transcript, check).map_err(|e| if e == crate::stdtls13::FALLBACK {
                     "the server's certificate uses a key type Nova's TLS 1.3 doesn't support".to_string() } else { e })?;
-                if !self.opts.insecure { (self.verify)(&self.chain, &self.name, &self.opts)?; }
                 self.transcript.extend_from_slice(&msg);
             }
             (Level::Handshake, 20) => {
                 let suite = self.suite.ok_or("TLS messages out of order")?;
-                if self.chain.is_empty() && !self.psk_accepted { return Err("the server sent no certificate".into()); }
-                let fk = suite.expand_label(&self.s_hs, "finished", b"", suite.hash_len());
-                let want = suite.hmac(&fk, &suite.hash(&self.transcript));
-                if !ct_eq(&want, body) { return Err("the server's TLS Finished message is wrong".into()); }
+                self.order.finished(body, suite, &self.s_hs, &self.transcript)?;
                 self.transcript.extend_from_slice(&msg);
                 let derived2 = suite.derive(&self.hs_secret, "derived", b"");
                 let master = suite.extract(&derived2, &vec![0u8; suite.hash_len()]);
@@ -501,7 +492,6 @@ impl TlsClient {
                 out.push(TlsEvent::Send(Level::Handshake, fin));
                 out.push(TlsEvent::Keys(Level::App, suite, s_ap, c_ap));
                 out.push(TlsEvent::Done);
-                self.done = true;
             }
             (Level::App, 4) => self.new_ticket(body)?,
             (_, k) => return Err(format!("unexpected TLS handshake message {} in QUIC", k)),
@@ -549,10 +539,14 @@ struct TlsServer {
 }
 
 impl TlsServer {
+    /// The level at which the client's next message has to come. (After its Finished none may.)
+    fn level(&self) -> Level { if self.done { Level::App } else if self.suite.is_some() { Level::Handshake } else { Level::Initial } }
+
     fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
         let mut out = Vec::new();
         self.bufs[level as usize].0.extend_from_slice(data);
-        while let Some(msg) = self.bufs[level as usize].next()? {
+        while level == self.level() {
+            let Some(msg) = self.bufs[level as usize].next()? else { break };
             match (level, msg[0]) {
                 (Level::Initial, 1) => self.client_hello(msg, &mut out)?,
                 (Level::Handshake, 20) => {
@@ -568,6 +562,7 @@ impl TlsServer {
                 (_, k) => return Err(format!("unexpected TLS handshake message {} from the client", k)),
             }
         }
+        in_place(level, self.level(), &self.bufs[level as usize])?;
         Ok(out)
     }
 
@@ -1120,6 +1115,8 @@ impl Conn {
             end = pkt.len();
             long = false;
         }
+        // a client's data counts only after its Finished (RFC 9001, 5.7); it sends again what comes too early
+        if self.server && level == Level::App && !early_pkt && self.state == State::Handshake { return Ok(end); }
         let space = &self.spaces[level as usize];
         let keys = if early_pkt {
             match &self.zero_rx { Some(k) => k.clone(), None => return Ok(end) }
@@ -1217,6 +1214,7 @@ impl Conn {
                     if let Some(s) = self.streams.get_mut(&id) { s.stopped = Some(err); }
                 }
                 0x06 => {
+                    if self.in_early { return Err("!TLS handshake data came as 0-RTT".into()); }
                     let off = r.var()?;
                     let data = r.var_bytes()?;
                     self.crypto(level, off, data)?;
@@ -1302,6 +1300,10 @@ impl Conn {
             Tls::Client(c) => c.feed(level, &bytes),
             Tls::Server(sv) => sv.feed(level, &bytes),
         }.map_err(|e| format!("!{}", e))?;
+        // new keys end this level's data, so nothing may be waiting behind a gap in it
+        if events.iter().any(|e| matches!(e, TlsEvent::Keys(..) | TlsEvent::Done)) && !self.spaces[level as usize].crypto_rx.chunks.is_empty() {
+            return Err("!TLS handshake data goes on after new keys".into());
+        }
         for ev in events {
             match ev {
                 TlsEvent::Send(l, m) => self.spaces[l as usize].crypto_tx.write(&m),
@@ -2212,5 +2214,130 @@ mod tests {
         pump(c, s, |_| false, |c, s| c.is_closed() || (c.state == State::Closing && s.is_closed()));
         assert!(s.error.is_none(), "{:?}", s.error);
     }
-}
 
+    // ------------------------------------------------ a server's handshake messages in the wrong order
+
+    use crate::stdtls13::fake;
+
+    /// Runs a client against a server that sends `flight` (`ticket`: it accepts the client's). Does
+    /// the client take the server for proven?
+    fn handshake_with(flight: &str, opts: &ClientOptions, verify: crate::stdtls13::Verifier, ticket: bool) -> R<bool> {
+        let opts = ClientOptions { alpn: vec!["h3".into()], ..opts.clone() };
+        let key = ticket.then(|| format!("order:{}", u64::from_be_bytes(random_bytes(8).try_into().unwrap())));
+        let psk = [7u8; 32];
+        if let Some(k) = &key {
+            tickets().lock().unwrap().entry(k.clone()).or_default().push(Resume {
+                ticket: vec![1; 40], psk: psk.to_vec(), suite: Suite::Aes128, issued: Instant::now(), lifetime: 3600, age_add: 0,
+                alpn: "h3".into(), early: false, params: Params::ours(b"12345678") });
+        }
+        let (mut c, ch, _) = TlsClient::new("localhost", opts, verify, Params::ours(b"abcdefgh").encode(), key);
+        assert_eq!(c.resume.is_some(), ticket);
+        let early = ticket.then(|| Suite::Aes128.extract(&[], &psk));
+        let (mut s, hello) = fake::Server::new(&ch, early.as_deref(), &Params::ours(b"12345678").encode());
+        c.feed(Level::Initial, &hello)?;
+        let mut done = false;
+        for what in flight.split(", ") {
+            done |= c.feed(Level::Handshake, &s.message(what))?.iter().any(|e| matches!(e, TlsEvent::Done));
+        }
+        Ok(done)
+    }
+
+    const GOOD: &str = "extensions, certificate, signature, finished";
+
+    #[test]
+    fn a_good_flight_is_taken() {
+        let checked = ClientOptions::default();
+        assert_eq!(handshake_with(GOOD, &checked, fake::accept, false), Ok(true));
+        assert_eq!(handshake_with(GOOD, &checked, fake::refuse, false), Err("the check refused it".into()));
+        assert_eq!(handshake_with(GOOD, &ClientOptions { insecure: true, ..Default::default() }, fake::refuse, false), Ok(true));
+        assert_eq!(handshake_with("extensions, finished", &checked, fake::refuse, true), Ok(true));       // by the ticket
+    }
+
+    #[test]
+    fn a_server_has_to_prove_who_it_is() {
+        let mut taken = Vec::new();
+        for insecure in [false, true] {
+            let opts = ClientOptions { insecure, ..Default::default() };
+            for (flight, why) in fake::BAD {
+                for verify in [fake::refuse as crate::stdtls13::Verifier, fake::accept] {
+                    if handshake_with(flight, &opts, verify, false).is_ok() { taken.push(format!("{why} (insecure: {insecure})")); }
+                }
+            }
+        }
+        // an accepted ticket takes the place of the certificate: none may come as well
+        for flight in [GOOD, "extensions, certificate, finished", "extensions, signature, finished", "finished"] {
+            if handshake_with(flight, &ClientOptions::default(), fake::accept, true).is_ok() { taken.push(format!("with a ticket: {flight}")); }
+        }
+        taken.dedup();
+        assert!(taken.is_empty(), "taken: {taken:#?}");
+    }
+
+    #[test]
+    fn handshake_data_at_the_wrong_time() {
+        let hello = |ticket| {
+            let (c, ch, _) = TlsClient::new("localhost", ClientOptions { alpn: vec!["h3".into()], ..Default::default() }, fake::accept,
+                                            Params::ours(b"abcdefgh").encode(), None);
+            let (s, sh) = fake::Server::new(&ch, ticket, &Params::ours(b"12345678").encode());
+            (c, s, sh)
+        };
+        let early = [1u8; 32];
+        assert!(hello(Some(&early[..])).0.feed(Level::Initial, &hello(Some(&early[..])).2).is_err());       // a ticket nobody offered
+        // a second ServerHello, alone and in one piece with the first
+        let (mut c, _, sh) = hello(None);
+        c.feed(Level::Initial, &sh).unwrap();
+        assert!(c.feed(Level::Initial, &sh).is_err());
+        let (mut c, _, sh) = hello(None);
+        assert!(c.feed(Level::Initial, &[&sh[..], &sh].concat()).is_err());
+        // the start of a message before new keys, with the rest to come after them
+        let (mut c, _, sh) = hello(None);
+        assert!(c.feed(Level::Initial, &[&sh[..], &[8]].concat()).is_err());
+        // the flight at the wrong level, before and after its end
+        let (mut c, mut s, sh) = hello(None);
+        c.feed(Level::Initial, &sh).unwrap();
+        assert!(c.feed(Level::App, &s.message("extensions")).is_err());
+        let (mut c, mut s, sh) = hello(None);
+        c.feed(Level::Initial, &sh).unwrap();
+        for what in GOOD.split(", ") { c.feed(Level::Handshake, &s.message(what)).unwrap(); }
+        assert!(c.feed(Level::Handshake, &s.message("finished")).is_err());
+    }
+
+    #[test]
+    fn a_retry_comes_once_and_changes_something() {
+        let retry = |group: u16| {
+            let mut b = [&[3u8, 3][..], &crate::stdtls13::HRR_RANDOM, &[0, 0x13, 0x01, 0]].concat();
+            let mut e = Vec::new();
+            ext(&mut e, 43, &[3, 4]);
+            ext(&mut e, 51, &group.to_be_bytes());
+            put16(&mut b, e.len());
+            b.extend_from_slice(&e);
+            handshake(2, &b)
+        };
+        let new = || TlsClient::new("localhost", ClientOptions::default(), fake::accept, vec![], None).0;
+        assert!(new().feed(Level::Initial, &retry(0x001d)).is_err());           // the group it had offered
+        let mut c = new();
+        c.feed(Level::Initial, &retry(0x0017)).unwrap();
+        assert!(c.feed(Level::Initial, &retry(0x001d)).is_err());
+    }
+
+    #[test]
+    fn a_server_waits_for_the_clients_finished() {
+        let (mut c, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        while !c.is_open() { while let Some(d) = s.poll_send() { c.recv(&d); } }
+        let first: Vec<_> = std::iter::from_fn(|| c.poll_send()).collect();     // its Finished is in here
+        let id = c.open(false).unwrap();
+        c.write(id, b"before Finished", true);
+        let data: Vec<_> = std::iter::from_fn(|| c.poll_send()).collect();
+        assert!(!data.is_empty() && data.iter().all(|d| d[0] & 0x80 == 0), "packets of 1-RTT data only");
+        for d in &data { s.recv(d); }
+        assert!(s.new_streams.is_empty() && !s.is_open());
+        for d in &first { s.recv(d); }
+        assert!(s.is_open());
+        let got = std::cell::RefCell::new(Vec::new());
+        pump(&mut c, &mut s, |_| false, |_, s| { let (d, fin) = s.read(id); got.borrow_mut().extend(d); fin });     // it comes again
+        assert_eq!(got.borrow()[..], b"before Finished"[..]);
+        // and handshake messages can't come as 0-RTT
+        let (_, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        s.in_early = true;
+        assert!(s.frames(Level::App, &[0x06, 0, 1, 20]).is_err());
+    }
+}
