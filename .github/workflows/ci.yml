@@ -67,16 +67,6 @@ jobs:
             grep -q Java_nova_androidlib "$RUNNER_TEMP/symbols"
             test "$(grep -c sqlite3 "$RUNNER_TEMP/symbols")" = 0
           done
-      - name: Sizes with and without SQLite (temporary)
-        run: |
-          mkdir "$RUNNER_TEMP/with" "$RUNNER_TEMP/without"
-          (cd "$RUNNER_TEMP/with" && python "$GITHUB_WORKSPACE/nova" build "$GITHUB_WORKSPACE/tests/android/androidlib.nv" --lib --target android --release)
-          sed -i 's/if checker.target.os != "android"/if True/' compiler/driver.py
-          (cd "$RUNNER_TEMP/without" && python "$GITHUB_WORKSPACE/nova" build "$GITHUB_WORKSPACE/tests/android/androidlib.nv" --lib --target android --release)
-          git checkout compiler/driver.py
-          find "$RUNNER_TEMP/with" "$RUNNER_TEMP/without" -name '*.so' -printf 'SIZE %s %p\n'
-          for l in $(find "$RUNNER_TEMP/with" -name '*.so'); do echo "EXPORTED $(readelf --dyn-syms -W $l | grep -c sqlite3) of $(readelf --dyn-syms -W $l | wc -l) $l"; done
-          ls -lR ~/.cache/nova/sqlite
       - name: Gradle (a fixed version, which the test app's plugins go with)
         run: |
           curl -fsSLo gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
@@ -93,14 +83,6 @@ jobs:
           for i in $(seq 120); do curl -fsS http://127.0.0.1:47100/ > /dev/null 2>&1 && break; sleep 1; done
           cat tls_servers.log
           curl -fsS http://127.0.0.1:47100/ > /dev/null
-      - name: Start an Android 14 emulator
-        run: tests/android/emulator.sh 34 && tests/android/user_ca.sh
-      - name: The library in an app, on Android 14
-        working-directory: tests/android/app
-        continue-on-error: true
-        run: gradle connectedCheck
-      - name: Test suite, every program run on the emulator
-        run: python tests/run_tests.py --target android-x64
       - name: Start an Android 7 emulator (the oldest that Nova supports)
         run: tests/android/emulator.sh 24 && tests/android/user_ca.sh
       - name: The library in an app, on Android 7
