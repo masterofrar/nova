@@ -176,6 +176,17 @@ pub fn binary_value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
     })
 }
 
+/// "07:08:09.500" -> "07:08:09.5", "07:08:09.000" -> "07:08:09" (as the binary protocol gives them).
+fn trim_fraction(t: &str) -> String {
+    match t.rfind('.') {
+        Some(i) if t[i + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+            let f = t[i + 1..].trim_end_matches('0');
+            if f.is_empty() { t[..i].to_string() } else { format!("{}.{}", &t[..i], f) }
+        }
+        _ => t.to_string(),
+    }
+}
+
 /// A value as text (the text protocol, and strings in the binary one), by column type.
 pub fn text_value(c: &Col, b: &[u8]) -> NJson {
     let binary = c.charset == BINARY && !matches!(c.ty, 0x00 | 0xf6 | 0x01 | 0x02 | 0x03 | 0x08 | 0x09 | 0x0d | 0x04 | 0x05 | 0x07 | 0x0a | 0x0b | 0x0c | 0xf5);
@@ -186,7 +197,8 @@ pub fn text_value(c: &Col, b: &[u8]) -> NJson {
         0x01 if c.length == 1 => NJson::ofBool(t != "0"),
         0x01 | 0x02 | 0x03 | 0x08 | 0x09 | 0x0d => int_or_text(&t),
         0x04 | 0x05 => match t.parse::<f64>() { Ok(v) if v.is_finite() => NJson::ofFloat(v), _ => jstr(t.as_ref()) },
-        0x07 | 0x0c => jstr(t.replacen(' ', "T", 1)),
+        0x07 | 0x0c | 0x11 | 0x12 => jstr(trim_fraction(&t.replacen(' ', "T", 1))),
+        0x0b | 0x13 => jstr(trim_fraction(&t)),
         _ => jstr(t.as_ref()),
     }
 }
@@ -563,6 +575,10 @@ mod tests {
         assert_eq!(binary_value(&mut Rd::new(&[3, 1, 2, 255]), &c(0xfc, 63, 0x80, 65535)).unwrap(), jstr("AQL/"));
         assert_eq!(binary_value(&mut Rd::new(b"\x0512.50"), &c(0xf6, 63, 0, 10)).unwrap(), jstr("12.50"));
         assert_eq!(text_value(&c(0xfd, 45, 0, 100), "سلام".as_bytes()), jstr("سلام"));
+        // the text protocol writes the same times as the binary one
+        assert_eq!(text_value(&c(0x0c, 63, 0, 23), b"2024-05-06 07:08:09.500"), jstr("2024-05-06T07:08:09.5"));
+        assert_eq!(text_value(&c(0x0c, 63, 0, 23), b"2024-05-06 07:08:09.000"), jstr("2024-05-06T07:08:09"));
+        assert_eq!(text_value(&c(0x0b, 63, 0, 14), b"10:00:00.250"), jstr("10:00:00.25"));
         assert_eq!(err_text(b"\xff\x15\x04#28000Access denied"), "mysql: Access denied (1045)");
         assert!(Rd::new(&[0xfe, 1]).lenenc().is_err());
     }
