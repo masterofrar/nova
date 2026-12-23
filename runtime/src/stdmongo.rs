@@ -94,6 +94,13 @@ impl Doc {
         self
     }
     pub fn doc(mut self, k: &str, d: Vec<u8>) -> Doc { self.key(3, k); self.0.extend(d); self }
+    pub fn i64_arr(mut self, k: &str, items: &[i64]) -> Doc {
+        self.key(4, k);
+        let mut a = Doc::new();
+        for (i, v) in items.iter().enumerate() { a = a.i64(&i.to_string(), *v); }
+        self.0.extend(a.end());
+        self
+    }
     pub fn arr(mut self, k: &str, items: Vec<Vec<u8>>) -> Doc {
         self.key(4, k);
         let mut a = Doc::new();
@@ -157,6 +164,11 @@ fn put_json(d: &mut Doc, k: &str, v: &NJson, depth: usize) {
             d.0.extend(sub.end());
         }
     }
+}
+
+/// A filter, query or command document: it must be a Json object.
+pub fn filter_doc(j: &NJson) -> Result<Vec<u8>, String> {
+    match &*j.0 { J::Obj(_) => Ok(json_to_bson(j)), _ => Err(format!("mongo: a filter must be a Json object like {{\"name\": \"ana\"}}, not {}", j.show())) }
 }
 
 /// A Json object as a BSON document (anything else is put under "value").
@@ -292,6 +304,10 @@ fn bin_payload(v: Option<&NJson>) -> Vec<u8> {
 
 /// The error in a command reply, if any.
 pub fn reply_error(r: &NJson) -> Option<String> {
+    if let Some(e) = get(r, "writeConcernError") {
+        let msg = get(e, "errmsg").map(|m| if let J::Str(s) = &*m.0 { s.clone() } else { m.show() }).unwrap_or_default();
+        return Some(format!("mongo: {} ({})", msg, num(get(e, "code"))));
+    }
     if let Some(J::Arr(w)) = get(r, "writeErrors").map(|v| &*v.0) {
         if let Some(e) = w.first() {
             let msg = get(e, "errmsg").map(|m| if let J::Str(s) = &*m.0 { s.clone() } else { m.show() }).unwrap_or_default();
@@ -376,6 +392,7 @@ impl NMongo {
             let source = u.opt("authSource").map(|x| x.to_string()).unwrap_or_else(|| if u.database.is_empty() { "admin".into() } else { u.database.clone() });
             m.login(&u.user, &u.password, &source).map_err(|e| s(if e.contains("(18)") { format!("{} -- check the user name and password", e) } else { e }))?;
         }
+        if let Some(c) = m.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { c.link.use_timeout(u.timeout()); }
         Ok(m)
     }
 
@@ -403,7 +420,7 @@ impl NMongo {
     pub fn collection(&self, db: Str, name: Str) -> NMongoCollection { NMongoCollection { m: self.clone(), db, name } }
     /// Any command document, run against `db`; the reply as Json.
     pub fn runCommand(&self, db: Str, cmd: NJson) -> Result<NJson, Str> {
-        let mut b = json_to_bson(&cmd);
+        let mut b = filter_doc(&cmd).map_err(s)?;
         // add $db at the end
         b.pop();
         let mut tail = Doc::new().str("$db", db.as_str()).end();
@@ -455,7 +472,7 @@ impl NMongoCollection {
     }
     /// The documents that match `filter` (all of them when limit is 0).
     pub fn find(&self, filter: NJson, limit: i64) -> Result<Vec<NJson>, Str> {
-        let mut d = Doc::new().str("find", self.name.as_str()).doc("filter", json_to_bson(&filter));
+        let mut d = Doc::new().str("find", self.name.as_str()).doc("filter", filter_doc(&filter).map_err(s)?);
         if limit > 0 { d = d.i64("limit", limit); }
         let r = self.cmd(d)?;
         let mut out = vec![];
@@ -464,7 +481,12 @@ impl NMongoCollection {
         loop {
             if let Some(J::Arr(v)) = get(&cur, batch).map(|b| &*b.0) { out.extend(v.iter().cloned()); }
             let id = num(get(&cur, "id"));
-            if id == 0 || (limit > 0 && out.len() as i64 >= limit) { break; }
+            if id == 0 { break; }
+            if limit > 0 && out.len() as i64 >= limit {
+                // done early: tell the server to drop the cursor
+                let _ = self.cmd(Doc::new().str("killCursors", self.name.as_str()).i64_arr("cursors", &[id]));
+                break;
+            }
             let r = self.cmd(Doc::new().i64("getMore", id).str("collection", self.name.as_str()))?;
             cur = get(&r, "cursor").cloned().unwrap_or_else(NJson::null);
             batch = "nextBatch";
@@ -474,20 +496,25 @@ impl NMongoCollection {
     }
     pub fn findOne(&self, filter: NJson) -> Result<Option<NJson>, Str> { Ok(self.find(filter, 1)?.into_iter().next()) }
     fn update(&self, filter: NJson, update: NJson, multi: bool) -> Result<i64, Str> {
-        let u = Doc::new().doc("q", json_to_bson(&filter)).doc("u", json_to_bson(&update)).bool("multi", multi).end();
+        let d = Doc::new().doc("q", filter_doc(&filter).map_err(s)?);
+        let d = match &*update.0 {
+            J::Arr(stages) => d.arr("u", stages.iter().map(json_to_bson).collect()),     // an aggregation pipeline
+            _ => d.doc("u", filter_doc(&update).map_err(|_| s("mongo: an update must be a Json object like {\"$set\": {...}} or a pipeline (a list)".into()))?),
+        };
+        let u = d.bool("multi", multi).end();
         Ok(num(get(&self.cmd(Doc::new().str("update", self.name.as_str()).arr("updates", vec![u]))?, "n")))
     }
     /// How many documents matched.
     pub fn updateOne(&self, filter: NJson, update: NJson) -> Result<i64, Str> { self.update(filter, update, false) }
     pub fn updateMany(&self, filter: NJson, update: NJson) -> Result<i64, Str> { self.update(filter, update, true) }
     fn delete(&self, filter: NJson, limit: i32) -> Result<i64, Str> {
-        let q = Doc::new().doc("q", json_to_bson(&filter)).i32("limit", limit).end();
+        let q = Doc::new().doc("q", filter_doc(&filter).map_err(s)?).i32("limit", limit).end();
         Ok(num(get(&self.cmd(Doc::new().str("delete", self.name.as_str()).arr("deletes", vec![q]))?, "n")))
     }
     pub fn deleteOne(&self, filter: NJson) -> Result<i64, Str> { self.delete(filter, 1) }
     pub fn deleteMany(&self, filter: NJson) -> Result<i64, Str> { self.delete(filter, 0) }
     pub fn count(&self, filter: NJson) -> Result<i64, Str> {
-        Ok(num(get(&self.cmd(Doc::new().str("count", self.name.as_str()).doc("query", json_to_bson(&filter)))?, "n")))
+        Ok(num(get(&self.cmd(Doc::new().str("count", self.name.as_str()).doc("query", filter_doc(&filter).map_err(s)?))?, "n")))
     }
     pub fn drop(&self) -> Result<(), Str> {
         match self.cmd(Doc::new().str("drop", self.name.as_str())) {
@@ -530,5 +557,18 @@ mod tests {
         assert_eq!(decimal128(&d), "123.45");
         assert!(bson_to_json(b"\x05\x00\x00\x00").is_err());
         assert!(bson_to_json(b"\x0d\x00\x00\x00\x02a\x00\xff\xff\xff\x7f\x00").is_err());
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    #[test] fn mongo_filters_must_be_documents() {
+        assert!(filter_doc(&NJson::ofInt(5)).is_err());
+        assert!(filter_doc(&NJson::parse(Str::from("{\"a\": 1}")).unwrap()).is_ok());
+    }
+    #[test] fn mongo_write_concern_errors_are_errors() {
+        let r = NJson::parse(Str::from(r#"{"ok": 1, "n": 1, "writeConcernError": {"code": 64, "errmsg": "waiting for replication timed out"}}"#)).unwrap();
+        assert!(reply_error(&r).unwrap().contains("replication"));
     }
 }

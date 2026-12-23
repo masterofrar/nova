@@ -64,6 +64,13 @@ fn pct_decode(s: &str) -> Result<String, String> {
 /// are optional; user and password may be %-escaped). `sqlite:` and `odbc:` keep the rest as is,
 /// in `database`.
 pub fn parse_db_url(url: &str) -> Result<DbUrl, String> {
+    // a plain SQLite path: app.db, data/shop.sqlite, C:\data\app.db, :memory:
+    let lower = url.to_ascii_lowercase();
+    if !url.contains("://") && !lower.starts_with("sqlite:") && !lower.starts_with("odbc:")
+        && (url == ":memory:" || [".db", ".sqlite", ".sqlite3", ".db3"].iter().any(|e| lower.ends_with(e))) {
+        return Ok(DbUrl { scheme: "sqlite".into(), user: String::new(), password: String::new(), host: String::new(),
+                          port: None, database: url.to_string(), options: vec![] });
+    }
     let bad = || format!("'{}' isn't a database URL (it starts with one of: {})", redact(url), SCHEMES);
     let colon = url.find(':').ok_or_else(bad)?;
     let scheme = url[..colon].to_ascii_lowercase();
@@ -278,10 +285,10 @@ impl Link {
             match TcpStream::connect_timeout(&a, left) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    let t = u.timeout();
-                    let _ = s.set_read_timeout(Some(t));
-                    let _ = s.set_write_timeout(Some(t));
-                    return Ok(Link { wire: Wire::Plain(s), buf: vec![], pos: 0, timeout: t, what });
+                    // connectTimeout covers the login too; drivers switch to `timeout` after it
+                    let _ = s.set_read_timeout(Some(ct));
+                    let _ = s.set_write_timeout(Some(ct));
+                    return Ok(Link { wire: Wire::Plain(s), buf: vec![], pos: 0, timeout: ct, what });
                 }
                 Err(e) => last = format!("{}: can't connect to {}:{}: {}", what, host, port, e),
             }
@@ -301,6 +308,14 @@ impl Link {
         Ok(())
     }
     pub fn is_tls(&self) -> bool { matches!(self.wire, Wire::Tls(_)) }
+    /// The time each later network call may take (after the login).
+    pub fn use_timeout(&mut self, t: Duration) {
+        self.timeout = t;
+        match &self.wire {
+            Wire::Plain(s) => { let _ = s.set_read_timeout(Some(t)); let _ = s.set_write_timeout(Some(t)); }
+            Wire::Tls(x) => x.set_timeout(Some(t)),
+        }
+    }
 
     fn fill(&mut self) -> Result<(), String> {
         if self.pos > 0 && self.pos == self.buf.len() { self.buf.clear(); self.pos = 0; }
@@ -669,4 +684,30 @@ pub fn one_shot(reply: Vec<u8>) -> u16 {
         }
     });
     port
+}
+
+/// A made-up server that accepts and then says nothing, for timeout tests.
+#[cfg(test)]
+pub fn silent() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || { if let Ok((s, _)) = l.accept() { std::thread::sleep(Duration::from_secs(20)); drop(s); } });
+    port
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    #[test] fn plain_sqlite_paths() {
+        let u = parse_db_url("data/app.db").unwrap();
+        assert_eq!((u.scheme.as_str(), u.database.as_str()), ("sqlite", "data/app.db"));
+        assert_eq!(parse_db_url(":memory:").unwrap().scheme, "sqlite");
+        assert!(parse_db_url("nope").is_err());
+    }
+    #[test] fn connect_timeout_covers_the_login() {
+        let started = Instant::now();
+        let r = open_driver(&format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&connectTimeout=1&timeout=30", silent()));
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
 }

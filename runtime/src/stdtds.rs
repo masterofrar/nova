@@ -698,6 +698,7 @@ fn connect_once(u: &DbUrl, mode: TlsMode, host: &str, port: u16) -> Result<Tds, 
         t.link.wire = Wire::Tls(Box::new(stream));
     }
     t.login(u, &host)?;
+    t.link.use_timeout(u.timeout());
     Ok(t)
 }
 

@@ -132,6 +132,7 @@ impl NRedis {
         }
         let db = u.database.trim_matches('/');
         if !db.is_empty() && db != "0" { r.call(&["SELECT", db])?; }
+        if let Some(c) = r.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { c.link.use_timeout(u.timeout()); }
         Ok(r)
     }
     fn call(&self, args: &[&str]) -> Result<NJson, Str> {

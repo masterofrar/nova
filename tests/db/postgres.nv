@@ -21,7 +21,7 @@ fun main() {
         Json.of(7), Json.of(9007199254740993), Json.of("12345678901234567890123"), Json.of(1.5), Json.of(true),
         Json.of("سلام 👋 'quoted' ?"), Json.of("2024-05-06T07:08:09Z"), Json.of("\\x0102ff"), Json.parse("""{"a": [1, 2]}""")!!,
         Json.ofNull())!!
-    println("inserted $n")
+    println("inserted $n, id ${db.lastInsertId()}")
     val row = db.queryOne("select small, big, huge, f, ok, name, at at time zone 'UTC' as at_utc, raw, doc, maybe from nova_t")!!!!
     println(row)
     println("question mark kept: " + db.queryOne("select '?' as q, ? as p", Json.of("x"))!!!!.toString())
@@ -63,6 +63,7 @@ fun main() {
         Ok(0)
     }
     println("pool after an aborted transaction: ${stuck.isOk()} ${one.use { d -> d.queryOne("select 1 as one") }}")
+    println("plain path: ${Db.connect(Fs.tempDir() + "/nova-plain.db")!!.kind()}")
     val pool = Db.pool(url, 3)!!
     val pid = pool.use { d -> d.queryOne("select pg_backend_pid() as pid") }!!!!.get("pid")!!
     db.queryOne("select pg_terminate_backend(?::int) as gone", pid)!!

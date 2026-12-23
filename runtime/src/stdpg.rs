@@ -277,6 +277,7 @@ pub fn connect_pg(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
     pg.login().map_err(|e| if e.contains("28P01") || e.contains("password authentication failed") {
         format!("{} -- check the user name and password", e)
     } else { e })?;
+    pg.link.use_timeout(u.timeout());
     Ok(Box::new(pg))
 }
 
@@ -284,7 +285,20 @@ impl SqlDriver for Pg {
     fn execute(&mut self, sql: &str, p: &[NJson]) -> Result<i64, String> { Ok(self.run(sql, p, false)?.1) }
     fn query(&mut self, sql: &str, p: &[NJson]) -> Result<Vec<NJson>, String> { Ok(self.run(sql, p, true)?.0) }
     fn script(&mut self, sql: &str) -> Result<(), String> { self.simple(sql) }
-    fn last_insert_id(&mut self) -> i64 { 0 }
+    /// The value the last `serial`/identity insert took (lastval()); 0 when there was none.
+    fn last_insert_id(&mut self) -> i64 {
+        // lastval() fails when no sequence was used yet; inside a transaction a savepoint keeps that harmless
+        let guard = self.status == b'T';
+        if guard && self.simple("SAVEPOINT nova_lastval").is_err() { return 0; }
+        let v = self.run("select lastval() as id", &[], true).ok()
+            .and_then(|(rows, _)| rows.into_iter().next())
+            .and_then(|r| match &*r.0 { J::Obj(o) => o.first().map(|(_, v)| v.clone()), _ => None })
+            .and_then(|v| match &*v.0 { J::Int(n) => Some(*n), _ => None });
+        if guard {
+            if v.is_some() { let _ = self.simple("RELEASE SAVEPOINT nova_lastval"); } else { let _ = self.simple("ROLLBACK TO SAVEPOINT nova_lastval"); }
+        }
+        v.unwrap_or(0)
+    }
     fn begin(&mut self) -> Result<(), String> { self.simple("BEGIN") }
     fn commit(&mut self) -> Result<(), String> {
         // PostgreSQL answers COMMIT of a transaction a failed statement aborted with "ROLLBACK"

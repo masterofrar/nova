@@ -495,15 +495,19 @@ pub fn connect_mysql(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
     let link = Link::connect("mysql", &host, u.port.unwrap_or(3306), u)?;
     let mut my = My { link, seq: 0, last_id: 0, broken: false, tls: false, status: 0 };
     my.login(u, mode, &host).map_err(|e| if e.contains("(1045)") { format!("{} -- check the user name and password", e) } else { e })?;
+    my.link.use_timeout(u.timeout());
     Ok(Box::new(my))
 }
 
 impl SqlDriver for My {
+    // without parameters, the text protocol: some statements can't be prepared (error 1295)
     fn execute(&mut self, sql: &str, p: &[NJson]) -> Result<i64, String> {
-        match self.prepared(sql, p, false) { Ok(r) => Ok(r.1), Err(e) => self.fail(e) }
+        let r = if p.is_empty() && rewrite_placeholders(sql, Style::Question).1 == 0 { self.text_query(sql) } else { self.prepared(sql, p, false) };
+        match r { Ok(r) => Ok(r.1), Err(e) => self.fail(e) }
     }
     fn query(&mut self, sql: &str, p: &[NJson]) -> Result<Vec<NJson>, String> {
-        match self.prepared(sql, p, true) { Ok(r) => Ok(r.0), Err(e) => self.fail(e) }
+        let r = if p.is_empty() && rewrite_placeholders(sql, Style::Question).1 == 0 { self.text_query(sql) } else { self.prepared(sql, p, true) };
+        match r { Ok(r) => Ok(r.0), Err(e) => self.fail(e) }
     }
     fn script(&mut self, sql: &str) -> Result<(), String> {
         match self.text_query(sql) { Ok(_) => Ok(()), Err(e) => self.fail(e) }
@@ -647,5 +651,19 @@ pub mod login_tests_support {
         for s in ["def", "db", "t", "t", name, name] { c.push(s.len() as u8); c.extend_from_slice(s.as_bytes()); }
         c.push(0x0c); c.extend_from_slice(&45u16.to_le_bytes()); c.extend_from_slice(&10u32.to_le_bytes()); c.push(0xfd); c.extend_from_slice(&[0, 0, 0, 0, 0]);
         c
+    }
+}
+
+#[cfg(test)]
+mod text_protocol_tests {
+    use super::*;
+    use super::login_tests_support::*;
+    #[test] fn mysql_execute_without_parameters_uses_the_text_protocol() {
+        let mut r = handshake();
+        r.extend(pkt(2, &[0, 0, 0, 2, 0, 0, 0]));
+        r.extend(pkt(1, &[0, 3, 0, 2, 0, 0, 0]));           // OK: 3 rows changed (a COM_QUERY answer)
+        let port = one_shot(r);
+        let mut c = connect_mysql(&parse_db_url(&format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=2", port)).unwrap()).unwrap();
+        assert_eq!(c.execute("update t set a = 1", &[]), Ok(3));
     }
 }
