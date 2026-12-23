@@ -1776,4 +1776,90 @@ mod tests {
         writer.join().unwrap().unwrap();
         echo.join().unwrap();
     }
+
+    // ------------------------------------------------ temporary probes
+    fn say(start: Instant, what: &str) { println!("PROBE {:6} ms  {what}", start.elapsed().as_millis()); }
+
+    #[cfg(windows)]
+    fn poll_raw(raw: usize, events: i16, ms: i32) -> (i32, i16) {
+        #[repr(C)] struct Fd { fd: usize, events: i16, revents: i16 }
+        #[link(name = "ws2_32")]
+        unsafe extern "system" { fn WSAPoll(fds: *mut Fd, n: u32, timeout: i32) -> i32; }
+        let mut f = Fd { fd: raw, events, revents: 0 };
+        let n = unsafe { WSAPoll(&mut f, 1, ms) };
+        (n, f.revents)
+    }
+    #[cfg(windows)] const POLLS: [(&str, i16); 2] = [("write", 0x10), ("read", 0x100)];
+    #[cfg(unix)]
+    fn poll_raw(raw: i32, events: i16, ms: i32) -> (i32, i16) {
+        #[repr(C)] struct Fd { fd: i32, events: i16, revents: i16 }
+        unsafe extern "C" { fn poll(fds: *mut Fd, n: usize, timeout: i32) -> i32; }
+        let mut f = Fd { fd: raw, events, revents: 0 };
+        let n = unsafe { poll(&mut f, 1, ms) };
+        (n, f.revents)
+    }
+    #[cfg(unix)] const POLLS: [(&str, i16); 2] = [("write", 0x4), ("read", 0x1)];
+
+    #[test] fn probe_1_poll_after_shutdown() {
+        use std::net::Shutdown;
+        for (what, how) in [("both", Shutdown::Both), ("write", Shutdown::Write), ("read", Shutdown::Read)] {
+            for full in [true, false] {
+                for (wants, events) in POLLS {
+                    let start = Instant::now();
+                    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                    let _peer = l.accept().unwrap().0;
+                    c.set_nonblocking(true).unwrap();
+                    let mut sent = 0;
+                    if full {
+                        for _ in 0..3 { while let Ok(n) = (&c).write(&[1; 16384]) { sent += n; } std::thread::sleep(SECOND / 20); }
+                    }
+                    let before = poll_raw(raw_of(&c), events, 0);
+                    let c2 = c.try_clone().unwrap();
+                    let waiter = std::thread::spawn(move || { let r = poll_raw(raw_of(&c2), events, 3000); (r, Instant::now()) });
+                    std::thread::sleep(SECOND / 5);
+                    let at = Instant::now();
+                    let shut = c.shutdown(how);
+                    let (r, end) = waiter.join().unwrap();
+                    let again = poll_raw(raw_of(&c), events, 1000);
+                    let w = (&c).write(&[1; 10]).map_err(|e| (e.kind(), e.raw_os_error()));
+                    let rd = (&c).read(&mut [0; 10]).map_err(|e| (e.kind(), e.raw_os_error()));
+                    say(start, &format!("shutdown({what}) full={full} ({sent} bytes) poll({wants}): before {before:?}, waiting {r:?} {} ms after, new {again:?}, shutdown {shut:?}, write {w:?}, read {rd:?}",
+                        end.saturating_duration_since(at).as_millis()));
+                }
+            }
+        }
+    }
+
+    #[test] fn probe_2_trace() {
+        for own in OWN {
+            let start = Instant::now();
+            let (c, _s) = pair(*own);
+            say(start, &format!("own={own} connected"));
+            let c1 = c.clone();
+            std::thread::spawn(move || { let r = c1.write_all_bytes(&vec![1; 3 * BIG]); say(start, &format!("stuck writer ended: {r:?}")); });
+            std::thread::sleep(SECOND / 2);
+            let c2 = c.clone();
+            std::thread::spawn(move || { let r = c2.write_all_bytes(b"x"); say(start, &format!("waiting writer ended: {r:?}")); });
+            let c3 = c.clone();
+            std::thread::spawn(move || { let r = c3.read_some(&mut [0; 10]); say(start, &format!("reader ended: {r:?}")); });
+            std::thread::sleep(SECOND / 2);
+            let c4 = c.clone();
+            std::thread::spawn(move || {
+                say(start, "closing: the turn");
+                c4.turns.change(|s| s.ended = Some(CLOSED));
+                let mut e = c4.engine.lock().unwrap();
+                say(start, "closing: has the engine");
+                e.close();
+                drop(e);
+                say(start, "closing: the engine is closed");
+                let r = c4.sock.shutdown(std::net::Shutdown::Both);
+                say(start, &format!("closing: shutdown {r:?}"));
+            });
+            for _ in 0..4 {
+                std::thread::sleep(SECOND);
+                say(start, &format!("poll write {:?}, read {:?}, engine free: {}", poll_raw(c.raw, POLLS[0].1, 0), poll_raw(c.raw, POLLS[1].1, 0), c.engine.try_lock().is_ok()));
+            }
+        }
+    }
 }

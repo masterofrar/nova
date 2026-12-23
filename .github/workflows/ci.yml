@@ -28,12 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04,     target: linux-x64,     arch: x86-64 }
-          - { os: ubuntu-24.04-arm, target: linux-arm64,   arch: ARM64 }
           - { os: windows-2025,     target: windows-x64,   arch: x86-64 }
           - { os: windows-11-arm,   target: windows-arm64, arch: ARM64 }
-          - { os: macos-15-intel,   target: macos-x64,     arch: x86-64 }
-          - { os: macos-15,         target: macos-arm64,   arch: ARM64 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -43,56 +39,14 @@ jobs:
       - name: SQLite and gdb (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev gdb p7zip-full zip
-      - name: Targets this machine can build
-        run: python nova targets
-      - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
+      - name: Probe (temporary)
+        timeout-minutes: 12
         working-directory: runtime
-        run: cargo test --release --lib
-      - name: Test suite (with the internet tests)
-        run: python tests/run_tests.py
-        env:
-          NOVA_NET_TESTS: "1"
-      - name: Release build is native code for ${{ matrix.arch }}
-        shell: bash
-        run: |
-          python nova build examples/hello.nv --release -o hello
-          exe=hello; [ -f hello.exe ] && exe=hello.exe
-          python tools/exe_arch.py "$exe" --expect "${{ matrix.arch }}"
-          ./"$exe"
-      - name: SIMD + CPU features in an optimized build
-        shell: bash
-        run: |
-          python nova build tests/run/platform_simd.nv --release -o simd
-          exe=simd; [ -f simd.exe ] && exe=simd.exe
-          ./"$exe" > simd.txt
-          diff --strip-trailing-cr tests/run/platform_simd.out simd.txt
-      - name: Installer (macOS / Linux) puts a working nova on the PATH
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          NOVA_SOURCE: ${{ github.workspace }}
-          NOVA_HOME: ${{ runner.temp }}/nova-home
-        run: |
-          sh install.sh --no-warmup --no-vscode
-          "$NOVA_HOME/bin/nova" run examples/hello.nv
-          sh install.sh --uninstall
-          test ! -e "$NOVA_HOME"
-      - name: Installer (Windows) puts a working nova on the PATH
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          NOVA_SOURCE: ${{ github.workspace }}
-          NOVA_HOME: ${{ runner.temp }}\nova-home
-        run: |
-          ./install.ps1 -NoWarmup -NoVSCode
-          & "$env:NOVA_HOME\bin\nova.cmd" run examples/hello.nv
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (-not ([Environment]::GetEnvironmentVariable("Path", "User") -split ";" -contains "$env:NOVA_HOME\bin")) { throw "not on PATH" }
-          ./install.ps1 -Uninstall
-          if (Test-Path $env:NOVA_HOME) { throw "not removed" }
+        run: cargo test --release --lib probe_ -- --nocapture --test-threads=1
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
+    if: false     # temporary
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     steps:
@@ -117,6 +71,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
+    if: false     # temporary
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     steps:
@@ -141,6 +96,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Linux -> Android
   android:
+    if: false     # temporary
     name: android (x86-64 on the emulator; ARM64 and ARMv7 built)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -212,6 +168,7 @@ jobs:
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
+    if: false     # temporary
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     services:
@@ -255,6 +212,7 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
+    if: false     # temporary
     name: macos-universal (lipo)
     runs-on: macos-15
     steps:
@@ -278,6 +236,7 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
+    if: false     # temporary
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     continue-on-error: true
