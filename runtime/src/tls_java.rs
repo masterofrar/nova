@@ -35,11 +35,14 @@ struct Trust { context: Global, manager: Global }
 fn trust(e: &Env, opts: &ClientOptions) -> Result<Arc<Trust>, String> {
     type Kept = (Vec<String>, bool, Arc<Trust>);
     static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-    let kept = |k: &Kept| k.0 == opts.roots_pem && k.1 == opts.only_these_roots;
+    let mut roots = opts.roots_pem.clone();             // an app may call Http.trust with the same one again and again
+    roots.sort();
+    roots.dedup();
+    let kept = |k: &Kept| k.0 == roots && k.1 == opts.only_these_roots;
     if let Some(k) = KEPT.lock().unwrap().iter().find(|k| kept(k)) { return Ok(k.2.clone()); }
 
     let new = e.scope(|| {
-        let store = if opts.roots_pem.is_empty() && !opts.only_these_roots { Obj::NULL } else { key_store(e, opts)? };
+        let store = if roots.is_empty() && !opts.only_these_roots { Obj::NULL } else { key_store(e, &roots, opts.only_these_roots)? };
         let managers = trust_managers(e, store)?;
         let context = e.call_static_object(c"javax/net/ssl/SSLContext", c"getInstance", c"(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;",
                                            &[text(e, "TLS")])?;
@@ -50,7 +53,7 @@ fn trust(e: &Env, opts: &ClientOptions) -> Result<Arc<Trust>, String> {
     let mut all = KEPT.lock().unwrap();
     if !all.iter().any(kept) {
         if all.len() == 8 { all.remove(0); }
-        all.push((opts.roots_pem.clone(), opts.only_these_roots, new.clone()));
+        all.push((roots, opts.only_these_roots, new.clone()));
     }
     Ok(new)
 }
@@ -74,7 +77,7 @@ fn empty_store(e: &Env, kind: Value) -> Result<Obj, String> {
 }
 
 /// The extra certificates, and the system's unless only the extra ones count.
-fn key_store(e: &Env, opts: &ClientOptions) -> Result<Obj, String> {
+fn key_store(e: &Env, roots: &[String], only_these: bool) -> Result<Obj, String> {
     let kind = e.call_static_object(c"java/security/KeyStore", c"getDefaultType", c"()Ljava/lang/String;", &[])?;
     let store = empty_store(e, Value { l: kind })?;
     let add = |name: &str, certificate: Obj| {
@@ -82,7 +85,7 @@ fn key_store(e: &Env, opts: &ClientOptions) -> Result<Obj, String> {
                     &[text(e, name), Value { l: certificate }])
     };
     let mut n = 0;
-    for pem in &opts.roots_pem {
+    for pem in roots {
         let certificates = pem_blocks(pem, "CERTIFICATE");
         if certificates.is_empty() { return Err("the trusted certificate text has no PEM certificate in it".into()); }
         for der in certificates {
@@ -90,7 +93,7 @@ fn key_store(e: &Env, opts: &ClientOptions) -> Result<Obj, String> {
             n += 1;
         }
     }
-    if opts.only_these_roots {
+    if only_these {
         if n == 0 { return Err("only the given certificates are to be trusted, and there are none".into()); }
         return Ok(store);
     }

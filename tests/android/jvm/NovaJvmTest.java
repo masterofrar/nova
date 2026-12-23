@@ -253,14 +253,17 @@ public class NovaJvmTest {
             has("didn't answer like a TLS server", errorOf(() -> tls("plain", SHOP, null, "also")));
         });
         check("tlsSilentServer", () -> {
-            long start = System.nanoTime();
-            has("timed out", errorOf(() -> tls("silent", SHOP, null, "also")));
-            long ms = (System.nanoTime() - start) / 1_000_000;
-            if (ms < 1900 || ms > 3000) throw new AssertionError("it took " + ms + " ms");
+            for (String server : new String[] {"silent", "drips"}) {
+                long start = System.nanoTime();
+                has("timed out", errorOf(() -> tls(server, SHOP, null, "also")));
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                if (ms < 1900 || ms > 3000) throw new AssertionError(server + " took " + ms + " ms");
+            }
         });
         check("https", () -> {
             String web = "https://localhost:" + port("web");
             has(UNKNOWN, errorOf(() -> nova.n_httpGet(web + "/hello?name=1", 1)));
+            has(UNKNOWN, errorOf(() -> nova.n_httpGet("https://localhost:" + port("webUdp") + "/hello", 3)));
             nova.n_trustForHttp(file("ca.pem"));
             same("HTTP/1.1 200 hello 1", nova.n_httpGet(web + "/hello?name=1", 1));
             same("HTTP/2 200 hello 2", nova.n_httpGet(web + "/hello?name=2", 2));

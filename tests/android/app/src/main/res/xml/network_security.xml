@@ -3,7 +3,7 @@
      certificate has to fail; and with rules like this, Android refuses checks that don't name a host. -->
 <network-security-config>
     <domain-config>
-        <domain>www.google.com</domain>
+        <domain includeSubdomains="false">www.google.com</domain>
         <pin-set>
             <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
         </pin-set>

@@ -236,6 +236,7 @@ fn b64(t: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg_attr(any(target_os = "android", feature = "jvm"), allow(dead_code))]
 fn alpn_wire(protos: &[String]) -> Vec<u8> {
     let mut w = Vec::new();
     for p in protos { if !p.is_empty() && p.len() < 256 { w.push(p.len() as u8); w.extend_from_slice(p.as_bytes()); } }

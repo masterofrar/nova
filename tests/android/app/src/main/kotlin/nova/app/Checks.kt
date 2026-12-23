@@ -141,10 +141,12 @@ object Checks {
             has("didn't answer like a TLS server", errorOf { tls("plain") })
         },
         check("tlsSilentServer") {
-            val start = System.nanoTime()
-            has("timed out", errorOf { tls("silent") })
-            val ms = (System.nanoTime() - start) / 1_000_000
-            if (ms !in 1900..3000) throw AssertionError("it took $ms ms")
+            for (server in listOf("silent", "drips")) {
+                val start = System.nanoTime()
+                has("timed out", errorOf { tls(server) })
+                val ms = (System.nanoTime() - start) / 1_000_000
+                if (ms !in 1900..3000) throw AssertionError("$server took $ms ms")
+            }
         },
         check("publicSites") {                     // with the certificates that Android has, and its own ALPN and HTTP/3
             has("HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 1))
@@ -158,6 +160,7 @@ object Checks {
         check("https") {
             val web = "https://$HOST:${port("web")}/hello"
             has(UNKNOWN, errorOf { Androidlib.httpGet(web, 1) })
+            has(UNKNOWN, errorOf { Androidlib.httpGet("https://$HOST:${port("webUdp")}/hello", 3) })
             Androidlib.trustForHttp(servers.getString("ca"))
             same("HTTP/1.1 200 hello 1", Androidlib.httpGet("$web?name=1", 1))
             same("HTTP/${if (has13) "2" else "1.1"} 200 hello 2", Androidlib.httpGet("$web?name=2", 2))

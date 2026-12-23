@@ -10,7 +10,7 @@ test on this machine's Java; CI starts them for the app on the emulator.
 Most servers say how the client connected, in a line like "TLSv1.3 sni=shop.nova.test alpn=echo/1",
 and then send back what they get.
 """
-import json, os, selectors, socket, ssl, subprocess, sys, tempfile, threading
+import json, os, selectors, socket, ssl, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -91,6 +91,14 @@ def silent(s):
     s.recv(65536)
 
 
+def drips(s):
+    """Sends its answer a byte at a time, so slowly that it never gets there."""
+    s.recv(65536)
+    for byte in b"\x16\x03\x03\x10" + bytes(60):
+        s.sendall(bytes([byte]))
+        time.sleep(0.3)
+
+
 def drops(s):
     """Closes in the middle of the handshake."""
     s.recv(65536)
@@ -157,7 +165,7 @@ def start(d):
         "public12": echo(context(d, "public", highest=V12)), "public13": echo(context(d, "public", lowest=V13)),
         "expired": echo(context(d, "expired")), "other": echo(context(d, "other")),
         "closes": closes(good, True), "cuts": closes(good, False),
-        "silent": listen(silent), "drops": listen(drops), "plain": listen(plain), "sql": sql_server(d),
+        "silent": listen(silent), "drips": listen(drips), "drops": listen(drops), "plain": listen(plain), "sql": sql_server(d),
     }
     exe = file("h3_server")
     subprocess.run([sys.executable, os.path.join(ROOT, "nova"), "build", os.path.join(HERE, "h3_server.nv"), "-o", exe],
