@@ -9,31 +9,41 @@
   between a program and its server could pose as that server. Affected: HTTPS and other TLS
   connections on macOS in 1.0 to 1.3, and HTTP/3 requests on every system in 1.2 and 1.3
   (`Http.setHttp3(true)`; it is off by default). TLS over TCP on Linux and Windows was never
-  affected. The server's messages now have to come once each and in order, and an error in the
-  handshake ends the connection for good.
-- HTTP/3 requests could go over a connection, or resume a session, that was made under other trust
-  settings: after `Http.acceptInvalidCertificates(true)` and back to `false`, a server from before
-  was still used unchecked. Connections and sessions are now kept apart by trust settings.
-  Affected: programs that change these settings while they run and use HTTP/3 (1.2 and 1.3).
+  affected. The server's messages now have to come once each and in order.
+- An error in an HTTP/3 handshake closed the connection, but a right message after it could open it
+  again. It is final now, on both sides. Affected: HTTP/3 clients and servers in 1.2 and 1.3.
+- Nova's HTTP/3 server ran requests that arrived before the client's last handshake message, which
+  confirms that both sides saw the same handshake. It now waits for that message. Affected: servers
+  with `setHttp3(true)` in 1.2 and 1.3. Only the client that had made the connection could send such
+  a request, so this let nobody else in.
+- After `Http.acceptInvalidCertificates(true)` and back to `false`, HTTP/3 requests could still go
+  over a connection made without a check, or resume such a session. Connections and sessions are now
+  kept apart by trust settings. Affected: programs that switch this setting while they run and use
+  HTTP/3 (1.2 and 1.3).
 - Two threads that wrote to one TLS connection at the same time, or a write after one that had
   timed out, could lose or mix data. Writers now take turns, in the order in which they came, and
-  after a write that stopped part-way the connection takes no more. Affected: all systems.
-- On Windows, a read or write that waited on a TLS connection went on waiting after another thread
-  had closed it. Closing now ends every wait.
+  after a write that stopped part-way the connection takes no more. Affected: all systems, up to
+  1.3.
+- On Windows, closing a connection didn't end what other threads and tasks were waiting for on it:
+  reads and writes on TLS connections, and async ones (`read`, `readLine`, `write`, `writeLine`,
+  `writeBytes` in async code) on plain TCP connections too. Closing now ends them. Affected:
+  programs on Windows, up to 1.3. A blocking `read` on a plain TCP connection still isn't ended
+  there.
 
 **Android**
 
 - `nova build lib.nv --lib --target android` makes a Nova library for Android apps (Android 7 and
   newer): the native libraries for ARM64, ARMv7 and x86-64, and a Kotlin file that calls them.
   `Result` errors and errors that would stop a program arrive as a `NovaException`. HTTPS goes
-  through Android's own TLS, SQLite is built in when the library uses it, and files, the time zone
-  and `println` follow the app. See "Android" in the README.
+  through Android's own TLS (HTTP/3 through Nova's), SQLite is built in when the library uses it,
+  and files, the time zone and `println` follow the app. See "Android" in the README.
 - `nova build` stops when a 64-bit library isn't ready for phones with 16 KB memory pages.
 - `nova run app.nv --target android-x64` (or `android-arm64`) runs a program on the emulator or
   a phone through `adb`. `when (os)` and `@platform` know `Android`.
 - A sample app (`examples/android`), which CI also builds as an APK to install.
-- Tested on emulators with Android 14 and Android 7. The ARM64 and ARMv7 libraries are built and
-  checked, but haven't run on a phone yet.
+- Tested on x86-64 emulators: the suite's programs on Android 14, and a test app and the sample
+  app on Android 14 and Android 7. The ARM64 and ARMv7 libraries are built and checked, but
+  haven't run on a phone yet.
 
 **Fixes**
 

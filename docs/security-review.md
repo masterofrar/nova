@@ -83,32 +83,46 @@ somebody else's, so whoever sat between a program and its server could pose as t
 affected every HTTP/3 request in 1.2 and 1.3 (HTTP/3 is off by default) and TLS clients on macOS
 in 1.0 to 1.3. TLS over TCP on Linux and Windows uses the system's TLS and wasn't affected. Now
 each message must come once and in its place, and Finished counts only after the signature and the
-certificate have been checked, or after a session ticket from a checked connection. The same
-change refuses handshake data at the wrong encryption level, and the HTTP/3 server no longer reads
-requests before the client's Finished. The review for 1.2 listed these checks as sound, and was
-wrong: it looked at what each check does, not at whether a server can skip it.
+certificate have been checked, or after a session ticket from a checked connection. Handshake data
+at the wrong encryption level is refused too. The review for 1.2 listed these checks as sound, and
+was wrong: it looked at what each check does, not at whether a server can skip it.
 
 **An error in the HTTP/3 handshake wasn't final.** A message out of order closed the connection,
-but a later Finished could open it again. The earlier checks still held, so this didn't let an
-impostor in on its own. A connection that is closing now takes nothing but the other side's close.
+but a later Finished could open it again. With the check above in place this let no impostor in:
+a server still had to prove itself. It affected clients and servers in 1.2 and 1.3. A connection
+that is closing now takes nothing but the other side's close.
 
-**HTTP/3 connections and sessions were reused under other trust settings.** They were kept by host
-and port alone. After `Http.acceptInvalidCertificates(true)` and back to `false`, or after a
-change of the trusted certificates, requests to a server from before went on unchecked. This
-affected programs that change these settings while they run and use HTTP/3 (1.2 and 1.3). The
-trust settings are now part of what a connection or a ticket is kept by, and an unchecked
-connection leaves no ticket.
+**The HTTP/3 server read requests before the client's Finished.** The client's Finished confirms
+that both sides saw the same handshake, and the standard (RFC 9001, 5.7) has a server wait for it.
+Nova's ran requests that arrived earlier. This affected servers with `setHttp3(true)` in 1.2 and
+1.3. Such a request needs the connection's keys, which only the client that made the connection has,
+and Nova's server doesn't ask clients for certificates, so nobody else could send one or read the
+answer, and no check of the client was skipped. The server now drops what comes too early, and the
+client sends it again.
+
+**Unchecked HTTP/3 connections and sessions were reused for checked requests.** Connections were
+kept by host and port alone, and session tickets by name and port. After
+`Http.acceptInvalidCertificates(true)` and back to `false`, requests to a server from before could
+go on unchecked. This affected programs that switch this setting while they run and use HTTP/3
+(connections in 1.2 and 1.3, sessions in 1.3). The trust settings, extra certificates included,
+are now part of what a connection or a ticket is kept by, and an unchecked connection leaves no
+ticket.
 
 **Writes on one TLS connection could mix.** When two threads wrote at the same time, or a write
-followed one that had timed out part-way, data was lost or mixed up, or the program stopped with an
-error. The other side saw wrong data from the right program; nothing became readable to others. This
-affected every system. Writers now take turns for a whole write, in the order in which they came,
-and after a write that was cut off the connection refuses further ones. Nova's TLS 1.3 client also
-sent a write's data twice when new keys arrived in the middle of it; it doesn't any more.
+followed one that had timed out part-way, data was lost or mixed up, or the program stopped with
+an error. The other side saw wrong data from the right program; nothing became readable to others.
+This affected every system, up to 1.3. Writers now take turns for a whole write, in the order in
+which they came, and after a write that was cut off the connection refuses further ones. Nova's
+TLS 1.3 client, used on macOS, also sent a write's data twice when new keys arrived in the middle
+of it (1.0 to 1.3); it doesn't any more.
 
-**Closing a TLS connection didn't end other threads' waits on Windows.** A thread that read or
-wrote without a timeout stayed stuck until the other side went away, which a hostile server could
-avoid doing.
+**Closing a connection didn't end waits on it on Windows.** After one thread had closed a
+connection, reads and writes that waited on it without a timeout stayed stuck until the other side
+went away, and a hostile one could simply stay. This affected programs on Windows, up to 1.3:
+reads and writes on TLS connections, blocking and async, and async ones on plain TCP connections
+(`read`, `readLine`, `write`, `writeLine` and `writeBytes` in async code). Closing now ends all of
+these. A *blocking* read on a plain TCP connection still isn't ended by `close()` on Windows; see
+"Still open".
 
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server
@@ -194,16 +208,18 @@ objects are freed at once. This was found before Android support was released.
   After each call into Java, Nova looks for an exception before it uses the result. Text crosses
   as UTF-16 with its length, so emoji and embedded zero characters arrive whole, and a lone
   surrogate becomes U+FFFD. Threads that Nova starts are attached to Java when they need it and
-  detached when they end. A stack that overflows can't be caught: endless recursion ends the app.
-  The Java tests run with `-Xcheck:jni`, which reports wrong use of JNI. The library doesn't check
-  who calls it: all code in an app shares one process and one set of rights.
+  detached when they end. Three things still end the app: a stack that overflows (endless
+  recursion), no memory left, and `Os.exit`. The Java tests run with `-Xcheck:jni`, which reports
+  wrong use of JNI. The library doesn't check who calls it: all code in an app shares one process
+  and one set of rights.
 - **Android: TLS with a check.** HTTPS, `wss://`, databases with `sslmode=verify-full` and HTTP/3
   have the certificate checked by Android, against its own list and the app's network security
-  settings (pins included). Certificates that the phone's user added don't count, as for other
-  apps. Whatever goes wrong on the way to a check is an error, never a pass. Nova checks the host
-  name once more itself, because Android 7's `SSLEngine` leaves that check out without saying so.
-  With `trust()` or `trustOnly()` Nova makes its own list, and the app's network security settings
-  don't apply to that connection.
+  settings (pins included). Certificates that the phone's user added don't count by default, as
+  for every app; an app's network security settings can allow them. With `trust()` or
+  `trustOnly()` Nova makes its own list for that connection: there the app's network security
+  settings don't apply, and the user's certificates never count. Whatever goes wrong on the way to
+  a check is an error, never a pass. Nova checks the host name once more itself, because Android
+  7's `SSLEngine` leaves that check out without saying so.
 - **Android: TLS without a check** (`acceptInvalidCertificates`, and the databases' default
   `sslmode=prefer`) uses Nova's own TLS 1.3 client. Doing it through Android would take a Java
   class that trusts everyone, which other code in the app could pick up by mistake and which
@@ -275,5 +291,7 @@ objects are freed at once. This was found before Android support was released.
   don't trust.
 - **Android on a real phone.** The ARM64 and ARMv7 libraries are built and checked in CI but
   haven't run on a phone yet; the tests run on x86-64 emulators.
+- **A blocking read on a plain TCP connection** isn't ended by `close()` from another thread on
+  Windows. It ends when the other side sends something or goes away, or at its timeout.
 - **HTTP/3 request handlers run on a thread each**, so a flood of requests is limited only by
   the stream and connection limits above.

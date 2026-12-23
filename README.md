@@ -1227,18 +1227,35 @@ behind them (network, database, files, cryptography, threads) is Nova. `nova bui
 native libraries and a Kotlin file that calls them, so there is no C and no glue code to write.
 The library runs on Android 7 (API 24) and newer.
 
-**What you need, once.** Install [Nova](#install) and [Android Studio](https://developer.android.com/studio).
-In Android Studio, open SDK Manager > SDK Tools, tick "NDK (Side by side)" and press Apply. Then
-give Rust the three kinds of phone processor, in a terminal (on Windows, PowerShell):
+The steps below go from nothing to a running app. Android Studio's menus move and change names from
+version to version. If one isn't where a step says, look for the thing in the step's title: the
+menu is only one way to it.
+
+**1. Install what you need, once.** That is [Nova](#install),
+[Android Studio](https://developer.android.com/studio), and in Android Studio the NDK, Android's
+compiler for native code: open Tools > SDK Manager (on the welcome screen: More Actions > SDK
+Manager), choose the tab "SDK Tools", tick "NDK (Side by side)" and press Apply. Then give Rust the
+three kinds of phone processor, in a terminal (on Windows, PowerShell):
 
 ```text
 rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
 ```
 
 Nova finds the NDK where Android Studio puts it. If yours is somewhere else, set
-`ANDROID_NDK_HOME` to its folder. `nova targets` shows whether everything is there.
+`ANDROID_NDK_HOME` to its folder. Everything is there when `nova targets` says "ready" for the
+three `android-` lines ("ready to build" is enough).
 
-**1. Write the library.** Kotlin sees the functions marked `@export`:
+**2. Make an empty app.** In Android Studio: New Project > Empty Activity, and fill in:
+
+- Package name: `com.example.myapp`
+- Minimum SDK: API 24
+- Build configuration language: Kotlin DSL
+
+Any empty app in Kotlin will do. If its package has another name, use that name in the `package`
+line of both Kotlin files below, and in the folders that they go into.
+
+**3. Write the library.** Put this file into the project's own folder, the one that has the folder
+`app` in it. Kotlin will see the functions marked `@export`:
 
 ```kotlin
 // shop.nv
@@ -1251,12 +1268,16 @@ fun findPrice(item: String): Result<Float, String> {
 }
 ```
 
-**2. Build it.** `--package` is the Kotlin package that the library gets. Add `--release` for the
-app that you publish: the libraries are then smaller and faster.
+**4. Build it,** in a terminal in that same folder (Android Studio has one: View > Tool Windows >
+Terminal):
 
 ```text
 nova build shop.nv --lib --target android --package com.example.shop
 ```
+
+`--package` is the Kotlin package that the library gets. It is the library's own, not the app's.
+Add `--release` for the app that you publish: the libraries are then smaller and faster. The
+command makes this:
 
 ```text
 shop-android/
@@ -1266,21 +1287,30 @@ shop-android/
   kotlin/com/example/shop/Shop.kt         what your code calls
 ```
 
-**3. Put it into the app.** Copy both folders, `jniLibs` and `kotlin`, into `app/src/main` of your
-Android Studio project, and copy them again after each build. (Or let Gradle read them from
-where they are, with two lines in `app/build.gradle.kts`, as the
-[sample app](examples/android/README.md) does.) If the library uses the network, add this line
-to `AndroidManifest.xml`, above `<application>`:
+**5. Copy both folders into the app,** and again after each build:
 
-```xml
-<uses-permission android:name="android.permission.INTERNET" />
+```text
+shop-android/jniLibs  ->  app/src/main/jniLibs
+shop-android/kotlin   ->  app/src/main/kotlin
 ```
 
-**4. Start it once,** in the app's `Application` class. Its name goes into the manifest too:
-`<application android:name=".ShopApp"`.
+(Or let Gradle read them from where they are, with two lines in `app/build.gradle.kts`, as the
+[sample app](examples/android/README.md) does.)
+
+**6. Add two libraries of Android's.** Open `app/build.gradle.kts` (the one in the folder `app`;
+there is another one above it) and put these lines inside the `dependencies { }` that is already
+there. Android Studio then offers "Sync Now": press it.
 
 ```kotlin
-// ShopApp.kt
+// app/build.gradle.kts, inside dependencies { }
+    implementation("androidx.activity:activity-ktx:1.10.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+```
+
+**7. Start Nova once.** Make a new file next to the app's `MainActivity.kt`:
+
+```kotlin
+// app/src/main/java/com/example/myapp/ShopApp.kt
 package com.example.myapp
 
 import android.app.Application
@@ -1294,15 +1324,27 @@ class ShopApp : Application() {
 }
 ```
 
-**5. Call it, off the main thread.** A call runs on the thread that makes it until it is done, and
+Android has to know about this class. In the manifest, add the `android:name` line to the
+`<application` that is there. The other line goes above `<application`; this app would run without
+it, but a library that uses the network needs it:
+
+```xml
+<!-- app/src/main/AndroidManifest.xml, two lines to add -->
+<uses-permission android:name="android.permission.INTERNET" />
+
+        android:name=".ShopApp"
+```
+
+**8. Call it, off the main thread.** A call runs on the thread that makes it until it is done, and
 an app whose main thread is busy stands still (after some seconds Android offers to close it).
-`Dispatchers.IO` is for this:
+`Dispatchers.IO` is for this. Replace everything in the `MainActivity.kt` that Android Studio made:
 
 ```kotlin
-// MainActivity.kt
+// app/src/main/java/com/example/myapp/MainActivity.kt
 package com.example.myapp
 
 import android.os.Bundle
+import android.view.Gravity
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
@@ -1316,6 +1358,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val view = TextView(this)
+        view.gravity = Gravity.CENTER
         setContentView(view)
         lifecycleScope.launch {
             view.text = try {
@@ -1329,8 +1372,9 @@ class MainActivity : ComponentActivity() {
 }
 ```
 
-This uses the libraries `androidx.activity:activity-ktx` and
-`org.jetbrains.kotlinx:kotlinx-coroutines-android`.
+**9. Press Run** (the green triangle), with a phone connected or an emulator chosen next to it. If
+there is none to choose, make one under Tools > Device Manager. The middle of the screen says
+"tea costs 2.5". Ask for "cake" instead of "tea", and it says "there is no cake in this shop".
 
 What an exported function can take and return:
 
@@ -1350,9 +1394,9 @@ For anything else, pass JSON text.
 
 Good to know:
 
-- **Errors never end the app.** An `Err`, and also an error that would stop a program (an index
-  out of range, a failed `!!`), arrives as a `NovaException`. The one exception is a function
-  that calls itself without end: when the stack is full, Android ends the app.
+- **Errors don't end the app.** An `Err`, and also an error that would stop a program (an index
+  out of range, a failed `!!`), arrives as a `NovaException`. What does end it: a function that
+  calls itself without end, until the stack is full; no memory left; and `Os.exit`.
 - `println` and `Log` write to Logcat, under the tag `Nova`.
 - `Os.homeDir()` is the app's own folder for files, and `Fs.tempDir()` its cache folder. The time
   zone is the phone's.
@@ -1366,7 +1410,8 @@ Good to know:
   database. That adds about 1.15 MB for each kind of phone. The first such build downloads
   SQLite's source from sqlite.org and checks its fingerprint; later ones need no internet. Without
   internet, Nova says which file to download and where to put it.
-- HTTPS uses Android's own TLS and certificates, and follows the app's network security settings.
+- HTTPS uses Android's own TLS (HTTP/3 uses Nova's). In both, Android checks the server's
+  certificate and follows the app's network security settings.
   Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
   settings. For them the system's certificates are read once each time the app starts, so a later
   change in the phone's settings counts from the next start.
@@ -1385,8 +1430,9 @@ Not there yet, or different on Android:
 - Nova can't call back into Kotlin, and screens can't be written in Nova.
 - There are no HTTPS servers (`listenTls`, `TlsListener`) and no ODBC. Starting other programs
   (`Process`) isn't supported in apps.
-- On Android 7 to 9, HTTPS uses TLS 1.2 and HTTP/1.1. A server that speaks only TLS 1.3 needs
-  Android 10.
+- On Android 7 to 9, Android's TLS stops at TLS 1.2, and HTTPS uses HTTP/1.1. A server that speaks
+  only TLS 1.3 needs Android 10. HTTP/3 (`Http.setHttp3(true)`) works on these versions too, as it
+  uses Nova's own TLS 1.3.
 - A server's certificate must list its names as alternative names, as public ones do. One that
   only has a common name is refused.
 - TLS without a certificate check (`acceptInvalidCertificates`, and a database's default
@@ -1484,9 +1530,12 @@ ordinary function, and the `Cpu.has` check sends calls to the portable path.
   (`python tests/run_tests.py --target linux-arm64`)
 - a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
   RISC-V and 32-bit ARM jobs
-- on Android emulators (Android 14 and 7): the whole suite as programs, a test app that calls Nova
-  from Kotlin, and the sample app. The ARM64 and ARMv7 libraries are built and checked as files, and Android
-  libraries are also built on Windows
+- on an Android 14 emulator: the suite's programs (`python tests/run_tests.py --target
+  android-x64`) without the two for TLS and HTTP/3, which need an app around them; a test app that
+  calls Nova from Kotlin and covers those; the sample app; and the app from the
+  [Android](#android) section. On an Android 7 emulator: the test app, the sample app and the time
+  zone test, not the whole suite. The ARM64 and ARMv7 libraries are built and checked as files,
+  and Android libraries are also built on Windows
 
 ## Standard library
 
