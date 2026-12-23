@@ -37,7 +37,8 @@ features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, 
 context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
 regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, databases and a test
 runner. One source file builds for Linux, Windows and macOS on x86-64 and ARM64
-(see [Platforms and CPUs](#platforms-and-cpus)). The tools include a project generator, a formatter, a
+(see [Platforms and CPUs](#platforms-and-cpus)), and a Nova library can be the inside of an
+[Android app](#android). The tools include a project generator, a formatter, a
 package manager and a language server for any editor.
 
 ## Requirements
@@ -45,7 +46,8 @@ package manager and a language server for any editor.
 - Python 3.10 or newer (the compiler is written in Python, standard library only)
 - Rust 1.86 or newer with Cargo (Nova compiles through Rust; install it from https://rustup.rs)
 
-No internet access is needed to build Nova programs.
+No internet access is needed to build Nova programs. (One exception: the first
+[Android](#android) library that uses a database downloads SQLite's source.)
 
 ## Install
 
@@ -287,7 +289,7 @@ An error that stops the program (a failed `!!`, an index out of range, `panic(..
 caught where you choose, as a `Result`:
 
 ```kotlin
-val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 is out of range ...")
+val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 out of bounds for list of size 3")
 println(r.errorOrNull())
 ```
 
@@ -1293,7 +1295,8 @@ class ShopApp : Application() {
 ```
 
 **5. Call it, off the main thread.** A call runs on the thread that makes it until it is done, and
-Android closes apps whose main thread is busy for seconds. `Dispatchers.IO` is for this:
+an app whose main thread is busy stands still (after some seconds Android offers to close it).
+`Dispatchers.IO` is for this:
 
 ```kotlin
 // MainActivity.kt
@@ -1359,14 +1362,14 @@ Good to know:
 - **Database files belong to one side.** Don't open the same SQLite file from Nova and from
   Android's own SQLite or Room at the same time, nor from two Nova libraries. Each has its own
   copy of SQLite, the copies don't see each other's locks, and the file can be damaged.
-- Apps can't use Android's SQLite, so Nova builds SQLite into a library that opens a database.
-  That adds about 1.15 MB for each kind of phone. The first such build downloads SQLite's source
-  from sqlite.org and checks its fingerprint; later ones need no internet. Without internet,
-  Nova says which file to download and where to put it.
+- Native code can't use Android's SQLite, so Nova builds SQLite into a library that opens a
+  database. That adds about 1.15 MB for each kind of phone. The first such build downloads
+  SQLite's source from sqlite.org and checks its fingerprint; later ones need no internet. Without
+  internet, Nova says which file to download and where to put it.
 - HTTPS uses Android's own TLS and certificates, and follows the app's network security settings.
   Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
-  settings. For them the system's certificates are read once, so a change in the phone's
-  settings counts after the app starts again.
+  settings. For them the system's certificates are read once each time the app starts, so a later
+  change in the phone's settings counts from the next start.
 - 64-bit libraries are ready for phones with 16 KB memory pages, which Google Play asks for.
   `nova build` checks each one.
 
@@ -1380,8 +1383,8 @@ Not there yet, or different on Android:
   tests run on the emulator, which is x86-64. The [sample app](examples/android/README.md) is made
   to try Nova on a real phone.
 - Nova can't call back into Kotlin, and screens can't be written in Nova.
-- HTTPS servers (`listenTls`, `TlsListener`), ODBC and starting other programs (`Process`) don't
-  work in apps.
+- There are no HTTPS servers (`listenTls`, `TlsListener`) and no ODBC. Starting other programs
+  (`Process`) isn't supported in apps.
 - On Android 7 to 9, HTTPS uses TLS 1.2 and HTTP/1.1. A server that speaks only TLS 1.3 needs
   Android 10.
 - A server's certificate must list its names as alternative names, as public ones do. One that
@@ -1420,10 +1423,10 @@ val unit = when (arch) {
 }
 ```
 
-The names are `Linux`, `Windows`, `MacOS` for `os`, and `X86_64`, `Arm64`, `RiscV64`, `Arm32`,
-`X86` for `arch`. Whole declarations can be limited with `@platform(...)` and `@arch(...)`,
-and `expect`/`actual` declare a function once and implement it per platform. Nova checks that
-every target has exactly one `actual`, with the same signature:
+The names are `Linux`, `Windows`, `MacOS`, `Android` for `os`, and `X86_64`, `Arm64`, `RiscV64`,
+`Arm32`, `X86` for `arch`. Whole declarations can be limited with `@platform(...)` and
+`@arch(...)`, and `expect`/`actual` declare a function once and implement it per platform. Nova
+checks that every target has exactly one `actual`, with the same signature:
 
 ```kotlin
 expect fun configDir(): String
@@ -1481,6 +1484,8 @@ ordinary function, and the `Cpu.has` check sends calls to the portable path.
   (`python tests/run_tests.py --target linux-arm64`)
 - a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
   RISC-V and 32-bit ARM jobs
+- on Android emulators (Android 14 and 7): the whole suite as programs, a test app that calls Nova
+  from Kotlin, and the sample app. The ARM64 and ARMv7 libraries are built and checked as files
 
 ## Standard library
 
@@ -1622,8 +1627,8 @@ fun main() {
 
 One `Database` interface for every SQL database. PostgreSQL, MySQL/MariaDB and SQL Server
 are spoken by Nova's own drivers, so nothing else needs installing; SQLite uses the system's
-SQLite library, and ODBC reaches everything else (Oracle, DB2, Snowflake...) through an
-installed ODBC driver.
+SQLite library (except on [Android](#android), where Nova builds it in), and ODBC reaches
+everything else (Oracle, DB2, Snowflake...) through an installed ODBC driver.
 
 ```kotlin
 @derive(Json)
@@ -1837,13 +1842,14 @@ compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  bor
 stdlib/     the standard library's Nova declarations (time, os, math, data, sys, net, db); the classes
             marked @native are implemented in the runtime
 runtime/    nova_rt Rust crate: strings, printing, collections, concurrency (conc.rs) and the standard
-            library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite)
+            library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite); jni and
+            tls_java are for Android
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime
-            errors), unit/ (files for `nova test`)
+            errors), unit/ (files for `nova test`), android/ (a test app)
 benchmarks/ the speed comparison above: each program in Nova, C and Rust, and run.py
 examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
             http_server (a JSON API that tests itself), reflection, json_roundtrip, clib (a C program
-            calling a Nova library)
+            calling a Nova library), android (an Android app around one)
 ```
 
 ## Roadmap
@@ -1858,6 +1864,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | `nova new`, `nova fmt`, packages from Git (`nova add/update/remove`, `nova.lock`), a language server for any editor (`nova lsp`), the VS Code extension, the documentation website | **done** |
+| 8. Phones | Nova libraries for Android apps: `nova build --lib --target android`, a generated Kotlin file, Android's own TLS, SQLite built in, a sample app | **works on the emulator**; not tried on a real phone yet |
 
 Version 1.1 added source-level debugging, faster builds, one-line installers, a package index,
 P-384 and P-521 keys, password-protected keys and zip entries, a scalable HTTP server, lists in
@@ -1871,7 +1878,7 @@ Version 1.3 lets ref and shared classes have subclasses, adds `deinit`, `@Reflec
 `@derive` to them, and gives HTTP/3 session resumption with 0-RTT, Retry, connection
 migration and `.p12` certificates.
 
-Still to come: a compiler backend of Nova's own instead of Rust.
+Still to come: a compiler backend of Nova's own instead of Rust, and screens written in Nova.
 
 ### Known limits
 
@@ -1910,6 +1917,7 @@ Platform limits:
 - `@targetFeature` goes on top-level functions, and one function can't mix x86-64 and ARM64
   features.
 - Cross-building for Windows from Linux, or for macOS anywhere but a Mac, isn't supported.
+- Android has limits of its own, listed at the end of [Android](#android).
 
 Reflection and compile-time limits:
 
@@ -1957,7 +1965,8 @@ Standard library limits:
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
   plain classes, enums, lists, maps and sets can.
 - SQLite needs the SQLite library on the machine that runs the program (`libsqlite3-0` on
-  Linux; macOS and Windows 10 and newer have it built in). ODBC needs a driver manager
+  Linux; macOS and Windows 10 and newer have it built in), except on Android, where it is part of
+  the program. ODBC, which Android doesn't have, needs a driver manager
   (unixODBC on Linux and macOS) and the database's ODBC driver.
 - With MongoDB, a URL with several hosts (a replica set) uses the first one.
 - `executeScript` over ODBC splits the script at `;`, so stored procedure bodies with `;` in

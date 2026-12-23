@@ -92,9 +92,19 @@ def finish(run, passed):
 
 def internet(on):
     for what in ("wifi", "data"):
-        shell(f"svc {what} {'enable' if on else 'disable'}")
+        shell(f"su 0 svc {what} {'enable' if on else 'disable'}")         # Android 7 lets only root do it
     wait_for(f"internet {'on' if on else 'off'}",
              lambda: ("1 received" in shell("ping -c 1 -W 2 10.0.2.2", check=False)) == on, 60)
+
+
+def turn(sideways):
+    """Turns the phone, and waits until its screen has turned. (uiautomator lets it follow its sensors again.)"""
+    shell(f"settings put system accelerometer_rotation 0; settings put system user_rotation {int(sideways)}")
+
+    def turned():
+        size = re.search(r"cur=(\d+)x(\d+)", shell("dumpsys window displays"))
+        return size and (int(size[1]) > int(size[2])) == sideways
+    wait_for("the turned screen", turned, 20)
 
 
 def main():
@@ -104,14 +114,13 @@ def main():
     api = int(shell("getprop ro.build.version.sdk"))
 
     def picture(name):
+        turn("turned" in name)
         time.sleep(2)                    # until the screen stands still
         with open(os.path.join(folder, f"android-{version}-{name}.png"), "wb") as f:
             f.write(adb("exec-out", "screencap", "-p"))
 
     adb("uninstall", APP, check=False)
     adb("install", apk)
-    shell("wm size 1080x2400; wm density 420")          # like most phones; the emulator's own is 320x640
-    shell("settings put system accelerometer_rotation 0; settings put system user_rotation 0")
     open_app()
     summary("Press the button")
     picture("start")
@@ -124,16 +133,18 @@ def main():
         summary(f"{CHECKS} of {CHECKS} passed")          # the screen was made again, and kept its results
         picture("dark")
         shell("cmd uimode night no")
-    shell("wm size reset; wm density reset; settings put system font_scale 1.3")
+    shell("wm size 720x1280; wm density 320; settings put system font_scale 1.3")
     summary(f"{CHECKS} of {CHECKS} passed")
     picture("small-phone-large-text")
-    shell("wm size 1080x2400; wm density 420; settings put system font_scale 1.0")
+    shell("wm size reset; wm density reset; settings put system font_scale 1.0")
 
     print("Without internet, and turned during the run:", flush=True)
     internet(False)
     process = shell(f"pidof {APP}")
     run = press()
-    shell("settings put system user_rotation 1")
+    turn(True)
+    if runs()[-1][-1].endswith(" passed"):
+        raise SystemExit("the run was over before the phone was turned")
     lines = finish(run, CHECKS - 2)
     for name, site in (("HTTPS", "https://example.com/"), ("HTTP/3", "https://www.cloudflare.com/")):
         if not any(line.startswith(f"FAIL {name}: {site}") for line in lines):
@@ -141,7 +152,6 @@ def main():
     if shell(f"pidof {APP}") != process:
         raise SystemExit("the app ended")
     picture("no-internet-turned")
-    shell("settings put system user_rotation 0")
     picture("no-internet")
 
     print("Ended during a run:", flush=True)

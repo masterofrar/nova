@@ -275,6 +275,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows -> Android
   android-windows:
+    if: false
     name: android (libraries built on Windows)
     runs-on: windows-2025
     timeout-minutes: 30

@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+**Security** (details in `docs/security-review.md`)
+
+- HTTP/3 clients, and TLS clients on macOS, could be fooled by an impostor. A server that left out
+  the message that proves who it is was accepted without any check of its certificate, so someone
+  between a program and its server could pose as that server. Affected: HTTPS and other TLS
+  connections on macOS in 1.0 to 1.3, and HTTP/3 requests on every system in 1.2 and 1.3
+  (`Http.setHttp3(true)`; it is off by default). TLS over TCP on Linux and Windows was never
+  affected. The server's messages now have to come once each and in order, and an error in the
+  handshake ends the connection for good.
+- HTTP/3 requests could go over a connection, or resume a session, that was made under other trust
+  settings: after `Http.acceptInvalidCertificates(true)` and back to `false`, a server from before
+  was still used unchecked. Connections and sessions are now kept apart by trust settings.
+  Affected: programs that change these settings while they run and use HTTP/3 (1.2 and 1.3).
+- Two threads that wrote to one TLS connection at the same time, or a write after one that had
+  timed out, could lose or mix data. Writers now take turns, in the order in which they came, and
+  after a write that stopped part-way the connection takes no more. Affected: all systems.
+- On Windows, a read or write that waited on a TLS connection went on waiting after another thread
+  had closed it. Closing now ends every wait.
+
+**Android**
+
+- `nova build lib.nv --lib --target android` makes a Nova library for Android apps (Android 7 and
+  newer): the native libraries for ARM64, ARMv7 and x86-64, and a Kotlin file that calls them.
+  `Result` errors and errors that would stop a program arrive as a `NovaException`. HTTPS goes
+  through Android's own TLS, SQLite is built in when the library uses it, and files, the time zone
+  and `println` follow the app. See "Android" in the README.
+- `nova build` stops when a 64-bit library isn't ready for phones with 16 KB memory pages.
+- `nova run app.nv --target android-x64` (or `android-arm64`) runs a program on the emulator or
+  a phone through `adb`. `when (os)` and `@platform` know `Android`.
+- A sample app (`examples/android`), which CI also builds as an APK to install.
+- Tested on emulators with Android 14 and Android 7. The ARM64 and ARMv7 libraries are built and
+  checked, but haven't run on a phone yet.
+
+**Fixes**
+
+- An error in a `deinit` that runs because of another error no longer aborts the program: the
+  first error is the one that is reported.
+
 **Standard library**
 
 - `Db.connect(url)` opens PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and ODBC databases
@@ -16,7 +54,7 @@
   and `Mongo.connect(...)` (insert, find, update, delete, count, any command; BSON types as
   MongoDB's extended JSON).
 - SQLite is loaded when a program first opens a database instead of being linked, so programs
-  build anywhere; Windows 10 and newer have it built in.
+  build anywhere; Windows 10 and newer have it built in. (On Android it is compiled in.)
 - **Breaking:** SQLite columns declared `BOOL`/`BOOLEAN` come back as `true`/`false` instead of
   `1`/`0` (read them with `asBool()`).
 

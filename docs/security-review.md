@@ -24,6 +24,7 @@ system's TLS (Nova's default on Linux and Windows).
 | JSON, TOML, CSV, dates, Base64, hex | `stddata.rs`, `stdtime.rs`, `stdhash.rs` | crashes on hostile files |
 | Regular expressions | `stdregex.rs` | crashes or hangs on hostile text |
 | The random number source | `stdcrypto.rs` | predictable keys |
+| Android: calls between Kotlin and Nova (JNI), TLS through Android's `SSLEngine`, the download of SQLite's source | `runtime/src/jni.rs`, `tls_java.rs`, `compiler/androidgen.py`, `sqlitelib.py` | crashes of the app, accepting a server without proof, foreign code in the app |
 | Database drivers: PostgreSQL, MySQL/MariaDB and SQL Server wire protocols, Redis (RESP), MongoDB (BSON, OP_MSG), ODBC; SCRAM-SHA-256, MySQL's password exchanges, TDS's TLS-inside-PRELOGIN | `stdsql.rs`, `stdpg.rs`, `stdmysql.rs`, `stdtds.rs`, `stdredis.rs`, `stdmongo.rs`, `stdodbc.rs` | logging in to an impostor, SQL injection, crashes or memory exhaustion from a hostile server |
 
 ## Problems found and fixed
@@ -74,6 +75,46 @@ stack a match uses. When a match needs more, it moves to a thread with a stack s
 text (up to 1 GB on 64-bit systems). Beyond that, it stops with a clear error instead of
 crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 
+**A TLS server that proved nothing was accepted (critical).** In TLS 1.3 a server sends its
+certificate, then a signature that proves the certificate is its own (CertificateVerify), then
+Finished. Nova's TLS 1.3 code checked the certificate when the signature arrived, but didn't
+notice when it never arrived. A server that left it out was accepted with any certificate, also
+somebody else's, so whoever sat between a program and its server could pose as the server. This
+affected every HTTP/3 request in 1.2 and 1.3 (HTTP/3 is off by default) and TLS clients on macOS
+in 1.0 to 1.3. TLS over TCP on Linux and Windows uses the system's TLS and wasn't affected. Now
+each message must come once and in its place, and Finished counts only after the signature and the
+certificate have been checked, or after a session ticket from a checked connection. The same
+change refuses handshake data at the wrong encryption level, and the HTTP/3 server no longer reads
+requests before the client's Finished. The review for 1.2 listed these checks as sound, and was
+wrong: it looked at what each check does, not at whether a server can skip it.
+
+**An error in the HTTP/3 handshake wasn't final.** A message out of order closed the connection,
+but a later Finished could open it again. The earlier checks still held, so this didn't let an
+impostor in on its own. A connection that is closing now takes nothing but the other side's close.
+
+**HTTP/3 connections and sessions were reused under other trust settings.** They were kept by host
+and port alone. After `Http.acceptInvalidCertificates(true)` and back to `false`, or after a
+change of the trusted certificates, requests to a server from before went on unchecked. This
+affected programs that change these settings while they run and use HTTP/3 (1.2 and 1.3). The
+trust settings are now part of what a connection or a ticket is kept by, and an unchecked
+connection leaves no ticket.
+
+**Writes on one TLS connection could mix.** When two threads wrote at the same time, or a write
+followed one that had timed out part-way, data was lost or mixed up, or the program stopped with an
+error. The other side saw wrong data from the right program; nothing became readable to others. This
+affected every system. Writers now take turns for a whole write, in the order in which they came,
+and after a write that was cut off the connection refuses further ones. Nova's TLS 1.3 client also
+sent a write's data twice when new keys arrived in the middle of it; it doesn't any more.
+
+**Closing a TLS connection didn't end other threads' waits on Windows.** A thread that read or
+wrote without a timeout stayed stuck until the other side went away, which a hostile server could
+avoid doing.
+
+**A long certificate chain could end an app on Android 7.** Each certificate left Java objects
+behind until the check was over, and Android 7 ends an app that holds more than 512. The server
+chooses the length before anyone trusts it. Chains are now limited to 16 certificates and the
+objects are freed at once. This was found before Android support was released.
+
 **Added in 1.1 and reviewed the same way:**
 
 - **P-384 and P-521** use the same constant-time code as P-256. A test confirms each curve's
@@ -99,9 +140,9 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   (an "invalid curve" attack). The point at infinity is rejected.
 - **ECDSA nonces** follow RFC 6979: deterministic and secret, so a weak random number
   generator can't leak the key. The RFC's test vectors pass.
-- **TLS 1.3** compares Finished messages in constant time and checks CertificateVerify against
-  the leaf certificate's key. On macOS the system checks the certificate chain. Records over
-  16 KB plus 256 bytes are refused.
+- **TLS 1.3** compares Finished messages in constant time, checks CertificateVerify against the
+  leaf certificate's key, and refuses a server that leaves a message out. On macOS the system
+  checks the certificate chain. Records over 16 KB plus 256 bytes are refused.
 - **QUIC and HTTP/3** (added in 1.2): packet protection and header protection match the
   RFC 9001 test vectors (Initial keys, ChaCha20, Retry tags, key updates). The client checks
   the server's CertificateVerify and Finished, then the certificate chain with the system's
@@ -148,6 +189,36 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   `encrypt=true` without `trustServerCertificate`, MongoDB's `tls=true`) checks it against
   the system's store or `sslrootcert`.
 
+- **Android: calls from Kotlin.** Every function that Java calls runs inside a guard that turns a
+  Nova error into a Java exception, so an error doesn't end the app or run on through Java's code.
+  After each call into Java, Nova looks for an exception before it uses the result. Text crosses
+  as UTF-16 with its length, so emoji and embedded zero characters arrive whole, and a lone
+  surrogate becomes U+FFFD. Threads that Nova starts are attached to Java when they need it and
+  detached when they end. A stack that overflows can't be caught: endless recursion ends the app.
+  The Java tests run with `-Xcheck:jni`, which reports wrong use of JNI. The library doesn't check
+  who calls it: all code in an app shares one process and one set of rights.
+- **Android: TLS with a check.** HTTPS, `wss://`, databases with `sslmode=verify-full` and HTTP/3
+  have the certificate checked by Android, against its own list and the app's network security
+  settings (pins included). Certificates that the phone's user added don't count, as for other
+  apps. Whatever goes wrong on the way to a check is an error, never a pass. Nova checks the host
+  name once more itself, because Android 7's `SSLEngine` leaves that check out without saying so.
+  With `trust()` or `trustOnly()` Nova makes its own list, and the app's network security settings
+  don't apply to that connection.
+- **Android: TLS without a check** (`acceptInvalidCertificates`, and the databases' default
+  `sslmode=prefer`) uses Nova's own TLS 1.3 client. Doing it through Android would take a Java
+  class that trusts everyone, which other code in the app could pick up by mistake and which
+  Google Play rejects. There is no fallback to TLS 1.2: a server without TLS 1.3 gives an error that
+  says to use `sslmode=verify-full`. As everywhere, an unchecked connection protects only against
+  someone who listens, not against an impostor.
+- **Android: SQLite's source.** The first build of a library that uses a database downloads one
+  zip file from sqlite.org over checked HTTPS. Its SHA3-256 fingerprint, the one that sqlite.org
+  publishes, is written into the compiler and compared before anything is written to the disk. A
+  file put there by hand is compared in the same way, and only one file is read from the zip, by
+  its name. The compiled library is kept with a fingerprint of its own, which notices damage. It
+  doesn't protect against someone who can write to your cache folder, and who could change your
+  other files too. SQLite is fixed at 3.54.0 and extensions can't be loaded; security fixes in
+  SQLite reach an app only with a new version of Nova and a new build.
+
 ## How the checks keep running
 
 - **Comparison with OpenSSL** (`tests/crypto_diff.py`, part of the normal test suite) runs on
@@ -171,6 +242,13 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
   TLS and a connection the server drops included. `tests/tds_fake.py` checks SQL Server's
   TLS-inside-TDS handshake (TLS 1.2, which TDS 7.4 uses) on every machine, with a
   server flight split over two messages and one TDS packet per TLS record.
+- **Servers that misbehave in the handshake:** the unit tests act as a TLS 1.3 server, over TCP
+  and in QUIC, that leaves out, repeats or reorders its messages. None of them may be accepted.
+  Other tests change the trust settings between requests and expect a new check.
+- **Android:** CI runs a test app on emulators with Android 14 and Android 7 against servers with
+  good, expired, foreign and wrongly named certificates, a certificate authority that the phone's
+  user added, a pinned host, chains of 16 and 121 certificates, and servers that fall silent. The
+  JNI and TLS code is also tested on desktop Java on each push.
 - **Known-answer tests:** RFC 6979 vectors for ECDSA, RFC 8032 for Ed25519, and the NIST and
   RFC vectors for the hashes, HMAC, HKDF, AES-GCM and ChaCha20-Poly1305, RFC 7677 for
   SCRAM-SHA-256 (runtime unit tests).
@@ -186,7 +264,8 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **Regular expressions backtrack.** Patterns like `(a+)+$` take exponential time on some
   texts, as in Python, Java and JavaScript. Nova stops a match after 50 million steps with
   an error. To match untrusted text against untrusted patterns, limit both their lengths.
-- **The TLS 1.3 client is only used on macOS** for HTTPS. Linux and Windows use the operating
+- **The TLS 1.3 client is only used on macOS** for HTTPS, and on Android for connections without a
+  certificate check. Linux, Windows and Android's checked connections use the operating
   system's TLS, which gets the operating system's security updates. HTTP/3 always uses Nova's
   own TLS 1.3 (QUIC needs it), with the system checking certificates.
 - **SQL Server VARCHAR text in the double-byte Asian code pages** (Japanese, Chinese,
@@ -194,5 +273,7 @@ crashing. Patterns nested more than 1000 groups deep are refused when compiled.
 - **Database TLS isn't checked by default** (`sslmode=prefer`), the same trade-off as
   PostgreSQL's and MySQL's own clients: set `sslmode=verify-full` for servers on networks you
   don't trust.
+- **Android on a real phone.** The ARM64 and ARMv7 libraries are built and checked in CI but
+  haven't run on a phone yet; the tests run on x86-64 emulators.
 - **HTTP/3 request handlers run on a thread each**, so a flood of requests is limited only by
   the stream and connection limits above.

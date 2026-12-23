@@ -12,7 +12,7 @@ if adb get-state > /dev/null 2>&1; then
 fi
 yes | sdkmanager --install emulator platform-tools "$image" > sdkmanager.log || { cat sdkmanager.log; exit 1; }
 mkdir -p "$ANDROID_AVD_HOME"
-echo no | avdmanager create avd --name "nova-$1" --package "$image"
+echo no | avdmanager create avd --name "nova-$1" --package "$image" --device pixel_6     # a common size of screen
 # a time zone that isn't UTC, so that finding it means something
 nohup emulator -avd "nova-$1" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
     -timezone Asia/Baghdad > emulator.log 2>&1 &
