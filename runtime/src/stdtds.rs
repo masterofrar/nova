@@ -111,7 +111,7 @@ fn type_info(r: &mut Rd) -> Result<Col, String> {
         0x26 | 0x68 | 0x6d | 0x6e | 0x6f | 0x24 => c.size = r.u8()? as usize,
         0x6a | 0x6c | 0x37 | 0x3f => { c.size = r.u8()? as usize; r.u8()?; c.scale = r.u8()?; }
         0x28 => {}
-        0x29 | 0x2a | 0x2b => c.scale = r.u8()?,
+        0x29 | 0x2a | 0x2b => { c.scale = r.u8()?; if c.scale > 7 { return Err(Rd::bad()); } }
         0xa7 | 0xaf | 0xe7 | 0xef => { c.size = r.u16()? as usize; c.codepage = codepage_of(r.take(5)?); c.plp = c.size == 0xffff; }
         0xa5 | 0xad => { c.size = r.u16()? as usize; c.plp = c.size == 0xffff; }
         0x23 | 0x63 | 0x22 => {
@@ -260,6 +260,7 @@ pub fn value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
             Ok(jstr(civil(d)))
         }
         0x29 | 0x2a | 0x2b => {
+            if c.scale > 7 { return Err(Rd::bad()); }
             let n = r.u8()? as usize;
             if n == 0 { return Ok(NJson::null()); }
             let b = r.take(n)?;
@@ -306,6 +307,7 @@ pub fn value(r: &mut Rd, c: &Col) -> Result<NJson, String> {
             // sql_variant: base type, property bytes, then the value in that type
             let mut q = Rd::new(b);
             let ty = q.u8()?;
+            if ty == 0x62 { return Err(Rd::bad()); }          // a sql_variant can't hold a sql_variant
             let props = q.u8()? as usize;
             let p = q.take(props)?.to_vec();
             let rest = q.take(b.len().saturating_sub(2 + props))?;
@@ -386,7 +388,7 @@ fn tls_in_tds(server: TcpStream, host: &str, opts: &crate::stdtls::ClientOptions
 
 // ---------------------------------------------------------------- the connection
 
-pub struct Tds { link: Link, packet: usize, txn: [u8; 8], last_id: i64, broken: bool }
+pub struct Tds { link: Link, packet: usize, txn: [u8; 8], broken: bool, route: Option<(String, u16)> }
 
 /// What one request returned.
 #[derive(Default)]
@@ -480,6 +482,15 @@ impl Tds {
                     match q.u8()? {
                         4 => if let Ok(s) = q.b_varchar() { if let Ok(n) = s.parse::<usize>() { if (512..=32767).contains(&n) { self.packet = n; } } },
                         8 => { if q.u8()? == 8 { self.txn.copy_from_slice(q.take(8)?); } }
+                        20 => {
+                            // Azure SQL's redirect: log in again at this server
+                            q.u16()?;
+                            if q.u8()? == 0 {
+                                let port = q.u16()?;
+                                let host = q.us_varchar()?;
+                                if !host.is_empty() && port != 0 { self.route = Some((host, port)); }
+                            }
+                        }
                         9 | 10 | 17 | 18 => self.txn = [0; 8],
                         _ => {}
                     }
@@ -636,9 +647,23 @@ pub fn connect_tds(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
         Some(e) => return Err(format!("encrypt='{}' isn't one of: true, false, disable", e)),
         None => { let m = u.tls_mode()?; if trust && m == TlsMode::VerifyFull { TlsMode::Require } else { m } }
     };
-    let host = u.host_or_local().to_string();
-    let link = Link::connect("sqlserver", &host, u.port.unwrap_or(1433), u)?;
-    let mut t = Tds { link, packet: 4096, txn: [0; 8], last_id: 0, broken: false };
+    let mut host = u.host_or_local().to_string();
+    let mut port = u.port.unwrap_or(1433);
+    for _ in 0..3 {
+        let t = connect_once(u, mode, &host, port)?;
+        match t.route.clone() {
+            // the routing target has its own name (ServerName in LOGIN7 and the TLS check)
+            Some((h, p)) => { drop(t); host = h; port = p; }
+            None => return Ok(Box::new(t)),
+        }
+    }
+    Err("sqlserver: the server redirected the login too many times".into())
+}
+
+fn connect_once(u: &DbUrl, mode: TlsMode, host: &str, port: u16) -> Result<Tds, String> {
+    let host = host.to_string();
+    let link = Link::connect("sqlserver", &host, port, u)?;
+    let mut t = Tds { link, packet: 4096, txn: [0; 8], broken: false, route: None };
     // PRELOGIN: version, encryption, instance, thread id, MARS
     let want: u8 = if mode == TlsMode::Disable { 2 } else { 1 };
     let opts: [(u8, Vec<u8>); 5] = [(0, vec![16, 0, 0, 0, 0, 0]), (1, vec![want]), (2, vec![0]), (3, std::process::id().to_be_bytes().to_vec()), (4, vec![0])];
@@ -673,7 +698,7 @@ pub fn connect_tds(u: &DbUrl) -> Result<Box<dyn SqlDriver>, String> {
         t.link.wire = Wire::Tls(Box::new(stream));
     }
     t.login(u, &host)?;
-    Ok(Box::new(t))
+    Ok(t)
 }
 
 impl SqlDriver for Tds {
@@ -683,8 +708,8 @@ impl SqlDriver for Tds {
     fn last_insert_id(&mut self) -> i64 {
         match self.batch("SELECT CAST(@@IDENTITY AS BIGINT) AS id", true) {
             Ok(r) => r.rows.first().and_then(|row| match &*row.0 { J::Obj(o) => o.first().map(|(_, v)| v.clone()), _ => None })
-                .and_then(|v| match &*v.0 { J::Int(n) => Some(*n), _ => None }).unwrap_or(self.last_id),
-            Err(_) => self.last_id,
+                .and_then(|v| match &*v.0 { J::Int(n) => Some(*n), _ => None }).unwrap_or(0),
+            Err(_) => 0,
         }
     }
     fn begin(&mut self) -> Result<(), String> { self.script("BEGIN TRANSACTION") }
@@ -707,7 +732,7 @@ pub fn fuzz_reply(data: &[u8]) {
     let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let u = parse_db_url("sqlserver://x@127.0.0.1/").unwrap();
     let _ = &u;
-    let mut t = Tds { link: Link::from_stream("sqlserver", s), packet: 4096, txn: [0; 8], last_id: 0, broken: false };
+    let mut t = Tds { link: Link::from_stream("sqlserver", s), packet: 4096, txn: [0; 8], broken: false, route: None };
     let _ = t.parse(data, true);
     let _ = prelogin_encryption(data);
 }
@@ -756,5 +781,68 @@ mod collation_tests {
         let col = |cp| Col { name: "c".into(), ty: 0xa7, size: 100, scale: 0, plp: false, codepage: cp };
         assert_eq!(value(&mut Rd::new(&[4, 0, 0xd3, 0xe1, 0xc7, 0xe3]), &col(arabic)).unwrap(), jstr("سلام"));
         assert_eq!(value(&mut Rd::new(&[4, 0, 0x80, 0x92, 0x93, 0x94]), &col(latin)).unwrap(), jstr("€’“”"));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test] fn tds_scale_above_7_is_an_error() {
+        assert!(type_info(&mut Rd::new(&[0x2a, 200])).is_err());
+        let c = Col { name: "c".into(), ty: 0x2a, size: 0, scale: 200, plp: false, codepage: 1252 };
+        assert!(value(&mut Rd::new(&[8, 0, 0, 0, 0, 0, 0, 0, 0]), &c).is_err());
+    }
+    #[test] fn tds_variant_inside_variant_is_an_error() {
+        // sql_variant holding a "sql_variant" holding ... : must not recurse
+        // each level: length, base type 0x62, no properties, then the next level
+        let mut d: Vec<u8> = vec![4, 0, 0, 0, 0x26, 0, 1, 7];
+        for _ in 0..20_000 {
+            let mut outer = ((d.len() + 2) as u32).to_le_bytes().to_vec();
+            outer.extend_from_slice(&[0x62, 0]);
+            outer.extend(d);
+            d = outer;
+        }
+        let c = Col { name: "c".into(), ty: 0x62, size: 8000, scale: 0, plp: false, codepage: 1252 };
+        assert!(value(&mut Rd::new(&d), &c).is_err());
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    fn reply(body: &[u8]) -> Vec<u8> { let mut m = vec![0x04, 1]; m.extend_from_slice(&((body.len() + 8) as u16).to_be_bytes()); m.extend_from_slice(&[0, 0, 1, 0]); m.extend_from_slice(body); m }
+    fn done() -> Vec<u8> { let mut d = vec![0xfd, 0x10, 0, 0xc1, 0]; d.extend_from_slice(&1u64.to_le_bytes()); d }
+    #[test] fn tds_follows_an_azure_redirect() {
+        let pre = reply(&[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+        // the second server: a login, then one row
+        let mut rows = vec![0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x26, 8, 1];
+        rows.extend(utf16("n"));
+        rows.extend_from_slice(&[0xd1, 8]); rows.extend_from_slice(&7i64.to_le_bytes());
+        rows.extend(done());
+        let mut second = pre.clone();
+        second.extend(reply(&[[0xadu8, 4, 0, 1, 2, 3, 4].as_slice(), &done()].concat()));
+        second.extend(reply(&rows));
+        let port2 = one_shot(second);
+        // the first server answers the login with a redirect (ENVCHANGE 20) to the second
+        let host = utf16("127.0.0.1");
+        let mut route = vec![0u8];                                   // protocol: TCP
+        route.extend_from_slice(&port2.to_le_bytes());
+        route.extend_from_slice(&9u16.to_le_bytes());
+        route.extend(host);
+        let mut env = vec![20u8];
+        env.extend_from_slice(&(route.len() as u16).to_le_bytes());
+        env.extend(route);
+        env.extend_from_slice(&[0, 0]);                              // old value: none
+        let mut login = vec![0xe3];
+        login.extend_from_slice(&(env.len() as u16).to_le_bytes());
+        login.extend(env);
+        login.extend_from_slice(&[0xad, 4, 0, 1, 2, 3, 4]);
+        login.extend(done());
+        let mut first = pre;
+        first.extend(reply(&login));
+        let port1 = one_shot(first);
+        let mut c = connect_tds(&parse_db_url(&format!("sqlserver://sa:p@127.0.0.1:{}/db?timeout=2", port1)).unwrap()).unwrap();
+        let rows = c.query("select ?", &[NJson::ofInt(1)]).unwrap();
+        assert_eq!(crate::Show::show(&rows[0]), r#"{"n":7}"#);
     }
 }
