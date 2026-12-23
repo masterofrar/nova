@@ -1,0 +1,19 @@
+// A web server with HTTP/1.1, HTTP/2 and HTTP/3 for the Android TLS tests. Arguments: the address
+// to listen on, then a certificate file and its key file for each server. Prints a port per server
+// and serves until stdin closes.
+
+fun main() {
+    val args = Os.args()
+    val servers = mutableListOf<HttpServer>()
+    for (i in 1 until args.size step 2) {
+        val cert = TlsCertificate.fromFiles(args[i], args[i + 1])!!
+        val server = HttpServer()
+        server.get("/hello") { req -> HttpResponse.text("hello ${req.query("name") ?: ""}") }
+        server.post("/length") { req -> HttpResponse.text("${req.body.length}") }
+        server.setHttp3(true)
+        println(server.startTls(0, cert, args[0])!!)
+        servers.add(server)
+    }
+    val _ = readLine()
+    for (server in servers) server.stop()
+}

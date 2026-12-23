@@ -6,7 +6,8 @@ certificate is valid 825 days, the most Apple's TLS accepts, so run this again b
 
     python tools/make_test_certs.py
 
-Needs the openssl command-line tool.
+tests/android/tls_servers.py makes its own with the functions here each time it runs, an expired
+one among them. Needs the openssl command-line tool.
 """
 import base64, os, re, subprocess, sys, tempfile
 
@@ -19,19 +20,39 @@ def run(*args, cwd):
     subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True)
 
 
+def make_ca(d, name, title):
+    """A test CA, valid 20 years: <name>.pem and <name>.key in the folder `d`."""
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+        "-keyout", name + ".key", "-out", name + ".pem", "-days", "7300", "-subj", "/CN=" + title,
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
+
+
+def make_server(d, name, ca, alt_names, title="localhost", expired=False):
+    """A server certificate signed by `ca`: <name>.pem and <name>.key in the folder `d`. An expired
+    one was valid in January 2020; the others are for 825 days, the most Apple's TLS accepts."""
+    with open(os.path.join(d, name + ".ext"), "w") as f:
+        f.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                "extendedKeyUsage=serverAuth\nsubjectAltName=%s\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" % alt_names)
+    run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+        "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + title, cwd=d)
+    signer = ["-in", name + ".csr", "-out", name + ".pem", "-extfile", name + ".ext"]
+    if expired:                                         # only `openssl ca` takes dates
+        with open(os.path.join(d, "ca.conf"), "w") as f:
+            f.write("[ca]\ndefault_ca=test\n[test]\ndatabase=index.txt\nnew_certs_dir=.\nrand_serial=yes\n"
+                    "default_md=sha256\npolicy=names\n[names]\ncommonName=supplied\n")
+        open(os.path.join(d, "index.txt"), "w").close()
+        run("ca", "-batch", "-notext", "-config", "ca.conf", "-cert", ca + ".pem", "-keyfile", ca + ".key",
+            "-startdate", "20200101000000Z", "-enddate", "20200201000000Z", *signer, cwd=d)
+    else:
+        run("x509", "-req", "-CA", ca + ".pem", "-CAkey", ca + ".key", "-CAcreateserial", "-days", "825",
+            "-sha256", *signer, cwd=d)
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
-        with open(os.path.join(d, "leaf.ext"), "w") as f:
-            f.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-                    "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
-                    "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
-        run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-keyout", "ca.key", "-out", "ca.pem", "-days", "7300", "-subj", "/CN=Nova Test CA",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
-        run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=localhost", cwd=d)
-        run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-            "-out", "leaf.pem", "-days", "825", "-sha256", "-extfile", "leaf.ext", cwd=d)
+        make_ca(d, "ca", "Nova Test CA")
+        make_server(d, "leaf", "ca", "DNS:localhost,IP:127.0.0.1")
         run("pkcs12", "-export", "-in", "leaf.pem", "-inkey", "leaf.key", "-certfile", "ca.pem",
             "-out", "leaf.p12", "-passout", "pass:nova", "-certpbe", "AES-256-CBC", "-keypbe", "AES-256-CBC",
             "-macalg", "SHA256", cwd=d)

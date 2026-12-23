@@ -8,28 +8,37 @@ use std::sync::{Arc, Mutex};
 fn s(x: impl Into<String>) -> Str { Str::from(x.into()) }
 fn e2s(e: std::io::Error) -> Str { s(e.to_string()) }
 
+/// A network error as text (`looked_up`: from looking up a name). In an Android app it says so when
+/// the app has no permission to use the network.
+pub(crate) fn net_error(e: &std::io::Error, looked_up: bool) -> String {
+    #[cfg(any(target_os = "android", feature = "jvm"))]
+    { crate::jni::network_error(e, looked_up) }
+    #[cfg(not(any(target_os = "android", feature = "jvm")))]
+    { let _ = looked_up; e.to_string() }
+}
+
 fn resolve(host: &str, port: i64) -> Result<std::net::SocketAddr, Str> {
     if !(0..=65535).contains(&port) { return Err(s(format!("port {} is out of range (0-65535)", port))); }
-    (host, port as u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host, e)))?
+    (host, port as u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host, net_error(&e, true))))?
         .next().ok_or_else(|| s(format!("'{}' has no address", host)))
 }
 
 /// Connect to the first address of `host` that answers (a name can have IPv6 and IPv4 addresses).
 fn connect_any(host: &str, port: i64, timeout: Option<std::time::Duration>) -> Result<TcpStream, Str> {
     if !(0..=65535).contains(&port) { return Err(s(format!("port {} is out of range (0-65535)", port))); }
-    let addrs: Vec<std::net::SocketAddr> = (host, port as u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host, e)))?.collect();
+    let addrs: Vec<std::net::SocketAddr> = (host, port as u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host, net_error(&e, true))))?.collect();
     if addrs.is_empty() { return Err(s(format!("'{}' has no address", host))); }
     let mut last = None;
     for a in &addrs {
         let r = match timeout { Some(t) => TcpStream::connect_timeout(a, t), None => TcpStream::connect(a) };
         match r { Ok(st) => return Ok(st), Err(e) => last = Some(e) }
     }
-    Err(s(format!("can't connect to {}:{}: {}", host, port, last.unwrap())))
+    Err(s(format!("can't connect to {}:{}: {}", host, port, net_error(&last.unwrap(), false))))
 }
 
 /// The first address for a host (IPv4 first: UDP to IPv6 often isn't routed).
 pub(crate) fn resolve_any(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
-    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map_err(|e| format!("can't resolve '{}': {}", host, e))?.collect();
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map_err(|e| format!("can't resolve '{}': {}", host, net_error(&e, true)))?.collect();
     addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().ok_or_else(|| format!("'{}' has no address", host))
 }
 
@@ -38,7 +47,7 @@ pub(crate) fn resolve_any(host: &str, port: u16) -> Result<std::net::SocketAddr,
 pub struct NDns;
 impl NDns {
     pub fn lookup(host: Str) -> Result<Vec<Str>, Str> {
-        let addrs = (host.as_str(), 0u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host.as_str(), e)))?;
+        let addrs = (host.as_str(), 0u16).to_socket_addrs().map_err(|e| s(format!("can't resolve '{}': {}", host.as_str(), net_error(&e, true))))?;
         let mut out: Vec<Str> = vec![];
         for a in addrs { let ip = s(a.ip().to_string()); if !out.contains(&ip) { out.push(ip); } }
         Ok(out)
@@ -180,7 +189,7 @@ impl Show for NTcpListener { fn show(&self) -> String { format!("TcpListener(por
 impl NTcpListener {
     pub fn bind(host: Str, port: i64) -> Result<NTcpListener, Str> {
         let addr = resolve(host.as_str(), port)?;
-        let l = TcpListener::bind(addr).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, e)))?;
+        let l = TcpListener::bind(addr).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
         let p = l.local_addr().map(|a| a.port() as i64).unwrap_or(port);
         Ok(NTcpListener(Arc::new(l), p))
     }
@@ -220,13 +229,13 @@ impl PartialEq for NUdpSocket { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&se
 impl Show for NUdpSocket { fn show(&self) -> String { format!("UdpSocket(port={})", self.1) } }
 impl NUdpSocket {
     pub fn bind(host: Str, port: i64) -> Result<NUdpSocket, Str> {
-        let u = UdpSocket::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't bind UDP {}:{}: {}", host.as_str(), port, e)))?;
+        let u = UdpSocket::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't bind UDP {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
         let p = u.local_addr().map(|a| a.port() as i64).unwrap_or(port);
         Ok(NUdpSocket(Arc::new(u), p))
     }
     pub fn localPort(&self) -> i64 { self.1 }
     pub fn sendBytes(&self, b: &Vec<u8>, host: Str, port: i64) -> Result<(), Str> {
-        self.0.send_to(b, resolve(host.as_str(), port)?).map(|_| ()).map_err(e2s)
+        self.0.send_to(b, resolve(host.as_str(), port)?).map(|_| ()).map_err(|e| s(net_error(&e, false)))
     }
     pub fn send(&self, text: Str, host: Str, port: i64) -> Result<(), Str> { self.sendBytes(&text.as_str().as_bytes().to_vec(), host, port) }
     pub fn receive(&self, max: i64) -> Result<NUdpPacket, Str> {
@@ -647,7 +656,7 @@ impl NHttpServer {
             ServerCert::Pem { chain, key } => crate::stdquic::ServerIdentity::from_pem(chain, key).map_err(|e| s(format!("HTTP/3: {}", e)))?,
             ServerCert::Pkcs12 { data, password } => crate::stdquic::ServerIdentity::from_pkcs12(data, password).map_err(|e| s(format!("HTTP/3: {}", e)))?,
         };
-        let sock = std::net::UdpSocket::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, port, e)))?;
+        let sock = std::net::UdpSocket::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, port, net_error(&e, false))))?;
         let me = self.clone();
         let handler: crate::stdh3::Handler = Arc::new(move |r: crate::stdh3::H3Request| {
             let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
@@ -859,7 +868,7 @@ impl NHttpServer {
 
     fn start_with(&self, port: i64, host: Str, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) -> Result<i64, Str> {
         if self.isRunning() { return Err(s("the server is already running")); }
-        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, e)))?;
+        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
         let p = l.local_addr().map(|a| a.port() as i64).map_err(e2s)?;
         self.0.port.store(p, Ordering::Relaxed);
         self.0.running.store(true, Ordering::Relaxed);
@@ -1239,7 +1248,7 @@ impl NTlsListener {
     pub fn bind(host: Str, port: i64, certificate: NTlsCertificate, alpn: Vec<Str>) -> Result<NTlsListener, Str> {
         let alpn: Vec<String> = alpn.iter().map(|p| p.as_str().to_string()).collect();
         let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
-        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, e)))?;
+        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
         let p = l.local_addr().map(|a| a.port() as i64).unwrap_or(port);
         Ok(NTlsListener(Arc::new((l, Arc::new(ctx))), p))
     }

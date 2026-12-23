@@ -1,5 +1,6 @@
 //! TLS on each operating system's own TLS stack: OpenSSL on Linux (loaded when first used, so
-//! programs without TLS don't need it), SChannel on Windows and the Security framework on macOS.
+//! programs without TLS don't need it), SChannel on Windows, the Security framework on macOS and
+//! Java's SSLEngine inside Android apps (tls_java.rs).
 //!
 //! Each backend is an `Engine` that does one non-blocking step at a time and says whether it
 //! needs the socket to become readable or writable. `TlsStream` does the waiting outside its
@@ -23,15 +24,18 @@ fn use_tls13() -> bool {
 }
 
 /// Check a server's certificate chain (leaf first) for a host name with the system's trust store
-/// (plus any extra roots): SecTrust on macOS, CertGetCertificateChain on Windows, OpenSSL elsewhere.
+/// (plus any extra roots): SecTrust on macOS, CertGetCertificateChain on Windows, the trust manager
+/// on Android, OpenSSL elsewhere.
 /// Nova's own TLS 1.3 (macOS, HTTP/3) uses it.
 pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
     if chain.is_empty() { return Err("the server sent no certificate".into()); }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "android", feature = "jvm"))]
+    { crate::tls_java::verify_chain(chain, host, opts) }
+    #[cfg(all(target_os = "macos", not(feature = "jvm")))]
     { apple::verify_chain(chain, host, opts) }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "jvm")))]
     { schannel::verify_chain(chain, host, opts) }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "android", feature = "jvm")))]
     { openssl::verify_chain(chain, host, opts) }
 }
 
@@ -240,7 +244,7 @@ fn alpn_wire(protos: &[String]) -> Vec<u8> {
 
 // ================================================================ OpenSSL (Linux; servers on macOS)
 
-#[cfg(unix)]
+#[cfg(all(unix, not(any(target_os = "android", feature = "jvm"))))]
 #[allow(non_snake_case)]
 pub mod openssl {
     use super::*;
@@ -390,7 +394,6 @@ pub mod openssl {
     pub fn api() -> Result<&'static Api, String> {
         static A: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
         A.get_or_init(|| {
-            if cfg!(target_os = "android") { return Err("TLS isn't available on Android yet".into()); }
             #[cfg(target_os = "linux")]
             let names: &[(&str, &str)] = &[("libssl.so.3", "libcrypto.so.3"), ("libssl.so.1.1", "libcrypto.so.1.1"), ("libssl.so", "libcrypto.so")];
             #[cfg(not(target_os = "linux"))]
@@ -650,20 +653,25 @@ pub mod openssl {
 
 // ================================================================ which backend each OS uses
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(target_os = "android", feature = "jvm"))]
+pub mod backend {
+    pub use crate::tls_java::{client, server, server_ctx, ServerCtx};
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android", feature = "jvm"))))]
 pub mod backend {
     pub use super::openssl::{client, server, ServerCtx};
     pub fn server_ctx(cert: &super::ServerCert, alpn: &[String]) -> Result<ServerCtx, String> { super::openssl::server_ctx(cert, alpn) }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "jvm")))]
 pub mod backend {
     pub use super::openssl::{server, ServerCtx};
     pub use super::apple::client;
     pub fn server_ctx(cert: &super::ServerCert, alpn: &[String]) -> Result<ServerCtx, String> { super::openssl::server_ctx(cert, alpn) }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "jvm")))]
 pub mod backend {
     pub use super::schannel::{client, server, server_ctx, ServerCtx};
 }

@@ -274,7 +274,7 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
         let addr = crate::stdnet::resolve_any(host, port).map_err(|m| H3Error { no_answer: true, message: m })?;
         let local = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let sock = UdpSocket::bind(local).and_then(|s| { s.connect(addr)?; Ok(s) })
-            .map_err(|e| H3Error { no_answer: true, message: format!("can't open a UDP socket: {}", e) })?;
+            .map_err(|e| H3Error { no_answer: true, message: format!("can't open a UDP socket: {}", crate::stdnet::net_error(&e, false)) })?;
         let mut o = opts.clone();
         o.alpn = vec!["h3".into()];
         let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());

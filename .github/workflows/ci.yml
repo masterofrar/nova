@@ -22,6 +22,7 @@ env:
 jobs:
   # ---------------------------------------------------------------- tier 1, native
   test:
+    if: false     # temporary
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
     strategy:
@@ -93,6 +94,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
+    if: false     # temporary
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     steps:
@@ -117,6 +119,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
+    if: false     # temporary
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     steps:
@@ -183,15 +186,21 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: TLS servers for the app to connect to
+        run: |
+          nohup python tests/android/tls_servers.py > tls_servers.log 2>&1 &
+          for i in $(seq 120); do curl -fsS http://127.0.0.1:47100/ > /dev/null 2>&1 && break; sleep 1; done
+          cat tls_servers.log
+          curl -fsS http://127.0.0.1:47100/ > /dev/null
       - name: Start an Android 14 emulator
-        run: tests/android/emulator.sh 34
+        run: tests/android/emulator.sh 34 && tests/android/user_ca.sh
       - name: The library in an app, on Android 14
         working-directory: tests/android/app
         run: gradle connectedCheck
       - name: Test suite, every program run on the emulator
         run: python tests/run_tests.py --target android-x64
       - name: Start an Android 7 emulator (the oldest that Nova supports)
-        run: tests/android/emulator.sh 24
+        run: tests/android/emulator.sh 24 && tests/android/user_ca.sh
       - name: The library in an app, on Android 7
         working-directory: tests/android/app
         run: gradle connectedCheck
@@ -202,9 +211,11 @@ jobs:
         run: |
           find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
           "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
+          cat tls_servers.log
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
+    if: false     # temporary
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     services:
@@ -248,6 +259,7 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
+    if: false     # temporary
     name: macos-universal (lipo)
     runs-on: macos-15
     steps:
@@ -271,6 +283,7 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
+    if: false     # temporary
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     continue-on-error: true

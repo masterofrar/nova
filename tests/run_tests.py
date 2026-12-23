@@ -45,18 +45,29 @@ def android_skips():
 
 
 JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "deinitErrors",
-              "tempDirBeforeInit", "tempDirAfterInit", "manyThreads"]
+              "tempDirBeforeInit", "tempDirAfterInit", "manyThreads", "tlsGood12", "tlsGood13", "tlsServerName",
+              "tlsUnknownCa", "tlsWrongHost", "tlsExpired", "tlsExtraRoot", "tlsOnlyTheseRoots", "tlsInsecure13",
+              "tlsInsecure12", "tlsMax12", "tlsBigBody", "tlsPeerCloses", "tlsSilentServer", "https", "verifyChain",
+              "httpsServer", "noInternetPermission", "tlsManyThreads"]
 
 
 def android_jvm():
     """Build tests/android/androidlib.nv for this machine's Java and call it from there, with
     Java's own checks of JNI calls on. -> what went wrong, or None."""
+    sys.path.insert(0, os.path.join(HERE, "android"))
+    import tls_servers
     env = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}      # they add output
     with tempfile.TemporaryDirectory() as tmp:
+        servers = tls_servers.start(tmp)
+        trusted = os.path.join(tmp, "trusted.p12")                      # what this Java trusts from the start
+        ports = [f"-Dport.{name}={port}" for name, port in servers.items() if isinstance(port, int)]
         libs = os.path.join(tmp, "androidlib-android", "jniLibs")
         for cmd in ([sys.executable, NOVA, "build", os.path.join(HERE, "android", "androidlib.nv"), "--lib", "--jvm"],
                     ["javac", "-encoding", "UTF-8", "-d", tmp, os.path.join(HERE, "android", "jvm", "NovaJvmTest.java")],
-                    ["java", "-Xcheck:jni", "-cp", tmp, "LIBS", "nova.androidlib.NovaJvmTest"]):
+                    ["keytool", "-importcert", "-noprompt", "-file", os.path.join(tmp, "system.pem"), "-keystore", trusted,
+                     "-storepass", "nova-test"],
+                    ["java", "-Xcheck:jni", "-Djavax.net.ssl.trustStore=" + trusted, "-Djavax.net.ssl.trustStorePassword=nova-test",
+                     "-Dcertificates=" + tmp, *ports, "-cp", tmp, "LIBS", "nova.androidlib.NovaJvmTest"]):
             if "LIBS" in cmd:
                 cmd[cmd.index("LIBS")] = "-Djava.library.path=" + os.path.join(libs, os.listdir(libs)[0])
             r = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -337,7 +348,7 @@ def main():
             problem = android_jvm()
             if problem is None:
                 passed += 1
-                print("  ok    android/jvm (a Nova library called from Java: text, errors, folders, threads)")
+                print("  ok    android/jvm (a Nova library called from Java: text, errors, folders, threads, TLS)")
             else:
                 failed.append("android/jvm")
                 print("  FAIL  android/jvm\n" + "\n".join("    " + l for l in problem.splitlines()[-40:]))

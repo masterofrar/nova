@@ -42,15 +42,16 @@ def done(n):
     return bytes([0xfd, 0x10, 0, 0xc1, 0]) + struct.pack("<Q", n)
 
 
-def serve(l, version, result):
+def serve(l, lowest, highest, result, cert=CERT, key=KEY):
+    """One connection on `l`, with these versions of TLS allowed."""
     try:
         s, _ = l.accept()
         s.settimeout(30)
         read_msg(s)
         s.sendall(pkt(4, bytes([0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 1])))
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(CERT, KEY)
-        ctx.minimum_version = ctx.maximum_version = version
+        ctx.load_cert_chain(cert, key)
+        ctx.minimum_version, ctx.maximum_version = lowest, highest
         inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = ctx.wrap_bio(inc, out, server_side=True)
         while True:
@@ -113,7 +114,7 @@ def main():
         l.bind(("127.0.0.1", 0))
         l.listen(1)
         result = []
-        t = threading.Thread(target=serve, args=(l, version, result), daemon=True)
+        t = threading.Thread(target=serve, args=(l, version, version, result), daemon=True)
         t.start()
         url = f"sqlserver://sa:secret@127.0.0.1:{l.getsockname()[1]}/master?encrypt=true&trustServerCertificate=true&timeout=10"
         p = subprocess.run([sys.executable, NOVA, "run", os.path.join(HERE, "tds", "fake_tls.nv")], capture_output=True,

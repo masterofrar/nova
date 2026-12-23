@@ -1,7 +1,7 @@
 # Tests that can't pass on Android yet, or ever, with the reason. Read by tests/run_tests.py.
 # One per line: the test's file, a colon and a space, then why.
-tests/run/tls.nv: needs a JVM (Task 4)
-tests/run/http3.nv: needs a JVM (Task 4)
+tests/run/tls.nv: TLS works only inside an app, where there is a JVM (the test app checks it)
+tests/run/http3.nv: TLS works only inside an app, where there is a JVM (the test app checks it)
 tests/run/std_db.nv: needs SQLite (Task 5)
 tests/run/db_common.nv: needs SQLite (Task 5)
 tests/run/tagged_templates.nv: needs SQLite (Task 5)

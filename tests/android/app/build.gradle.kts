@@ -1,5 +1,7 @@
 // The test app for Nova's Android libraries. In this folder, with an emulator running:
 //   for lib in androidlib 2nd_lib; do python3 ../../../nova build ../$lib.nv --lib --target android; done
+//   python3 ../tls_servers.py &          (what the TLS checks connect to)
+//   ../user_ca.sh                        (one check wants a certificate that the phone's user added)
 //   gradle connectedCheck
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -16,6 +18,12 @@ android {
         minSdk = 24
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    // the same app twice: with the INTERNET permission (src/online), and without it
+    flavorDimensions += "network"
+    productFlavors {
+        create("online")
+        create("offline") { applicationIdSuffix = ".offline" }
     }
     // what `nova build` made: an app would have these copied into src/main
     for (lib in listOf("androidlib", "2nd_lib")) {

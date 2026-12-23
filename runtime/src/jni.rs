@@ -53,6 +53,9 @@ const GET_STRING_LENGTH: usize = 164;
 const GET_STRING_CHARS: usize = 165;
 const RELEASE_STRING_CHARS: usize = 166;
 const GET_ARRAY_LENGTH: usize = 171;
+const NEW_OBJECT_ARRAY: usize = 172;
+const GET_OBJECT_ARRAY_ELEMENT: usize = 173;
+const SET_OBJECT_ARRAY_ELEMENT: usize = 174;
 const NEW_BYTE_ARRAY: usize = 176;
 const GET_BYTE_ARRAY_REGION: usize = 200;
 const SET_BYTE_ARRAY_REGION: usize = 208;
@@ -138,10 +141,18 @@ thread_local! { static ATTACHED: Attached = const { Attached(Cell::new(false)) }
 /// freed when it returns, so none may leave it. On threads that Nova started, `find_class` knows
 /// only the classes of Android and Java, not the app's.
 pub fn with_env<T>(f: impl FnOnce(&Env) -> Result<T, String>) -> Result<T, String> {
+    let (env, _attached) = attach()?;
+    let _frame = Frame::new(&env)?;
+    f(&env)
+}
+
+/// This thread's way into Java. The second value has to outlive the first: it detaches a thread
+/// that is ending already.
+fn attach() -> Result<(Env, Option<Attached>), String> {
     let vm = VM.load(Ordering::Acquire);
     if vm.is_null() { return Err("there is no Java here: this works only inside an app".into()); }
     let mut env = std::ptr::null_mut();
-    let mut _detach_now = None;
+    let mut detach_now = None;
     unsafe {
         if jni!(vm, GET_ENV, (&mut env => *mut *mut c_void, VERSION => i32) -> i32) != 0 {
             // as a daemon: the app can end while the thread still runs
@@ -149,13 +160,27 @@ pub fn with_env<T>(f: impl FnOnce(&Env) -> Result<T, String>) -> Result<T, Strin
                 return Err("Java has no room for another thread".into());
             }
             if ATTACHED.try_with(|a| a.0.set(true)).is_err() {                                  // the thread is ending
-                _detach_now = Some(Attached(Cell::new(true)));
+                detach_now = Some(Attached(Cell::new(true)));
             }
         }
     }
-    let env = Env(env);
-    let _frame = Frame::new(&env)?;
-    f(&env)
+    Ok((Env(env), detach_now))
+}
+
+/// A Java object that is kept after the `with_env` block that made it, for any thread to use.
+/// `Env::keep` makes one; dropping it, on any thread, lets Java free the object.
+pub struct Global(Obj);
+unsafe impl Send for Global {}
+unsafe impl Sync for Global {}
+impl Global {
+    pub fn get(&self) -> Obj { self.0 }
+}
+impl Drop for Global {
+    fn drop(&mut self) {
+        if let Ok((env, _attached)) = attach() {
+            unsafe { jni!(env.0, DELETE_GLOBAL_REF, (self.0 => Obj) -> ()) };
+        }
+    }
 }
 
 /// Frees the Java objects made since `new` when it goes away.
@@ -178,20 +203,36 @@ impl Drop for Frame<'_> {
 pub struct Env(*mut c_void);
 
 impl Env {
-    /// A pending exception as `Err`, with its class and message.
+    /// A pending exception as `Err`, with its class and message, and those of its causes.
     fn check(&self) -> Result<(), String> {
         unsafe {
             if jni!(self.0, EXCEPTION_CHECK, () -> u8) == 0 { return Ok(()); }
             let error = jni!(self.0, EXCEPTION_OCCURRED, () -> Obj);
             jni!(self.0, EXCEPTION_CLEAR, () -> ());
-            let text = self.text_of(error);
+            let mut text = self.text_of(error).unwrap_or_else(|| "an error in Java code".into());
+            let mut error = error;
+            for _ in 0..8 {                                     // (a cause can lead back to the error)
+                let cause = self.ask(error, c"getCause", c"()Ljava/lang/Throwable;").unwrap_or_default();
+                self.delete(error);
+                error = cause;
+                if error.is_null() { break; }
+                if let Some(why) = self.text_of(error).filter(|why| !text.contains(why)) { text = format!("{text}, because of {why}"); }
+            }
             self.delete(error);
-            Err(text.unwrap_or_else(|| "an error in Java code".into()))
+            Err(text)
         }
     }
 
     /// `error.toString()`, or None if that fails too.
     unsafe fn text_of(&self, error: Obj) -> Option<String> {
+        let text = unsafe { self.ask(error, c"toString", c"()Ljava/lang/String;") }.filter(|t| !t.is_null())?;
+        let s = self.string_to_nova(text).to_string();
+        self.delete(text);
+        Some(s)
+    }
+
+    /// What a method of an exception returns. An exception that this causes is dropped.
+    unsafe fn ask(&self, error: Obj, name: &CStr, sig: &CStr) -> Option<Obj> {
         unsafe {
             let failed = || {
                 let failed = jni!(self.0, EXCEPTION_CHECK, () -> u8) != 0;
@@ -199,15 +240,11 @@ impl Env {
                 failed
             };
             let class = jni!(self.0, GET_OBJECT_CLASS, (error => Obj) -> Obj);
-            let method = jni!(self.0, GET_METHOD_ID, (class => Obj, c"toString".as_ptr() => *const c_char,
-                                           c"()Ljava/lang/String;".as_ptr() => *const c_char) -> *mut c_void);
+            let method = jni!(self.0, GET_METHOD_ID, (class => Obj, name.as_ptr() => *const c_char, sig.as_ptr() => *const c_char) -> *mut c_void);
             self.delete(class);
             if failed() { return None; }
-            let text = jni!(self.0, CALL_OBJECT_METHOD, (error => Obj, method => *mut c_void, std::ptr::null() => *const Value) -> Obj);
-            if failed() || text.is_null() { return None; }
-            let s = self.string_to_nova(text).to_string();
-            self.delete(text);
-            Some(s)
+            let result = jni!(self.0, CALL_OBJECT_METHOD, (error => Obj, method => *mut c_void, std::ptr::null() => *const Value) -> Obj);
+            if failed() { None } else { Some(result) }
         }
     }
 
@@ -216,6 +253,20 @@ impl Env {
     fn out_of_memory(&self) -> ! {
         unsafe { jni!(self.0, EXCEPTION_CLEAR, () -> ()) };
         panic!("Java has no memory left")
+    }
+
+    /// Keeps an object after this block. Null is an error: there is nothing to keep.
+    pub fn keep(&self, o: Obj) -> Result<Global, String> {
+        if o.is_null() { return Err("Java gave nothing where an object was needed".into()); }
+        let kept = unsafe { jni!(self.0, NEW_GLOBAL_REF, (o => Obj) -> Obj) };
+        if kept.is_null() { self.out_of_memory(); }
+        Ok(Global(kept))
+    }
+
+    /// Runs `f` and frees the objects it got, for work that repeats: a block has room for only so many.
+    pub fn scope<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _frame = Frame::new(self)?;
+        f()
     }
 
     pub fn find_class(&self, name: &CStr) -> Result<Obj, String> {
@@ -277,6 +328,19 @@ impl Env {
         }
     }
 
+    /// Has the object this method? For what newer versions of Android added.
+    pub fn has_method(&self, obj: Obj, name: &CStr, sig: &CStr) -> Result<bool, String> {
+        if obj.is_null() { return Err(format!("{} was looked for on null", name.to_string_lossy())); }
+        let class = unsafe { jni!(self.0, GET_OBJECT_CLASS, (obj => Obj) -> Obj) };
+        let found = unsafe { self.method(GET_METHOD_ID, class, name, sig) };
+        self.delete(class);
+        match found {
+            Ok(_) => Ok(true),
+            Err(e) if e.starts_with("java.lang.NoSuchMethodError") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn new_object(&self, class: &CStr, sig: &CStr, args: &[Value]) -> Result<Obj, String> {
         let class = self.find_class(class)?;
         unsafe {
@@ -326,6 +390,46 @@ impl Env {
             jni!(self.0, SET_BYTE_ARRAY_REGION, (made => Obj, 0 => i32, len => i32, b.as_ptr() => *const u8) -> ());
             made
         }
+    }
+
+    /// An array of objects of this class (or of an interface).
+    pub fn new_array(&self, class: &CStr, items: &[Obj]) -> Result<Obj, String> {
+        let class = self.find_class(class)?;
+        let array = unsafe { jni!(self.0, NEW_OBJECT_ARRAY, (java_length(items.len()) => i32, class => Obj, Obj::NULL => Obj) -> Obj) };
+        self.delete(class);
+        self.check()?;
+        for (i, item) in items.iter().enumerate() {
+            unsafe { jni!(self.0, SET_OBJECT_ARRAY_ELEMENT, (array => Obj, i as i32 => i32, *item => Obj) -> ()) };
+            self.check()?;
+        }
+        Ok(array)
+    }
+
+    pub fn array_length(&self, array: Obj) -> Result<i32, String> {
+        if array.is_null() { return Err("Java gave nothing where an array was needed".into()); }
+        Ok(unsafe { jni!(self.0, GET_ARRAY_LENGTH, (array => Obj) -> i32) })
+    }
+
+    /// One object of an array; an index outside it is an error.
+    pub fn array_item(&self, array: Obj, i: i32) -> Result<Obj, String> {
+        if array.is_null() { return Err("Java gave nothing where an array was needed".into()); }
+        let item = unsafe { jni!(self.0, GET_OBJECT_ARRAY_ELEMENT, (array => Obj, i => i32) -> Obj) };
+        self.check()?;
+        Ok(item)
+    }
+
+    /// Copies bytes to the start of a `byte[]`, which has to have room for them.
+    pub fn set_bytes(&self, array: Obj, b: &[u8]) -> Result<(), String> {
+        unsafe { jni!(self.0, SET_BYTE_ARRAY_REGION, (array => Obj, 0 => i32, java_length(b.len()) => i32, b.as_ptr() => *const u8) -> ()) };
+        self.check()
+    }
+
+    /// Adds the first `n` bytes of a `byte[]` to `out`.
+    pub fn get_bytes(&self, array: Obj, n: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        let at = out.len();
+        out.resize(at + n, 0);
+        unsafe { jni!(self.0, GET_BYTE_ARRAY_REGION, (array => Obj, 0 => i32, java_length(n) => i32, out[at..].as_mut_ptr() => *mut u8) -> ()) };
+        self.check().inspect_err(|_| out.truncate(at))
     }
 
     /// Leaves a RuntimeException pending: Java throws it when the running native function returns.
@@ -388,6 +492,27 @@ boxed!(i64, c"java/lang/Long", c"(J)Ljava/lang/Long;", call_long c"longValue" c"
 boxed!(i32, c"java/lang/Integer", c"(I)Ljava/lang/Integer;", call_int c"intValue" c"()I", |v| Value { i: v });
 boxed!(f64, c"java/lang/Double", c"(D)Ljava/lang/Double;", call_double c"doubleValue" c"()D", |v| Value { d: v });
 boxed!(bool, c"java/lang/Boolean", c"(Z)Ljava/lang/Boolean;", call_bool c"booleanValue" c"()Z", |v| Value { z: v as u8 });
+
+// ---------------------------------------------------------------- the network permission
+
+/// A network error as text. In an app without the INTERNET permission it says what to add: Android
+/// then refuses every socket, or says only that a name can't be found.
+pub fn network_error(e: &std::io::Error, looked_up: bool) -> String {
+    let missing = loaded() && if looked_up { may_use_internet() == Some(false) }
+        else { e.kind() == std::io::ErrorKind::PermissionDenied && may_use_internet() != Some(true) };
+    if !missing { return e.to_string(); }
+    format!("{e} (add <uses-permission android:name=\"android.permission.INTERNET\"/> to AndroidManifest.xml)")
+}
+
+/// Has the app the INTERNET permission? None if there is no way to know, as before `init`.
+fn may_use_internet() -> Option<bool> {
+    let context = Obj(CONTEXT.load(Ordering::Acquire));
+    if context.is_null() { return None; }
+    with_env(|e| {
+        let name = e.nova_to_string("android.permission.INTERNET");
+        Ok(e.call_int(context, c"checkSelfPermission", c"(Ljava/lang/String;)I", &[Value { l: name }])? == 0)
+    }).ok()
+}
 
 // ---------------------------------------------------------------- the app's folders
 

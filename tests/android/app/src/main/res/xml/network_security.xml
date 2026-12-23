@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An app's own rules for one host. The key named here isn't that host's, so a check of its
+     certificate has to fail; and with rules like this, Android refuses checks that don't name a host. -->
+<network-security-config>
+    <domain-config>
+        <domain>www.google.com</domain>
+        <pin-set>
+            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
+        </pin-set>
+    </domain-config>
+</network-security-config>

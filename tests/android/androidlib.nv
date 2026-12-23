@@ -90,3 +90,94 @@ fun logError(text: String) = Log.error(text)
 
 @export
 fun localZone(): String = TimeZone.local().id
+
+/// How the TLS checks connect. `trust` is "also" (the system's certificates and `roots`), "only"
+/// (just `roots`) or "all" (no check).
+fun tlsOptions(name: String?, roots: String?, trust: String): TlsOptions {
+    var options = TlsOptions.create().alpn(listOf("echo/1"))
+    if (name != null) options = options.serverName(name)
+    if (roots != null) options = if (trust == "only") options.trustOnly(roots) else options.trust(roots)
+    return if (trust == "all") options.acceptInvalidCertificates() else options
+}
+
+/// Connects, reads the line in which the server says how, and has it send back a word.
+@export
+fun tls(host: String, port: Int, name: String?, roots: String?, trust: String): Result<String, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(name, roots, trust), 2.sec)?
+    c.setTimeout(10.sec)
+    val how = c.readLine() ?: "nothing"
+    c.writeLine("a word 👋")?
+    val word = c.readLine()
+    c.close()
+    return if (word == "a word 👋") Ok(how) else Err("the server sent back $word")
+}
+
+/// Everything the server sends until it closes.
+@export
+fun tlsReadAll(host: String, port: Int, roots: String): Result<String, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(null, roots, "also"), 2.sec)?
+    c.setTimeout(10.sec)
+    val text = c.readAll()
+    val after = c.read().size
+    c.close()
+    return Ok("$text$after")
+}
+
+/// Sends `size` bytes while the server sends them back. -> how many came back right
+@export
+fun tlsBigBody(host: String, port: Int, roots: String, size: Int): Result<Int, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(null, roots, "also"), 5.sec)?
+    c.setTimeout(60.sec)
+    val _ = c.readLine()
+    val sent = (0 until size).map { (it % 251).toUInt8() }
+    val writer = spawn { c.writeBytes(sent) }
+    var at = 0
+    while (at < size) {
+        val part = c.read()
+        if (part.isEmpty()) break
+        for (b in part) {
+            if (b != (at % 251).toUInt8()) return Err("byte $at is wrong")
+            at += 1
+        }
+    }
+    writer.join()?
+    c.close()
+    return Ok(at)
+}
+
+@export
+fun trustForHttp(roots: String) = Http.trust(roots)
+
+/// GET with this version of HTTP or an older one. -> "HTTP/2 200 the body"
+@export
+fun httpGet(url: String, version: Int): Result<String, String> {
+    Http.setHttp2(version == 2)
+    Http.setHttp3(version == 3)
+    Http.setTimeout(20.sec)
+    val r = Http.get(url)?
+    Http.closeConnections()
+    return Ok("HTTP/${r.header("x-nova-http-version") ?: "1.1"} ${r.status} ${r.body}")
+}
+
+@export
+fun httpsServer(certificate: String, key: String): Result<Int, String> =
+    HttpServer().startTls(0, TlsCertificate.fromPem(certificate, key)?)
+
+/// The first row that a database gives for a query long enough for several packets.
+@export
+fun database(url: String): Result<String, String> {
+    val db = Db.connect(url)?
+    return Ok("${db.queryOne("select len(?)", Json.of("x".repeat(3000)))?}")
+}
+
+@export
+fun lookup(host: String): Result<Int, String> {
+    val addresses = Dns.lookup(host)?
+    return Ok(addresses.size)
+}
+
+@export
+fun sendUdp(host: String, port: Int): Result<Unit, String> {
+    val socket = UdpSocket.bind("0.0.0.0", 0)?
+    return socket.send("hi", host, port)
+}

@@ -9,11 +9,13 @@ import org.junit.runners.Parameterized
 @RunWith(Parameterized::class)
 class NovaAppTest(private val name: String) {
     @Test
-    fun check() = Checks.run(name, InstrumentationRegistry.getInstrumentation().targetContext)
+    fun check() = Checks.run(name, app)
 
     companion object {
+        private val app get() = InstrumentationRegistry.getInstrumentation().targetContext
+
         @JvmStatic
         @Parameterized.Parameters(name = "{0}")
-        fun names() = Checks.names()
+        fun names() = Checks.names(app)
     }
 }

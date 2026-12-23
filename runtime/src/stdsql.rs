@@ -277,7 +277,7 @@ impl Link {
     /// Connect to host:port (each address in turn) within `connect_timeout`.
     pub fn connect(what: &'static str, host: &str, port: u16, u: &DbUrl) -> Result<Link, String> {
         let ct = u.connect_timeout();
-        let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("{}: can't find the host '{}': {}", what, host, e))?.collect();
+        let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("{}: can't find the host '{}': {}", what, host, crate::stdnet::net_error(&e, true)))?.collect();
         let mut last = format!("{}: '{}' has no address", what, host);
         let started = Instant::now();
         for a in addrs {
@@ -290,7 +290,7 @@ impl Link {
                     let _ = s.set_write_timeout(Some(ct));
                     return Ok(Link { wire: Wire::Plain(s), buf: vec![], pos: 0, timeout: ct, what });
                 }
-                Err(e) => last = format!("{}: can't connect to {}:{}: {}", what, host, port, e),
+                Err(e) => last = format!("{}: can't connect to {}:{}: {}", what, host, port, crate::stdnet::net_error(&e, false)),
             }
         }
         Err(last)

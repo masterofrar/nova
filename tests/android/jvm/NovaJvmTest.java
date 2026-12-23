@@ -3,6 +3,8 @@
 package nova.androidlib;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -30,12 +32,27 @@ class Androidlib {
     native String n_tempDir();
     native String n_homeDir();
     native long n_threads(long n);
+    native String n_tls(String host, long port, String name, String roots, String trust);
+    native String n_tlsReadAll(String host, long port, String roots);
+    native long n_tlsBigBody(String host, long port, String roots, long size);
+    native void n_trustForHttp(String roots);
+    native String n_httpGet(String url, long version);
+    native long n_httpsServer(String certificate, String key);
+    native String n_database(String url);
+    native long n_lookup(String host);
+    native void n_sendUdp(String host, long port);
 }
 
 /** Stands in for android.content.Context. */
 class StandInContext {
     public File getCacheDir() { return new File("/data/user/0/app/cache"); }
     public File getFilesDir() { return new File("/data/user/0/app/files"); }
+
+    static volatile boolean internet = true;
+
+    public int checkSelfPermission(String name) {
+        return internet && name.equals("android.permission.INTERNET") ? 0 : -1;
+    }
 }
 
 public class NovaJvmTest {
@@ -65,6 +82,30 @@ public class NovaJvmTest {
             return e.getMessage();
         }
         throw new AssertionError("no exception");
+    }
+
+    static void has(String part, String text) {
+        if (text == null || !text.contains(part)) throw new AssertionError("wanted " + part + " in: " + text);
+    }
+
+    static void hasNot(String part, String text) {
+        if (text.contains(part)) throw new AssertionError("didn't want " + part + " in: " + text);
+    }
+
+    // the servers of tests/android/tls_servers.py, whose ports run_tests.py passes as properties
+    static final String HERE = "127.0.0.1", SHOP = "shop.nova.test";
+    static final String UNKNOWN = "the server's certificate isn't trusted: its issuer isn't known";
+    static final String EXPIRED = "the server's certificate isn't trusted: it has expired";
+    static final String OTHER_NAME = "the server's certificate isn't trusted: it isn't for the name ";
+    static final String NO_PERMISSION =
+        " (add <uses-permission android:name=\"android.permission.INTERNET\"/> to AndroidManifest.xml)";
+
+    static int port(String server) { return Integer.getInteger("port." + server); }
+
+    static String file(String name) throws Exception { return Files.readString(Path.of(System.getProperty("certificates"), name)); }
+
+    static String tls(String server, String name, String roots, String trust) {
+        return nova.n_tls(HERE, port(server), name, roots, trust);
     }
 
     static int liveThreads() { return Thread.getAllStackTraces().size(); }
@@ -149,6 +190,119 @@ public class NovaJvmTest {
             same(50L, nova.n_threads(50));
             for (int i = 0; i < 100 && liveThreads() > before; i++) Thread.sleep(50);      // each one detached
             if (liveThreads() > before) throw new AssertionError("Java still counts Nova's threads that ended");
+        });
+        // this machine's Java was told to trust the CA of the servers named public
+        check("tlsGood12", () -> same("TLSv1.2 sni=shop.nova.test alpn=echo/1", tls("public12", SHOP, null, "also")));
+        check("tlsGood13", () -> same("TLSv1.3 sni=shop.nova.test alpn=echo/1", tls("public13", SHOP, null, "also")));
+        check("tlsServerName", () -> {
+            String ca = file("ca.pem");
+            for (String server : new String[] {"good12", "good13"}) {
+                has("sni=a.wild.nova.test ", tls(server, "a.wild.nova.test", ca, "also"));
+                has("sni=None ", tls(server, null, ca, "also"));                              // an address has no name
+                has("sni=localhost ", nova.n_tls("localhost", port(server), null, ca, "also"));
+            }
+            has("a_b.nova.test", errorOf(() -> tls("good", "a_b.nova.test", ca, "also")));     // sent, but not in the certificate
+            has("isn't a host name", errorOf(() -> tls("good", "nova.test.", ca, "also")));
+        });
+        check("tlsUnknownCa", () -> {
+            for (String server : new String[] {"good12", "good13"}) has(UNKNOWN, errorOf(() -> tls(server, SHOP, null, "also")));
+        });
+        check("tlsWrongHost", () -> {
+            String ca = file("ca.pem");
+            for (String server : new String[] {"good12", "good13"}) {
+                for (String name : new String[] {"example.com", "nova.test", "wild.nova.test", "a.b.wild.nova.test"})
+                    has(OTHER_NAME + name, errorOf(() -> tls(server, name, ca, "also")));
+            }
+            has(OTHER_NAME + HERE, errorOf(() -> tls("other", null, ca, "also")));
+        });
+        check("tlsExpired", () -> has(EXPIRED, errorOf(() -> tls("expired", SHOP, file("ca.pem"), "also"))));
+        check("tlsExtraRoot", () -> {
+            String ca = file("ca.pem");
+            for (int i = 0; i < 2; i++) {
+                has("TLSv1.3 ", tls("good", SHOP, ca, "also"));
+                has("TLSv1.3 ", tls("public13", SHOP, ca, "also"));                           // Java's own still count
+                has(UNKNOWN, errorOf(() -> tls("good", SHOP, null, "also")));                 // and it's for that call only
+            }
+            has("no PEM certificate", errorOf(() -> tls("good", SHOP, "not a certificate", "also")));
+        });
+        check("tlsOnlyTheseRoots", () -> {
+            String ca = file("ca.pem");
+            has("TLSv1.3 ", tls("good", SHOP, ca, "only"));
+            has(UNKNOWN, errorOf(() -> tls("public13", SHOP, ca, "only")));
+            has("TLSv1.3 ", tls("public13", SHOP, file("system.pem"), "only"));
+        });
+        check("tlsInsecure13", () -> {
+            has("TLSv1.3 ", tls("good13", SHOP, null, "all"));
+            has("TLSv1.3 ", tls("expired", "example.com", null, "all"));
+        });
+        check("tlsInsecure12", () -> {
+            String error = errorOf(() -> tls("good12", SHOP, null, "all"));
+            has("sslmode=verify-full", error);
+            has("sslrootcert=", error);
+        });
+        check("tlsMax12", () -> same("{\"s\":\"tls TLSv1.2\"}", nova.n_database("sqlserver://sa:secret@127.0.0.1:" + port("sql")
+            + "/master?timeout=10&sslmode=verify-full&sslrootcert=" + System.getProperty("certificates") + "/ca.pem")));
+        check("tlsBigBody", () -> {
+            for (String server : new String[] {"good12", "good13"})
+                same(5_000_000L, nova.n_tlsBigBody(HERE, port(server), file("ca.pem"), 5_000_000));
+        });
+        check("tlsPeerCloses", () -> {
+            for (String server : new String[] {"closes", "cuts"})
+                same("TLSv1.3 sni=None alpn=echo/1\n0", nova.n_tlsReadAll(HERE, port(server), file("ca.pem")));
+            has("closed during the TLS handshake", errorOf(() -> tls("drops", SHOP, null, "also")));
+            has("didn't answer like a TLS server", errorOf(() -> tls("plain", SHOP, null, "also")));
+        });
+        check("tlsSilentServer", () -> {
+            long start = System.nanoTime();
+            has("timed out", errorOf(() -> tls("silent", SHOP, null, "also")));
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            if (ms < 1900 || ms > 3000) throw new AssertionError("it took " + ms + " ms");
+        });
+        check("https", () -> {
+            String web = "https://localhost:" + port("web");
+            has(UNKNOWN, errorOf(() -> nova.n_httpGet(web + "/hello?name=1", 1)));
+            nova.n_trustForHttp(file("ca.pem"));
+            same("HTTP/1.1 200 hello 1", nova.n_httpGet(web + "/hello?name=1", 1));
+            same("HTTP/2 200 hello 2", nova.n_httpGet(web + "/hello?name=2", 2));
+            has(OTHER_NAME + "localhost", errorOf(() -> nova.n_httpGet("https://localhost:" + port("webOther") + "/hello", 2)));
+        });
+        check("verifyChain", () -> {                   // HTTP/3: Nova's own TLS, with the certificate checked by Java
+            for (String host : new String[] {"localhost", "127.0.0.1"})
+                same("HTTP/3 200 hello 3", nova.n_httpGet("https://" + host + ":" + port("webUdp") + "/hello?name=3", 3));
+            has(OTHER_NAME + "localhost", errorOf(() -> nova.n_httpGet("https://localhost:" + port("webOtherUdp") + "/hello", 3)));
+            has(EXPIRED, errorOf(() -> nova.n_httpGet("https://localhost:" + port("webExpiredUdp") + "/hello", 3)));
+        });
+        check("httpsServer", () -> same("HTTPS servers aren't supported on Android yet",
+            errorOf(() -> nova.n_httpsServer(file("good.pem"), file("good.key")))));
+        check("noInternetPermission", () -> {
+            Check lookup = () -> nova.n_lookup("no-such-host.invalid"), udp = () -> nova.n_sendUdp("255.255.255.255", 9);
+            hasNot(NO_PERMISSION, errorOf(lookup));
+            hasNot(NO_PERMISSION, errorOf(udp));                                              // refused for another reason
+            StandInContext.internet = false;
+            has(NO_PERMISSION, errorOf(lookup));
+            has(NO_PERMISSION, errorOf(udp));
+            has(NO_PERMISSION, errorOf(() -> nova.n_httpGet("https://no-such-host.invalid/", 3)));
+            has(NO_PERMISSION, errorOf(() -> nova.n_database("postgres://no-such-host.invalid/shop")));
+            StandInContext.internet = true;
+        });
+        check("tlsManyThreads", () -> {
+            String ca = file("ca.pem");
+            AtomicReference<Throwable> failed = new AtomicReference<>();
+            Thread[] threads = new Thread[8];
+            for (int t = 0; t < threads.length; t++) {
+                boolean bad = t % 2 == 1;
+                threads[t] = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 10; i++) {
+                            if (bad) has(UNKNOWN, errorOf(() -> tls("good", SHOP, null, "also")));
+                            else has("TLSv1.3 ", tls("good", SHOP, ca, "also"));
+                        }
+                    } catch (Throwable e) { failed.set(e); }
+                });
+            }
+            for (Thread t : threads) t.start();
+            for (Thread t : threads) t.join();
+            if (failed.get() != null) throw new AssertionError(failed.get());
         });
     }
 }

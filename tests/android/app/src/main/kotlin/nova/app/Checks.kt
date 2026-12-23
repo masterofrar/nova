@@ -1,11 +1,15 @@
 package nova.app
 
 import android.content.Context
+import android.os.Build
+import java.io.File
+import java.security.KeyStore
 import java.util.TimeZone
 import kotlin.concurrent.thread
 import nova._2nd_lib._2ndLib
 import nova.androidlib.Androidlib
 import nova.androidlib.NovaException
+import org.json.JSONObject
 
 /** The checks of tests/android/jvm/NovaJvmTest.java, through the generated Kotlin, and what only a phone has. */
 object Checks {
@@ -86,16 +90,140 @@ object Checks {
         },
         check("localZone") { same(TimeZone.getDefault().id, Androidlib.localZone()) },
         check("renamed") { same(false, NovaException::class.java.name == "nova.androidlib.NovaException") },
+        check("tlsGood12") { same("TLSv1.2 sni=$SHOP alpn=$alpn", tls("good12")) },
+        check("tlsGood13") {
+            if (has13) same("TLSv1.3 sni=$SHOP alpn=$alpn", tls("good13"))
+            else has("needs Android 10 or newer", errorOf { tls("good13") })
+        },
+        check("tlsServerName") {
+            has("sni=a.wild.nova.test ", tls("good", "a.wild.nova.test"))
+            has("sni=None ", tls("good", null))
+            has("isn't a host name", errorOf { tls("good", "nova.test.") })
+        },
+        check("tlsUnknownCa") { has(UNKNOWN, errorOf { tls("good", roots = null) }) },
+        check("tlsWrongHost") {
+            for (server in listOf("good12", "good")) for (name in listOf("example.com", "nova.test", "a.b.wild.nova.test"))
+                has(OTHER_NAME + name, errorOf { tls(server, name) })
+            has(OTHER_NAME + HOST, errorOf { tls("other", null) })
+        },
+        check("tlsExpired") { has(EXPIRED, errorOf { tls("expired") }) },
+        check("tlsExtraRoot") {
+            has("sni=$SHOP", tls("good"))
+            has(UNKNOWN, errorOf { tls("good", roots = null) })                    // it's for that call only
+            has("no PEM certificate", errorOf { tls("good", roots = "not a certificate") })
+        },
+        check("tlsUserCa") {                                                       // added by user_ca.sh
+            val store = KeyStore.getInstance("AndroidCAStore").apply { load(null, null) }
+            same(true, store.aliases().toList().any { it.startsWith("user:") })
+            has(UNKNOWN, errorOf { tls("public12", roots = null) })
+            has(UNKNOWN, errorOf { tls("public12") })
+        },
+        check("tlsOnlyTheseRoots") {
+            has("sni=$SHOP", tls("good", trust = "only"))
+            has(UNKNOWN, errorOf { Androidlib.tls("www.cloudflare.com", 443, null, servers.getString("ca"), "only") })
+        },
+        check("tlsInsecure13") { has("TLSv1.3 ", tls("expired", "example.com", null, "all")) },
+        check("tlsInsecure12") { has("sslmode=verify-full", errorOf { tls("good12", roots = null, trust = "all") }) },
+        check("tlsMax12") { context ->
+            val ca = File(context.cacheDir, "ca.pem").apply { writeText(servers.getString("ca")) }
+            same("{\"s\":\"tls TLSv1.2\"}", Androidlib.database(
+                "sqlserver://sa:secret@$HOST:${port("sql")}/master?timeout=10&sslmode=verify-full&sslrootcert=${ca.path}"))
+        },
+        check("tlsBigBody") {
+            for (server in listOf("good12", "good"))
+                same(5_000_000L, Androidlib.tlsBigBody(HOST, port(server), servers.getString("ca"), 5_000_000))
+        },
+        check("tlsPeerCloses") {
+            for (server in listOf("closes", "cuts"))
+                same("${if (has13) "TLSv1.3" else "TLSv1.2"} sni=None alpn=$alpn\n0",
+                    Androidlib.tlsReadAll(HOST, port(server), servers.getString("ca")))
+            has("closed during the TLS handshake", errorOf { tls("drops") })
+            has("didn't answer like a TLS server", errorOf { tls("plain") })
+        },
+        check("tlsSilentServer") {
+            val start = System.nanoTime()
+            has("timed out", errorOf { tls("silent") })
+            val ms = (System.nanoTime() - start) / 1_000_000
+            if (ms !in 1900..3000) throw AssertionError("it took $ms ms")
+        },
+        check("publicSites") {                     // with the certificates that Android has, and its own ALPN and HTTP/3
+            has("HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 1))
+            has(if (has13) "HTTP/2 " else "HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 2))
+            has("HTTP/3 ", Androidlib.httpGet("https://www.cloudflare.com/", 3))
+        },
+        check("networkSettings") {                 // res/xml/network_security.xml has the wrong key for this host
+            for (version in 1L..3L)
+                has("Pin verification failed", errorOf { Androidlib.httpGet("https://www.google.com/robots.txt", version) })
+        },
+        check("https") {
+            val web = "https://$HOST:${port("web")}/hello"
+            has(UNKNOWN, errorOf { Androidlib.httpGet(web, 1) })
+            Androidlib.trustForHttp(servers.getString("ca"))
+            same("HTTP/1.1 200 hello 1", Androidlib.httpGet("$web?name=1", 1))
+            same("HTTP/${if (has13) "2" else "1.1"} 200 hello 2", Androidlib.httpGet("$web?name=2", 2))
+            has(OTHER_NAME + HOST, errorOf { Androidlib.httpGet("https://$HOST:${port("webOther")}/hello", 2) })
+            has("HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 1))                // still trusted too
+        },
+        check("verifyChain") {
+            same("HTTP/3 200 hello 3", Androidlib.httpGet("https://$HOST:${port("webUdp")}/hello?name=3", 3))
+            has(OTHER_NAME + HOST, errorOf { Androidlib.httpGet("https://$HOST:${port("webOtherUdp")}/hello", 3) })
+            has(EXPIRED, errorOf { Androidlib.httpGet("https://$HOST:${port("webExpiredUdp")}/hello", 3) })
+        },
+        check("httpsServer") {
+            val certificate = servers.getString("ca")
+            same("HTTPS servers aren't supported on Android yet",
+                errorOf { Androidlib.httpsServer(certificate, certificate.replace("CERTIFICATE", "PRIVATE KEY")) })
+        },
+        check("lookupFails") {                     // with the permission, that isn't the reason
+            same(false, "INTERNET" in errorOf { Androidlib.lookup("no-such-host.invalid") }!!)
+        },
     )
+
+    /** What the app without the INTERNET permission checks: every error names it. */
+    private val offline: Map<String, (Context) -> Unit> = linkedMapOf(
+        check("noInternetPermission") { context ->
+            Androidlib.init(context)
+            has(NO_PERMISSION, errorOf { Androidlib.lookup("www.cloudflare.com") })
+            has(NO_PERMISSION, errorOf { Androidlib.sendUdp(HOST, 9) })
+            for (host in listOf("www.cloudflare.com", HOST)) for (version in listOf(1L, 3L))
+                has(NO_PERMISSION, errorOf { Androidlib.httpGet("https://$host/", version) })
+            for (host in listOf("www.cloudflare.com", HOST))
+                has(NO_PERMISSION, errorOf { Androidlib.database("postgres://$host/shop") })
+        },
+    )
+
+    // the servers of tests/android/tls_servers.py, on the machine that runs the emulator
+    private const val HOST = "10.0.2.2"
+    private const val SHOP = "shop.nova.test"
+    private const val UNKNOWN = "the server's certificate isn't trusted: its issuer isn't known"
+    private const val EXPIRED = "the server's certificate isn't trusted: it has expired"
+    private const val OTHER_NAME = "the server's certificate isn't trusted: it isn't for the name "
+    private const val NO_PERMISSION =
+        "(add <uses-permission android:name=\"android.permission.INTERNET\"/> to AndroidManifest.xml)"
+
+    private val servers by lazy { JSONObject(Androidlib.httpGet("http://$HOST:47100/", 1).substringAfter("200 ")) }
+    private val has13 = Build.VERSION.SDK_INT >= 29           // TLS 1.3 and ALPN came with Android 10
+    private val alpn = if (has13) "echo/1" else "None"
+
+    private fun port(server: String) = servers.getLong(server)
+
+    private fun tls(server: String, name: String? = SHOP, roots: String? = servers.getString("ca"), trust: String = "also") =
+        Androidlib.tls(HOST, port(server), name, roots, trust)
 
     private fun check(name: String, f: (Context) -> Unit) = name to f
 
-    fun names(): List<String> = checks.keys.toList()
+    private fun checks(context: Context) = if (context.packageName.endsWith(".offline")) offline else checks
 
-    fun run(name: String, context: Context) = checks.getValue(name)(context)
+    fun names(context: Context): List<String> = checks(context).keys.toList()
+
+    fun run(name: String, context: Context) = checks(context).getValue(name)(context)
 
     private fun same(want: Any?, got: Any?) {
         if (want != got) throw AssertionError("wanted $want, got $got")
+    }
+
+    private fun has(part: String, text: String?) {
+        if (text == null || part !in text) throw AssertionError("wanted $part in: $text")
     }
 
     private fun errorOf(f: () -> Unit): String? {
