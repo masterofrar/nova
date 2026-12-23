@@ -277,8 +277,8 @@ def check_buildable(t):
 
 def find_adb():
     """Android's tool for talking to a phone or emulator: on the PATH, or in an Android SDK."""
-    return shutil.which("adb") or next((p for p in (shutil.which("adb", path=os.path.join(sdk, "platform-tools"))
-                                                    for sdk in android_sdks(os.environ)) if p), None)
+    folders = [None] + [os.path.join(sdk, "platform-tools") for sdk in android_sdks(os.environ)]     # None: the PATH
+    return next(filter(None, (shutil.which("adb", path=f) for f in folders)), None)
 
 
 def adb_runner():
@@ -350,9 +350,13 @@ def describe_all():
                     runner_for(t)
                     status = "ready"
                 except TargetError:
-                    status = "ready to build (" + ("no phone or emulator to run on" if t.os == "android" else "can't run here") + ")"
+                    why = "no phone or emulator to run on" if t.os == "android" else "can't run here"
+                    status = f"ready to build ({why})"
             except TargetError as ex:
-                status = "needs the Android NDK" if t.os == "android" else "can't build here: " + ex.msg.split(" isn't")[0].split(" from ")[-1] if " from " in ex.msg else "needs a cross linker"
+                if t.os == "android":
+                    status = "needs the Android NDK"
+                else:
+                    status = "can't build here: " + ex.msg.split(" isn't")[0].split(" from ")[-1] if " from " in ex.msg else "needs a cross linker"
         lines.append(f"{t.name:<16}{t.triple:<34}{t.tier:<6}{status}")
     lines.append(f"{UNIVERSAL:<16}{'x86_64 + aarch64 apple-darwin':<34}{1:<6}"
                  + ("ready" if h.os == "macos" and shutil.which("lipo") else "built on a Mac (uses lipo)"))

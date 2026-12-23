@@ -22,7 +22,6 @@ env:
 jobs:
   # ---------------------------------------------------------------- tier 1, native
   test:
-    if: false
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
     strategy:
@@ -94,7 +93,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
-    if: false
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     steps:
@@ -119,7 +117,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
-    if: false
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     steps:
@@ -173,6 +170,9 @@ jobs:
           python tools/exe_arch.py libmathlib-android-arm64.so --expect ARM64
           python tools/exe_arch.py libmathlib-android-x64.so --expect x86-64
           python tools/exe_arch.py libmathlib-android-armv7.so --expect ARM32
+          for lib in libmathlib-android-arm64.so libmathlib-android-x64.so; do      # ready for 16 KB memory pages
+            test "$(readelf -lW $lib | awk '$1 == "LOAD" { print $NF }' | sort -u)" = 0x4000
+          done
       - name: Start an Android 14 emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -189,7 +189,6 @@ jobs:
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
-    if: false
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     services:
@@ -233,7 +232,6 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
-    if: false
     name: macos-universal (lipo)
     runs-on: macos-15
     steps:
@@ -257,7 +255,6 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
-    if: false
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     continue-on-error: true
