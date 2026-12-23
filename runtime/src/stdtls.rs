@@ -1681,7 +1681,7 @@ mod tests {
     }
 
     #[test] fn nothing_is_sent_after_half_a_write() { for own in OWN { limited(move |parts| nothing_is_sent_after_half_a_write_on(*own, parts)) } }
-    fn nothing_is_sent_after_half_a_write_on(own: bool, parts: &Parts) {
+    fn nothing_is_sent_after_half_a_write_on(own: bool, _: &Parts) {
         for later in [false, true] {
             let (c, s) = pair(own);
             c.set_timeout(Some(SECOND / 5));

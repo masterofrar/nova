@@ -979,7 +979,7 @@ pub(crate) mod limited {
 
     pub(crate) fn limited(test: impl FnOnce(&Parts) + Send + 'static) {
         let parts = Parts::default();
-        let (inner, (done, ended)) = (parts.clone(), std::sync::mpsc::channel());
+        let (inner, (done, ended)) = (parts.clone(), std::sync::mpsc::channel::<()>());
         let thread = std::thread::spawn(move || { let _done = done; test(&inner) });
         match ended.recv_timeout(LIMIT) {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => if let Err(e) = thread.join() { resume_unwind(e) },
