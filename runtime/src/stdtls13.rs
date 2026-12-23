@@ -523,13 +523,14 @@ pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifi
     }
     Ok(Box::new(Tls13 {
         sock: sock.try_clone().map_err(|e| e.to_string())?, rbuf: c.buf, plain: Vec::new(), hs: Vec::new(),
-        rk: Keys::new(suite, &s_ap), wk: Keys::new(suite, &c_ap), out: Vec::new(), out_for: 0, alpn, closed: false,
+        rk: Keys::new(suite, &s_ap), wk: Keys::new(suite, &c_ap), out: Vec::new(), accepted: None, alpn, closed: false,
     }))
 }
 
 // ---------------------------------------------------------------- after the handshake
 
-pub struct Tls13 { sock: TcpStream, rbuf: Vec<u8>, plain: Vec<u8>, hs: Vec<u8>, rk: Keys, wk: Keys, out: Vec<u8>, out_for: usize,
+pub struct Tls13 { sock: TcpStream, rbuf: Vec<u8>, plain: Vec<u8>, hs: Vec<u8>, rk: Keys, wk: Keys, out: Vec<u8>,
+                   accepted: Option<usize>,          // how much of a `write` is in `out`, until all of it is sent
                    alpn: Option<String>, closed: bool }
 
 impl Tls13 {
@@ -608,16 +609,15 @@ impl Engine for Tls13 {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
-        if !self.out.is_empty() {
-            if !self.flush()? { return Ok(Io::WantWrite); }
-            return Ok(Io::Done(self.out_for));
+        if self.accepted.is_none() {
+            if !self.flush()? { return Ok(Io::WantWrite); }                  // an answer to new keys
+            let n = buf.len().min(16384);
+            let rec = self.wk.seal(23, &buf[..n]);
+            self.out.extend_from_slice(&rec);
+            self.accepted = Some(n);
         }
-        let n = buf.len().min(16384);
-        let rec = self.wk.seal(23, &buf[..n]);
-        self.out = rec;
-        self.out_for = n;
         if !self.flush()? { return Ok(Io::WantWrite); }
-        Ok(Io::Done(n))
+        Ok(Io::Done(self.accepted.take().unwrap_or(0)))
     }
 
     fn alpn(&self) -> Option<String> { self.alpn.clone() }
@@ -805,5 +805,48 @@ mod tests {
         // bytes after the ServerHello in its record, which isn't encrypted
         let error = connect(GOOD, &ClientOptions::default(), accept, |sh| sh.extend_from_slice(&[8, 0])).unwrap_err();
         assert!(error.contains("before new keys"), "{error}");
+    }
+
+    /// New keys that arrive while a write waits: the answer goes out behind that write's data, which
+    /// is sent once.
+    #[test] fn new_keys_during_a_write() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let keys = |secret: u8| Keys::new(Suite::Aes128, &[secret; 32]);
+        let mut client = Tls13 { sock, rbuf: vec![], plain: vec![], hs: vec![], rk: keys(1), wk: keys(2), out: vec![], accepted: None, alpn: None, closed: false };
+        // write until the socket is full
+        let mut sent = Vec::new();
+        let chunk = |i: usize| vec![i as u8; 16384];
+        while let Io::Done(n) = client.write(&chunk(sent.len() / 16384)).unwrap() { assert_eq!(n, 16384); sent.extend(chunk(sent.len() / 16384)); }
+        let waiting = chunk(sent.len() / 16384);
+        // the server asks for new keys, and takes everything that is on its way
+        let mut wk = keys(1);
+        peer.write_all(&wk.seal(22, &handshake(24, &[1]))).unwrap();
+        wk.update();
+        peer.write_all(&wk.seal(23, b"hi")).unwrap();
+        let want = sent.len() + waiting.len() + 3;
+        let server = std::thread::spawn(move || {
+            let (mut rk, mut got) = (keys(2), Vec::new());
+            while got.len() < want {
+                let mut head = [0u8; 5];
+                peer.read_exact(&mut head).unwrap();
+                let mut body = vec![0u8; u16be(&head, 3).unwrap()];
+                peer.read_exact(&mut body).unwrap();
+                match rk.open(&head, &body).unwrap() { (22, _) => rk.update(), (_, data) => got.extend(data) }
+            }
+            got
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut buf = [0u8; 10];
+        loop { match client.read(&mut buf).unwrap() { Io::Done(n) => { assert_eq!(buf[..n], b"hi"[..]); break } _ => std::thread::yield_now() } }
+        for data in [&waiting[..], b"end"] {
+            let n = loop { match client.write(data).unwrap() { Io::Done(n) => break n, _ => std::thread::yield_now() } };
+            assert_eq!(n, data.len());
+            sent.extend(data);
+        }
+        assert!(server.join().unwrap() == sent, "the server got something else");
     }
 }

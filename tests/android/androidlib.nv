@@ -145,6 +145,46 @@ fun tlsBigBody(host: String, port: Int, roots: String, size: Int): Result<Int, S
     return Ok(at)
 }
 
+/// Two threads write `size` bytes each, one of a and one of b. -> what the server counted
+@export
+fun tlsTwoWriters(host: String, port: Int, roots: String, size: Int): Result<String, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(null, roots, "also"), 5.sec)?
+    c.setTimeout(60.sec)
+    val _ = c.readLine()
+    c.writeLine("${2 * size}")?
+    val writers = listOf("a", "b").map { letter -> spawn { c.write(letter.repeat(size)) } }
+    for (w in writers) w.join()?
+    val counted = c.readLine() ?: "nothing"
+    c.close()
+    return Ok(counted)
+}
+
+/// A write that times out, another one after it, and then a read. -> what each said
+@export
+fun tlsStalledWrite(host: String, port: Int, roots: String): Result<String, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(null, roots, "also"), 5.sec)?
+    val _ = c.readLine()
+    c.setTimeout(500.ms)
+    val first = c.write("x".repeat(30_000_000))
+    val second = c.write("after!")
+    c.setTimeout(10.sec)
+    val line = c.readLine() ?: "nothing"
+    c.close()
+    return Ok("${first.errorOrNull()} | ${second.errorOrNull()} | $line")
+}
+
+/// Closes while another thread is stuck in a write. -> the milliseconds until both were done
+@export
+fun tlsCloseDuringWrite(host: String, port: Int, roots: String): Result<Int, String> {
+    val c = TlsConnection.connect(host, port, tlsOptions(null, roots, "also"), 5.sec)?
+    val writer = spawn { c.write("x".repeat(30_000_000)) }
+    sleep(300.ms)
+    val start = Instant.now()
+    c.close()
+    if (writer.join().isOk()) return Err("the write went through")
+    return Ok(start.elapsed().millis)
+}
+
 @export
 fun trustForHttp(roots: String) = Http.trust(roots)
 

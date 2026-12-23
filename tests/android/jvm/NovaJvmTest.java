@@ -35,6 +35,9 @@ class Androidlib {
     native String n_tls(String host, long port, String name, String roots, String trust);
     native String n_tlsReadAll(String host, long port, String roots);
     native long n_tlsBigBody(String host, long port, String roots, long size);
+    native String n_tlsTwoWriters(String host, long port, String roots, long size);
+    native String n_tlsStalledWrite(String host, long port, String roots);
+    native long n_tlsCloseDuringWrite(String host, long port, String roots);
     native void n_trustForHttp(String roots);
     native String n_httpGet(String url, long version);
     native long n_httpsServer(String certificate, String key);
@@ -245,6 +248,16 @@ public class NovaJvmTest {
         check("tlsBigBody", () -> {
             for (String server : new String[] {"good12", "good13"})
                 same(5_000_000L, nova.n_tlsBigBody(HERE, port(server), file("ca.pem"), 5_000_000));
+        });
+        check("tlsWriters", () -> {
+            String ca = file("ca.pem");
+            same("a=12000000 b=12000000", nova.n_tlsTwoWriters(HERE, port("counts"), ca, 12_000_000));
+            String[] said = nova.n_tlsStalledWrite(HERE, port("stalls"), ca).split(" \\| ");
+            has("timed out", said[0]);
+            has("stopped part-way", said[1]);
+            same("still here", said[2]);
+            long ms = nova.n_tlsCloseDuringWrite(HERE, port("stalls"), ca);
+            if (ms > 1000) throw new AssertionError("closing took " + ms + " ms");
         });
         check("tlsPeerCloses", () -> {
             for (String server : new String[] {"closes", "cuts"})

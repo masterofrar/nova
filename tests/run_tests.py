@@ -47,7 +47,7 @@ def android_skips():
 JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "deinitErrors",
               "tempDirBeforeInit", "tempDirAfterInit", "manyThreads", "tlsGood12", "tlsGood13", "tlsServerName",
               "tlsUnknownCa", "tlsWrongHost", "tlsExpired", "tlsExtraRoot", "tlsOnlyTheseRoots", "tlsInsecure13",
-              "tlsInsecure12", "tlsMax12", "tlsBigBody", "tlsPeerCloses", "tlsSilentServer", "https", "verifyChain",
+              "tlsInsecure12", "tlsMax12", "tlsBigBody", "tlsWriters", "tlsPeerCloses", "tlsSilentServer", "https", "verifyChain",
               "httpsServer", "noInternetPermission", "tlsManyThreads"]
 
 

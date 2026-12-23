@@ -133,6 +133,16 @@ object Checks {
             for (server in listOf("good12", "good"))
                 same(5_000_000L, Androidlib.tlsBigBody(HOST, port(server), servers.getString("ca"), 5_000_000))
         },
+        check("tlsWriters") {
+            val ca = servers.getString("ca")
+            same("a=12000000 b=12000000", Androidlib.tlsTwoWriters(HOST, port("counts"), ca, 12_000_000))
+            val said = Androidlib.tlsStalledWrite(HOST, port("stalls"), ca).split(" | ")
+            has("timed out", said[0])
+            has("stopped part-way", said[1])
+            same("still here", said[2])
+            val ms = Androidlib.tlsCloseDuringWrite(HOST, port("stalls"), ca)
+            if (ms > 1000) throw AssertionError("closing took $ms ms")
+        },
         check("tlsPeerCloses") {
             for (server in listOf("closes", "cuts"))
                 same("${if (has13) "TLSv1.3" else "TLSv1.2"} sni=None alpn=$alpn\n0",

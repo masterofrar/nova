@@ -5,10 +5,12 @@
 //! Each backend is an `Engine` that does one non-blocking step at a time and says whether it
 //! needs the socket to become readable or writable. `TlsStream` does the waiting outside its
 //! lock, so one thread can read while another writes, and async code can wait without a thread.
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 use crate::conc::reactor::{self, Raw};
 
 pub enum Io<T> { Done(T), WantRead, WantWrite }
@@ -82,8 +84,100 @@ pub enum ServerCert {
     Pkcs12 { data: Vec<u8>, password: String },
 }
 
+/// Whose turn it is to write on a connection. A write is many engine steps with waits between
+/// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
+#[derive(Default)]
+struct Turns { state: Mutex<TurnState>, changed: Condvar }
+
+#[derive(Default)]
+struct TurnState {
+    taken: bool,
+    ended: Option<&'static str>,             // why nothing more can be written
+    waiting: Vec<Waker>,                     // async writers; the others wait on `changed`
+}
+
+const CUT_OFF: &str = "an earlier write on this TLS connection stopped part-way, so nothing more can be sent on it";
+const CLOSED: &str = "the TLS connection was closed";
+
+/// One write's turn. Dropping it before `done` means that the write stopped part-way.
+struct Turn<'a> { turns: &'a Turns, started: bool }
+
+impl Turns {
+    fn state(&self) -> std::sync::MutexGuard<'_, TurnState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Has writing ended for good?
+    fn check(&self) -> std::io::Result<()> { self.state().ended.map_or(Ok(()), |why| Err(io_err(why.into()))) }
+
+    /// Changes the state and lets every waiting writer look at it.
+    fn change(&self, f: impl FnOnce(&mut TurnState)) {
+        let mut state = self.state();
+        f(&mut state);
+        let waiting = std::mem::take(&mut state.waiting);
+        drop(state);
+        self.changed.notify_all();
+        for w in waiting { w.wake(); }
+    }
+
+    fn try_take(&self, state: &mut TurnState) -> std::io::Result<Option<Turn<'_>>> {
+        if let Some(why) = state.ended { return Err(io_err(why.into())); }
+        if state.taken { return Ok(None); }
+        state.taken = true;
+        Ok(Some(Turn { turns: self, started: false }))
+    }
+
+    /// Waits for a turn, on this thread, for as long as `timeout` says.
+    fn take(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+        let until = timeout.map(|t| Instant::now() + t);
+        loop {
+            let left = until.map(|t| t.saturating_duration_since(Instant::now()));
+            {
+                let mut state = self.state();
+                if let Some(turn) = self.try_take(&mut state)? { return Ok(turn); }
+                if left.is_some_and(|l| l.is_zero()) { return Err(timed_out()); }
+                // (at most a second at a time, to notice that the task was cancelled)
+                let wait = left.unwrap_or(Duration::MAX).min(Duration::from_secs(1));
+                let _ = crate::conc::blocking(|| self.changed.wait_timeout(state, wait));
+            }
+            crate::conc::check_cancelled();
+        }
+    }
+
+    /// The same in async code: waiting gives the thread back.
+    async fn take_async(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+        let mut late = timeout.map(|t| crate::conc::delay_async(t.as_millis().min(i64::MAX as u128) as i64));
+        std::future::poll_fn(|cx| {
+            crate::conc::check_cancelled();
+            {
+                let mut state = self.state();
+                if let Some(turn) = self.try_take(&mut state)? { return Poll::Ready(Ok(turn)); }
+                if !state.waiting.iter().any(|w| w.will_wake(cx.waker())) { state.waiting.push(cx.waker().clone()); }
+            }
+            match &mut late {
+                Some(late) => std::pin::Pin::new(late).poll(cx).map(|_| Err(timed_out())),
+                None => Poll::Pending,
+            }
+        }).await
+    }
+}
+
+impl Turn<'_> {
+    fn done(mut self) { self.started = false; }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let cut_off = self.started;
+        self.turns.change(|s| {
+            s.taken = false;
+            if cut_off && s.ended.is_none() { s.ended = Some(CUT_OFF); }
+        });
+    }
+}
+
+fn timed_out() -> std::io::Error { std::io::Error::new(std::io::ErrorKind::TimedOut, "the TLS connection timed out") }
+
 pub struct TlsStream {
     engine: Mutex<Box<dyn Engine>>,
+    turns: Turns,
     sock: TcpStream,
     raw: Raw,
     timeout: Mutex<Option<Duration>>,
@@ -103,7 +197,7 @@ impl TlsStream {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let alpn = engine.alpn();
-        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), sock, timeout: Mutex::new(None), peer, alpn })
+        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::default(), sock, timeout: Mutex::new(None), peer, alpn })
     }
 
     /// Run the client handshake on a connected socket. `host` is checked against the certificate.
@@ -160,19 +254,31 @@ impl TlsStream {
                 Io::WantWrite => reactor::WRITE,
             };
             if !reactor::wait_ready(self.raw, ev, timeout) {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the TLS connection timed out"));
+                return Err(timed_out());
             }
         }
     }
 
     pub fn read_some(&self, buf: &mut [u8]) -> std::io::Result<usize> { self.drive(|e| e.read(buf)) }
 
+    /// Writes all of `buf`, after any write that another thread has begun. If this stops part-way
+    /// (a timeout), nothing more can be written on the connection; reading goes on.
     pub fn write_all_bytes(&self, mut buf: &[u8]) -> std::io::Result<()> {
+        let timeout = *self.timeout.lock().unwrap();
+        let mut turn = self.turns.take(timeout)?;
         while !buf.is_empty() {
-            let n = self.drive(|e| e.write(buf))?;
+            turn.started = true;
+            let n = self.drive(|e| self.write_step(e, buf))?;
             buf = &buf[n..];
         }
+        turn.done();
         Ok(())
+    }
+
+    /// One step of a write; `close` may have come between two of them.
+    fn write_step(&self, e: &mut dyn Engine, buf: &[u8]) -> Result<Io<usize>, String> {
+        self.turns.check().map_err(|e| e.to_string())?;
+        e.write(buf)
     }
 
     /// The same, for async code: waiting for the socket gives the thread back.
@@ -188,18 +294,24 @@ impl TlsStream {
     }
 
     pub async fn write_async(&self, mut buf: &[u8]) -> std::io::Result<()> {
+        let timeout = *self.timeout.lock().unwrap();
+        let mut turn = self.turns.take_async(timeout).await?;
         while !buf.is_empty() {
-            let r = { let mut e = self.engine.lock().unwrap(); e.write(buf) };
+            turn.started = true;
+            let r = { let mut e = self.engine.lock().unwrap(); self.write_step(&mut **e, buf) };
             match r.map_err(io_err)? {
                 Io::Done(n) => buf = &buf[n..],
                 Io::WantRead => reactor::ready(self.raw, reactor::READ).await,
                 Io::WantWrite => reactor::ready(self.raw, reactor::WRITE).await,
             }
         }
+        turn.done();
         Ok(())
     }
 
+    /// Closes the connection at once. A write that is still going on, or waits for its turn, fails.
     pub fn close(&self) {
+        self.turns.change(|s| s.ended = Some(CLOSED));
         self.engine.lock().unwrap().close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
     }
@@ -1503,5 +1615,138 @@ pub mod apple {
             self.closed = true;
             unsafe { SSLClose(self.ctx) };
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "jvm")))]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Instant;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// Two ends of a connection on this machine, with this system's TLS: (client, server).
+    fn pair() -> (Arc<TlsStream>, Arc<TlsStream>) {
+        let cert = ServerCert::Pem { chain: include_str!("../testdata/quic_rsa_cert.pem").into(), key: include_str!("../testdata/quic_rsa_key.pem").into() };
+        let ctx = Arc::new(backend::server_ctx(&cert, &[]).unwrap());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = std::thread::spawn(move || TlsStream::accept(l.accept().unwrap().0, &ctx, 10 * SECOND).unwrap());
+        let client = TlsStream::connect(sock, "localhost", &ClientOptions { insecure: true, ..Default::default() }, 10 * SECOND).unwrap();
+        (Arc::new(client), Arc::new(server.join().unwrap()))
+    }
+
+    /// Reads `n` bytes and counts each value.
+    fn count(t: &TlsStream, n: usize) -> [usize; 256] {
+        let (mut counts, mut left, mut buf) = ([0; 256], n, vec![0u8; 65536]);
+        while left > 0 {
+            let k = t.read_some(&mut buf).unwrap();
+            assert!(k > 0, "it ended {left} bytes early");
+            for b in &buf[..k] { counts[*b as usize] += 1; }
+            left -= k.min(left);
+        }
+        counts
+    }
+
+    fn wait<T>(f: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut f = pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { return v; }
+            std::thread::park();
+        }
+    }
+
+    const BIG: usize = 12_000_000;
+
+    #[test] fn writers_take_turns() {
+        let (c, s) = pair();
+        s.set_timeout(Some(20 * SECOND));
+        let writers = [(b'a', false), (b'b', false), (b'c', true), (b'd', true)].map(|(byte, later)| {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                let data = vec![byte; BIG];
+                if later { wait(c.write_async(&data)) } else { c.write_all_bytes(&data) }
+            })
+        });
+        // whole writes, one after the other
+        for _ in 0..4 {
+            let got = count(&s, BIG);
+            assert_eq!(got.iter().max(), Some(&BIG), "mixed: {:?}", &got[b'a' as usize..=b'd' as usize]);
+        }
+        for w in writers { w.join().unwrap().unwrap(); }
+    }
+
+    #[test] fn nothing_is_sent_after_half_a_write() {
+        for later in [false, true] {
+            let (c, s) = pair();
+            c.set_timeout(Some(SECOND / 5));
+            if later {
+                let data = vec![1; 3 * BIG];
+                let mut writing = Box::pin(c.write_async(&data));
+                assert!(writing.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+                drop(writing);                                     // cancelled
+            } else {
+                assert_eq!(c.write_all_bytes(&vec![1; 3 * BIG]).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            }
+            for error in [c.write_all_bytes(b"after!").unwrap_err(), wait(c.write_async(b"after!")).unwrap_err()] {
+                assert!(error.to_string().contains("stopped part-way"), "{error}");
+            }
+            s.write_all_bytes(b"still here").unwrap();             // and reading goes on
+            assert_eq!(count(&c, 10)[b'e' as usize], 2);
+        }
+        // a write that never started leaves the connection as it was
+        let (c, s) = pair();
+        let mut writing = Box::pin(c.write_async(b"never"));
+        drop(writing.as_mut());
+        drop(writing);
+        c.write_all_bytes(b"fine").unwrap();
+        assert_eq!(count(&s, 4)[b'f' as usize], 1);
+    }
+
+    #[test] fn waiting_writers_give_up_by_themselves_and_close_waits_for_none() {
+        let (c, _s) = pair();
+        let stuck = { let c = c.clone(); std::thread::spawn(move || (c.write_all_bytes(&vec![1; 3 * BIG]), Instant::now())) };
+        std::thread::sleep(SECOND / 5);
+        c.set_timeout(Some(SECOND));                                 // for the next ones
+        let start = Instant::now();
+        // an async one gives its thread back while it waits
+        let mut writing = Box::pin(c.write_async(b"x"));
+        assert!(writing.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(start.elapsed() < SECOND / 2);
+        assert_eq!(wait(writing).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(c.write_all_bytes(b"x").unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < 5 * SECOND);
+        assert!(!stuck.is_finished());
+        c.set_timeout(None);
+        let last = { let c = c.clone(); std::thread::spawn(move || (c.write_all_bytes(b"x"), Instant::now())) };
+        std::thread::sleep(SECOND / 10);
+        let start = Instant::now();
+        c.close();
+        assert!(start.elapsed() < SECOND / 2);
+        for w in [stuck, last] {
+            let (result, end) = w.join().unwrap();
+            assert!(result.is_err() && end - start < SECOND);
+        }
+        assert!(c.write_all_bytes(b"x").unwrap_err().to_string().contains("closed"));
+    }
+
+    #[test] fn reading_goes_on_during_a_long_write() {
+        let (c, s) = pair();
+        for t in [&c, &s] { t.set_timeout(Some(20 * SECOND)); }
+        let writer = { let c = c.clone(); std::thread::spawn(move || c.write_all_bytes(&vec![7; BIG])) };
+        // the server sends back what it gets, and gets no more until that has gone out
+        let echo = std::thread::spawn(move || {
+            let (mut left, mut buf) = (BIG, vec![0u8; 65536]);
+            while left > 0 { let n = s.read_some(&mut buf).unwrap(); s.write_all_bytes(&buf[..n]).unwrap(); left -= n; }
+        });
+        assert_eq!(count(&c, BIG)[7], BIG);
+        writer.join().unwrap().unwrap();
+        echo.join().unwrap();
     }
 }

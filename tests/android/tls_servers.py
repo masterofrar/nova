@@ -90,6 +90,32 @@ def closes(ctx, politely):
     return listen(handle)
 
 
+def counts(ctx):
+    """Reads as many bytes as the first line says, and says how many there were of each letter."""
+    def handle(s):
+        with ctx.wrap_socket(s, server_side=True) as t:
+            hello(t)
+            lines, seen = t.makefile("rb"), {}
+            left = int(lines.readline())
+            while left > 0 and (data := lines.read(min(left, 65536))):
+                left -= len(data)
+                for letter in set(data):
+                    seen[chr(letter)] = seen.get(chr(letter), 0) + data.count(letter)
+            t.sendall((" ".join(f"{letter}={n}" for letter, n in sorted(seen.items())) + "\n").encode())
+    return listen(handle)
+
+
+def stalls(ctx):
+    """Never reads; says one more line after two seconds."""
+    def handle(s):
+        with ctx.wrap_socket(s, server_side=True) as t:
+            hello(t)
+            time.sleep(2)
+            t.sendall(b"still here\n")
+            time.sleep(10)
+    return listen(handle)
+
+
 def silent(s):
     """Starts to answer the handshake, then says nothing more."""
     s.recv(65536)
@@ -172,6 +198,7 @@ def running(d):
         "public12": echo(context(d, "public", highest=V12)), "public13": echo(context(d, "public", lowest=V13)),
         "expired": echo(context(d, "expired")), "other": echo(context(d, "other")),
         "closes": closes(good, True), "cuts": closes(good, False),
+        "counts": counts(good), "stalls": stalls(good),
         "silent": listen(silent), "drips": listen(drips), "drops": listen(drops), "plain": listen(plain), "sql": sql_server(d),
     }
     exe = file("h3_server")
