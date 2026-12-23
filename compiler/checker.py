@@ -5935,6 +5935,7 @@ class Checker:
         subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
+        self.check_targ_count(e, m)
         for ta, tv in zip(getattr(e, "type_args", None) or [], m.type_params or []):
             subst[tv.name] = self.rt(ta)        # obj.method<T>(...)
         saved_native = getattr(self, "_native_call", False)
@@ -5993,6 +5994,7 @@ class Checker:
         elif "unsafe" in f.modifiers:
             self.need_unsafe(f"calling the unsafe function '{f.name}'", e.loc)
         subst = {}
+        self.check_targ_count(e, f)
         for ta, tv in zip(e.type_args, f.type_params):
             subst[tv.name] = self.rt(ta)
         self.check_args(e.args, f.params, e.loc, f"'{f.name}'", subst)
@@ -6022,6 +6024,14 @@ class Checker:
         if "async" in f.modifiers and f.name != "main":
             return ConcTy("Task", r)
         return r
+
+    def check_targ_count(self, e, f):
+        given = len(getattr(e, "type_args", None) or [])
+        want = len(f.type_params or [])
+        if given and given != want:
+            self.err(f"'{f.name}' takes {want} type argument{'' if want == 1 else 's'}, but {given} "
+                     f"{'was' if given == 1 else 'were'} given", e.loc,
+                     hint="leave them out to let Nova work them out from the arguments" if want else None)
 
     def subst(self, t, s):
         if not s or t is None:

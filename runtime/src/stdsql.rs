@@ -318,7 +318,8 @@ impl Link {
     }
 
     fn fill(&mut self) -> Result<(), String> {
-        if self.pos > 0 && self.pos == self.buf.len() { self.buf.clear(); self.pos = 0; }
+        // drop what's been read, so a long reply isn't kept twice (buffered and decoded)
+        if self.pos > 0 { self.buf.drain(..self.pos); self.pos = 0; }
         let mut tmp = [0u8; 16384];
         let n = match &mut self.wire {
             Wire::Plain(s) => s.read(&mut tmp),

@@ -1455,8 +1455,10 @@ installed ODBC driver.
 data class User(val id: Int, val name: String, val active: Bool)
 
 fun main() {
-    val db = Db.connect(Os.env("DATABASE_URL") ?: "sqlite:app.db")!!
-    db.executeScript("create table if not exists users (id integer primary key, name text, active bool)")!!
+    val db = Db.connect(Os.env("DATABASE_URL") ?: "sqlite::memory:")!!
+    db.executeScript("create table users (id integer primary key, name text, active bool)")!!
+    db.executeScript("create table accounts (id integer primary key, balance integer)")!!
+    db.execute("insert into accounts (id, balance) values (?, ?), (?, ?)", Json.of(1), Json.of(100), Json.of(2), Json.of(0))!!
     db.execute("insert into users (id, name, active) values (?, ?, ?)", Json.of(1), Json.of("ana"), Json.of(true))!!
 
     val users = db.queryAs<User>("select id, name, active from users where active = ?", Json.of(true))!!
