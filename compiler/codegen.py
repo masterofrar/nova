@@ -336,18 +336,22 @@ class Gen:
                 gp, ga = self.gparams(info), self.gparams(info, False)
                 self.emit(f"impl{gp} Drop for {info.name}__In{ga} {{")
                 self.emit("    fn drop(&mut self) {")
-                self.emit("        let this = &*self;")
+                self.emit("        nova_rt::run_deinit(move || {")
+                self.emit("            let this = &*self;")
                 ctx = Ctx(cls=info, ret=UNIT)
                 ctx.ref_deinit = True
-                self.gen_body(info.deinit, ctx, indent=2)
+                self.gen_body(info.deinit, ctx, indent=3)
+                self.emit("        });")
                 self.emit("    }")
                 self.emit("}")
             elif getattr(info, "deinit", None) is not None:
                 gp, ga = self.gparams(info), self.gparams(info, False)
                 self.emit(f"impl{gp} Drop for {info.name}{ga} {{")
                 self.emit("    fn drop(&mut self) {")
-                self.emit("        let this = self;")
-                self.gen_body(info.deinit, Ctx(cls=info, ret=UNIT), indent=2)
+                self.emit("        nova_rt::run_deinit(move || {")
+                self.emit("            let this = self;")
+                self.gen_body(info.deinit, Ctx(cls=info, ret=UNIT), indent=3)
+                self.emit("        });")
                 self.emit("    }")
                 self.emit("}")
         for line in self.after_class:
@@ -1468,10 +1472,11 @@ class Gen:
     def gen_static(self, rname, d):
         t = d.decl_ty
         code = self.coerce(self.gen(d.init), d.init.ty, t)
+        lock = "nova_rt::NRetryLock" if self.c.kotlin_lib else "std::sync::LazyLock"
         if d.mutable:
-            self.emit(f"static {rname}: std::sync::LazyLock<Shared<{self.rty(t)}>> = std::sync::LazyLock::new(|| Shared::new({code}));")
+            self.emit(f"static {rname}: {lock}<Shared<{self.rty(t)}>> = {lock}::new(|| Shared::new({code}));")
         else:
-            self.emit(f"static {rname}: std::sync::LazyLock<{self.rty(t)}> = std::sync::LazyLock::new(|| {code});")
+            self.emit(f"static {rname}: {lock}<{self.rty(t)}> = {lock}::new(|| {code});")
 
     # ------------------------------------------------------------ functions
     def gen_fun(self, f: FunInfo):
@@ -3230,9 +3235,12 @@ class Gen:
         self.emit()
 
     def gen_exports(self):
-        if self.c.kotlin_exports:
+        if self.c.exports_to == "Kotlin":
             return               # androidgen.jni_rust writes them
         exports = [f for f in self.c.funs.values() if getattr(f, "is_export", False)]
+        if self.c.exports_to is None:       # not a library build: some may be for Kotlin only
+            exports = [f for f in exports if all(self.c.c_type_ok(p.ty) for p in f.params)
+                       and self.c.c_type_ok(self.c.fun_ret(f, None), ret=True)]
         for f in exports:
             ps, args = [], []
             for p in f.params:

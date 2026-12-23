@@ -1,0 +1,79 @@
+// An error in a deinit while another error travels out: the first error is the one that arrives,
+// and the program goes on. A deinit that fails on its own gives its own error.
+fun boom(what: String): Int {
+    val items = [1, 2, 3]
+    println("$what fails")
+    return items[what.length]
+}
+
+class Plain(val name: String) {
+    deinit { boom("deinit of $name") }
+}
+
+ref class Linked(val name: String) {
+    deinit { boom("deinit of $name") }
+}
+
+shared class Pooled(val name: String) {
+    deinit { boom("deinit of $name") }
+}
+
+open class Base {
+    deinit { boom("deinit of Base") }
+}
+
+class Derived(val name: String) : Base() {
+    deinit { boom("deinit of $name") }
+}
+
+/// Catches its own error, and leaves early.
+class Careful(val name: String) {
+    deinit {
+        println("$name: ${catchPanic { boom("inside") }}")
+        if (name != "") return
+        println("not printed")
+    }
+}
+
+fun fail(n: Int): Int = if (n > 0) panic("the first error") else n
+
+fun overflow(n: Int): Int {
+    val p = Plain("p")
+    return n + p.name.length
+}
+
+fun main() {
+    println(catchPanic {
+        val a = Plain("a")
+        a.name.length
+    })
+    println(catchPanic {
+        val b = Plain("b")
+        fail(b.name.length)
+    })
+    println(catchPanic {
+        val c = Linked("c")
+        fail(c.name.length)
+    })
+    println(catchPanic {
+        val d = Pooled("d")
+        fail(d.name.length)
+    })
+    println(catchPanic {
+        val e = Derived("e")
+        fail(e.name.length)
+    })
+    println(catchPanic {
+        val f = Plain("f")
+        val g = Plain("g")
+        val h = Careful("h")
+        fail(f.name.length + g.name.length + h.name.length)
+    })
+    println(catchPanic {
+        val i = Plain("i")
+        val j = Plain("j")
+        i.name.length + j.name.length      // j's deinit fails first, then i's
+    })
+    println(catchPanic { overflow(9223372036854775807) })
+    println("still running")
+}

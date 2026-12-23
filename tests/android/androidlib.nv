@@ -42,6 +42,33 @@ fun crash(): Int {
     return items[at]
 }
 
+class Fragile(val name: String) {
+    deinit { crash() }
+}
+
+@export
+fun crashInDeinit(): Int {
+    val f = Fragile("f")
+    return f.name.length
+}
+
+@export
+fun failWithDeinit(msg: String): Int {
+    val f = Fragile("f")
+    if (f.name != "") panic(msg)
+    return 0
+}
+
+/// Globals that can't be made before `init`: a later call tries again.
+val cacheFolder: String = Fs.tempDir()
+var filesFolder: String = Os.homeDir() ?: "none"
+
+@export
+fun globalVal(): String = cacheFolder
+
+@export
+fun globalVar(): String = filesFolder
+
 @export
 fun tempDir(): String = Fs.tempDir()
 

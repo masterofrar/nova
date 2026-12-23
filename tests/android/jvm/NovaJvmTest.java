@@ -23,6 +23,10 @@ class Androidlib {
     native boolean n_same(int n, double x, boolean yes);
     native long n_fail(String msg);
     native long n_crash();
+    native long n_crashInDeinit();
+    native long n_failWithDeinit(String msg);
+    native String n_globalVal();
+    native String n_globalVar();
     native String n_tempDir();
     native String n_homeDir();
     native long n_threads(long n);
@@ -100,14 +104,25 @@ public class NovaJvmTest {
         });
         check("panicThrows", () -> same("index 5 out of bounds for list of size 3", errorOf(nova::n_crash)));
         check("afterPanic", () -> same(5L, nova.n_add(2, 3)));
+        check("deinitErrors", () -> {
+            same("index 5 out of bounds for list of size 3", errorOf(nova::n_crashInDeinit));
+            same("the first error", errorOf(() -> nova.n_failWithDeinit("the first error")));
+            same(5L, nova.n_add(2, 3));
+        });
         check("tempDirBeforeInit", () -> {
             same("call Androidlib.init(context) first", errorOf(nova::n_tempDir));
             same("call Androidlib.init(context) first", errorOf(nova::n_homeDir));
+            for (int i = 0; i < 2; i++) {
+                same("call Androidlib.init(context) first", errorOf(nova::n_globalVal));
+                same("call Androidlib.init(context) first", errorOf(nova::n_globalVar));
+            }
         });
         check("tempDirAfterInit", () -> {
             nova.n_init(new StandInContext());
             same("/data/user/0/app/cache", nova.n_tempDir());
             same("/data/user/0/app/files", nova.n_homeDir());
+            same("/data/user/0/app/cache", nova.n_globalVal());
+            same("/data/user/0/app/files", nova.n_globalVar());
             nova.n_init(new StandInContext());                    // a second time changes nothing
             same("/data/user/0/app/cache", nova.n_tempDir());
         });

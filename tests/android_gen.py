@@ -162,6 +162,64 @@ def test_rejected_names(tmp):
            "'f'", "choose another name")
 
 
+KOTLIN_ONLY = '''@export
+fun maybe(b: List<UInt8>?): Result<List<UInt8>?, String> = Ok(b)
+'''
+C_ONLY = '''@export
+fun first(p: Ptr<Int>): Int = unsafe { p[0] }
+'''
+NEITHER = '''@export
+fun f(m: Map<String, Int>): Map<String, Int> = m
+'''
+
+
+def test_check_and_test(tmp):
+    """`nova check`, `nova test` and the editor: Kotlin's rules for an Android target. Without one,
+    a type that Kotlin or C can take is fine, and C's messages are for what neither can."""
+    assert nova(tmp, "new", "kit", "--lib").returncode == 0
+    kit = os.path.join(tmp, "kit")
+    write(kit, "lib_test.nv", "import lib.*\n\n@Test\nfun none() {\n    assertTrue(maybe(null).isOk(), \"an Err\")\n}\n")
+    android = ("--target", "android-arm64")
+
+    lib = write(kit, "lib.nv", KOTLIN_ONLY)
+    for args in (("check",), ("check", *android)):
+        p = nova(kit, *args)
+        assert p.returncode == 0, (args, p.stderr)
+    p = nova(kit, "test", *android)             # stops later here, where Rust can't build for Android
+    assert "exported" not in p.stderr, p.stderr
+
+    lib = write(kit, "lib.nv", KOTLIN_ONLY + "\n" + C_ONLY)
+    assert nova(kit, "check").returncode == 0
+    errors = [d["message"] for d in driver.diagnose(KOTLIN_ONLY + C_ONLY, lib)]
+    assert errors in ([], ["the program has no `fun main()`"]), errors
+    p = nova(kit, "test")                       # built and run on this machine
+    assert p.returncode == 0 and "1 passed" in p.stdout, p.stdout + p.stderr
+    p = nova(kit, "check", *android)
+    assert p.returncode != 0
+    expect(p.stderr, "'p': a Ptr<Int> can't be passed from Kotlin")
+
+    write(kit, "lib.nv", KOTLIN_ONLY + "\n" + NEITHER)
+    for args, messages in ((("check",), ("'m': a Map<String, Int> can't be passed from C; use",
+                                         "an exported function can't return a Map<String, Int> to C")),
+                           (("check", *android), ("'m': a Map<String, Int> can't be passed from Kotlin",
+                                                  "a Map<String, Int> can't be returned to Kotlin"))):
+        p = nova(kit, *args)
+        assert p.returncode != 0
+        expect(p.stderr, *messages)
+    # a C library keeps C's rules
+    expect(error_of(tmp, KOTLIN_ONLY, "--release"), "can't be passed from C")
+
+
+def test_globals(tmp):
+    """A Kotlin library's globals can be tried again after an error; everything else has LazyLock."""
+    src = "val a: String = Fs.tempDir()\nvar b: Int = 1\n\n@export\nfun f(): String = a + b.toString()\n"
+    path = write(tmp, "lib.nv", src)
+    for target, again in (("android-arm64", True), (None, False)):
+        rust = driver.generate(driver.front_end(path, lib=True, target=target and T.TARGETS[target])[0])
+        assert ("static a: nova_rt::NRetryLock<" in rust and "static b: nova_rt::NRetryLock<" in rust) == again, rust
+        assert ("static a: std::sync::LazyLock<" in rust and "static b: std::sync::LazyLock<" in rust) != again, rust
+
+
 def test_package(tmp):
     kt, rs = generated(tmp, "shop.nv", SHOP)
     expect(kt, "package nova.shop\n")

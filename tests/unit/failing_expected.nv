@@ -1,5 +1,7 @@
-// This file is meant to fail: tests/run_tests.py checks that `nova test` reports 3 failures.
+// This file is meant to fail: tests/run_tests.py checks that `nova test` reports 4 failures.
 @Test fun good() { assertEq(1 + 1, 2) }
 @Test fun badEq() { assertEq([1, 2], [1, 3]) }
 @Test fun badIndex() { val xs = [1]; println(xs[5]) }
 @Test fun noFailure() { val m = assertFails { val y = 1 } }
+class Fragile { deinit { panic("the deinit's error") } }
+@Test fun firstError() { val f = Fragile(); panic("the test's error") }

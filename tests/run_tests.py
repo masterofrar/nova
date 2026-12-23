@@ -44,8 +44,8 @@ def android_skips():
     return {name: reason.strip() for name, _, reason in (l.partition(": ") for l in lines)}
 
 
-JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "tempDirBeforeInit",
-              "tempDirAfterInit", "manyThreads"]
+JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "deinitErrors",
+              "tempDirBeforeInit", "tempDirAfterInit", "manyThreads"]
 
 
 def android_jvm():
@@ -202,8 +202,8 @@ def main():
         r = subprocess.run([sys.executable, NOVA, "test", os.path.join(unitdir, fn)] + TARGET,
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         if fn == "failing_expected.nv":
-            ok = r.returncode == 1 and "1 passed, 3 failed: badEq, badIndex, noFailure" in r.stdout \
-                and "expected: [1, 3]" in r.stdout
+            ok = r.returncode == 1 and "1 passed, 4 failed: badEq, badIndex, noFailure, firstError" in r.stdout \
+                and "expected: [1, 3]" in r.stdout and "the test's error" in r.stdout and "the deinit's error" not in r.stdout
         else:
             ok = r.returncode == 0 and " passed in " in r.stdout
         if ok:

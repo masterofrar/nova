@@ -1,0 +1,22 @@
+deinit of a fails
+Err(index 11 out of bounds for list of size 3)
+deinit of b fails
+Err(the first error)
+deinit of c fails
+Err(the first error)
+deinit of d fails
+Err(the first error)
+deinit of e fails
+deinit of Base fails
+Err(the first error)
+inside fails
+h: Err(index 6 out of bounds for list of size 3)
+deinit of g fails
+deinit of f fails
+Err(the first error)
+deinit of j fails
+deinit of i fails
+Err(index 11 out of bounds for list of size 3)
+deinit of p fails
+Err(number overflow: the result of this addition doesn't fit in its type)
+still running

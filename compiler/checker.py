@@ -99,7 +99,8 @@ class Checker:
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
         self.local_funs = 0
-        self.kotlin_exports = False      # a library for Android: @export functions are called from Kotlin, not C
+        self.exports_to = None       # who calls the @export functions: "C", "Kotlin" (Android), or None: either could
+        self.kotlin_lib = False      # building a library for Kotlin
 
     # ------------------------------------------------------------ errors
     def err(self, msg, loc, hint=None):
@@ -277,15 +278,15 @@ class Checker:
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
         self.check_thread_captures()
+        if self.exports_to == "Kotlin":
+            self.check_kotlin_exports()
         mode = getattr(self, "run_mode", None)
         if mode in ("test", "bench"):
             self.collect_tests(decls, mode)
         elif getattr(self, "lib_mode", False):
             if not any(getattr(f, "is_export", False) for f in self.funs.values()):
-                self.err(f"a library needs at least one `@export fun` for {'Kotlin' if self.kotlin_exports else 'C'} to call",
+                self.err(f"a library needs at least one `@export fun` for {self.exports_to or 'C'} to call",
                          self.prog.loc)
-            if self.kotlin_exports:
-                self.check_kotlin_exports()
         elif "main" not in self.funs and mode != "module":
             self.err("the program has no `fun main()`", self.prog.loc)
         elif "main" in self.funs and mode != "module":
@@ -1586,14 +1587,16 @@ class Checker:
             if owner is not None or d.receiver is not None or d.type_params or "async" in mods or "unsafe" in mods:
                 self.err("@export functions must be top-level, not generic, async or unsafe", d.loc)
             for p in params:
-                if self.kotlin_exports:
-                    if p.ty is not ERROR and not androidgen.param_ok(p.ty):
+                kotlin_ok = self.exports_to != "C" and androidgen.param_ok(p.ty)
+                if self.exports_to == "Kotlin":
+                    if p.ty is not ERROR and not kotlin_ok:
                         self.err(f"'{p.name}': a {p.ty} can't be passed from Kotlin; {androidgen.USE} "
                                  f"(for anything else, pass JSON text)", d.loc)
-                elif not (self.ffi_type_ok(p.ty) or p.ty is STRING):
+                elif not (self.c_type_ok(p.ty) or kotlin_ok):
                     self.err(f"'{p.name}': a {p.ty} can't be passed from C; use Int, Int32, Float, Bool, String, "
                              f"Ptr<T> or a @repr(C) class", d.loc)
-            if ret is not None and not self.kotlin_exports and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
+            kotlin_ok = self.exports_to != "C" and ret is not None and androidgen.ret_ok(ret)
+            if ret is not None and self.exports_to != "Kotlin" and not (self.c_type_ok(ret, ret=True) or kotlin_ok):
                 self.err(f"an exported function can't return a {ret} to C", d.loc)
         tf = [a for n, a in (getattr(d, "annotations", None) or []) if n == "targetFeature"]
         f.target_features = []
@@ -3961,6 +3964,10 @@ class Checker:
         if isinstance(t, ClassTy) and any(a[0] == "repr" for a in getattr(t.info.decl, "annotations", [])):
             return True
         return False
+
+    def c_type_ok(self, t, ret=False):
+        """Can an @export function called from C have this type?"""
+        return self.ffi_type_ok(t, ret) or t is STRING
 
     def need_unsafe(self, what, loc, hint=None):
         if not getattr(self.ctx, "unsafe", False):

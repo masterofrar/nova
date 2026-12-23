@@ -34,14 +34,25 @@ object Checks {
         check("resultThrows") { same("no such item 👋", errorOf { Androidlib.fail("no such item 👋") }) },
         check("panicThrows") { same("index 5 out of bounds for list of size 3", errorOf { Androidlib.crash() }) },
         check("afterPanic") { same(5L, Androidlib.add(2, 3)) },
+        check("deinitErrors") {
+            same("index 5 out of bounds for list of size 3", errorOf { Androidlib.crashInDeinit() })
+            same("the first error", errorOf { Androidlib.failWithDeinit("the first error") })
+            same(5L, Androidlib.add(2, 3))
+        },
         check("tempDirBeforeInit") {
             same("call Androidlib.init(context) first", errorOf { Androidlib.tempDir() })
             same("call Androidlib.init(context) first", errorOf { Androidlib.homeDir() })
+            repeat(2) {
+                same("call Androidlib.init(context) first", errorOf { Androidlib.globalVal() })
+                same("call Androidlib.init(context) first", errorOf { Androidlib.globalVar() })
+            }
         },
         check("tempDirAfterInit") { context ->
             Androidlib.init(context)
             same(context.cacheDir.absolutePath, Androidlib.tempDir())
             same(context.filesDir.absolutePath, Androidlib.homeDir())
+            same(context.cacheDir.absolutePath, Androidlib.globalVal())
+            same(context.filesDir.absolutePath, Androidlib.globalVar())
         },
         check("manyThreads") {
             val failed = java.util.Collections.synchronizedList(mutableListOf<Throwable>())

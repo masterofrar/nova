@@ -117,7 +117,9 @@ def front_end(path, lib=False, mode=None, target=None, jvm=False):
         checker.root_path = os.path.abspath(path)
         checker.target = target or T.host()
         checker.lib_mode = lib
-        checker.kotlin_exports = lib and (jvm or checker.target.os == "android")
+        kotlin = jvm or checker.target.os == "android"
+        checker.exports_to = "Kotlin" if kotlin else "C" if lib else None
+        checker.kotlin_lib = lib and kotlin
         checker.run_mode = mode
         checker.run()
     except NovaErrors as es:
