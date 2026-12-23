@@ -281,11 +281,11 @@ def ndk_with_clang(path):
     return tools
 
 
-def zip_of(**files):
+def zip_of(code="int sqlite3_open;"):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
-        z.writestr("../evil.txt", "out of the folder")
-        z.writestr(C_FILE, files.get("c", "int sqlite3_open;"))
+        for name, text in (("../evil.txt", "out of the folder"), (C_FILE, code)):
+            z.writestr(zipfile.ZipInfo(name), text)          # without the time, so the same code gives the same bytes
     return data.getvalue()
 
 
@@ -334,7 +334,7 @@ def ndk_env(tools):
 def test_bad_download(tmp):
     arm64 = T.TARGETS["android-arm64"]
     env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
-    with sqlite_from(tmp, zip_of(c="int changed;"), wanted=zip_of()) as asked:
+    with sqlite_from(tmp, zip_of("int changed;"), wanted=zip_of()) as asked:
         err = error_of(S.ensure_sqlite, arm64, env)
         assert "the SQLite download doesn't match its fingerprint" in err.msg, err.msg
         assert asked and not files_in(S.CACHE), files_in(S.CACHE)
@@ -362,7 +362,7 @@ def test_offline_message(tmp):
             assert S.SQLITE_URL in err.hint and S.zip_folder() in err.hint, err.hint
             by_hand = os.path.join(S.zip_folder(), "sqlite.zip")
             assert os.path.isdir(S.zip_folder())             # there to put it in
-            for damaged in (zip_of(c="int older;"), zip_of()[:-1]):
+            for damaged in (zip_of("int older;"), zip_of()[:-1]):
                 with open(by_hand, "wb") as f:
                     f.write(damaged)
                 err = error_of(S.ensure_sqlite, arm64, env)
@@ -422,7 +422,7 @@ def test_sqlite_cache(tmp):
 
 def test_sqlite_builds_at_once(tmp):
     env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
-    with sqlite_from(tmp, zip_of(c="int sqlite3_open;" * 100_000)):
+    with sqlite_from(tmp, zip_of("int sqlite3_open;" * 100_000)):
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             for folder in pool.map(lambda _: S.ensure_sqlite(T.TARGETS["android-x64"], env), range(8)):
                 assert os.path.getsize(os.path.join(folder, "libsqlite3.a")) == 1_700_000
@@ -431,7 +431,7 @@ def test_sqlite_builds_at_once(tmp):
 
 def test_sqlite_compile_error(tmp):
     env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
-    with sqlite_from(tmp, zip_of(c="#error")):
+    with sqlite_from(tmp, zip_of("#error")):
         err = error_of(S.ensure_sqlite, T.TARGETS["android-arm64"], env)
         assert "compiling SQLite" in err.msg and "made for the test" in err.msg and "NDK" in err.hint, (err.msg, err.hint)
         env = ndk_env(os.path.join(tmp, "gone"))
