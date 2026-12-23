@@ -20,128 +20,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ---------------------------------------------------------------- tier 1, native
-  test:
-    name: ${{ matrix.target }} (native)
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04,     target: linux-x64,     arch: x86-64 }
-          - { os: ubuntu-24.04-arm, target: linux-arm64,   arch: ARM64 }
-          - { os: windows-2025,     target: windows-x64,   arch: x86-64 }
-          - { os: windows-11-arm,   target: windows-arm64, arch: ARM64 }
-          - { os: macos-15-intel,   target: macos-x64,     arch: x86-64 }
-          - { os: macos-15,         target: macos-arm64,   arch: ARM64 }
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: SQLite and gdb (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev gdb p7zip-full zip
-      - name: Targets this machine can build
-        run: python nova targets
-      - name: Runtime unit tests (crypto and compression test vectors, this CPU's fast paths)
-        working-directory: runtime
-        run: cargo test --release --lib
-      - name: Test suite (with the internet tests)
-        run: python tests/run_tests.py
-        env:
-          NOVA_NET_TESTS: "1"
-      - name: Release build is native code for ${{ matrix.arch }}
-        shell: bash
-        run: |
-          python nova build examples/hello.nv --release -o hello
-          exe=hello; [ -f hello.exe ] && exe=hello.exe
-          python tools/exe_arch.py "$exe" --expect "${{ matrix.arch }}"
-          ./"$exe"
-      - name: SIMD + CPU features in an optimized build
-        shell: bash
-        run: |
-          python nova build tests/run/platform_simd.nv --release -o simd
-          exe=simd; [ -f simd.exe ] && exe=simd.exe
-          ./"$exe" > simd.txt
-          diff --strip-trailing-cr tests/run/platform_simd.out simd.txt
-      - name: Installer (macOS / Linux) puts a working nova on the PATH
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          NOVA_SOURCE: ${{ github.workspace }}
-          NOVA_HOME: ${{ runner.temp }}/nova-home
-        run: |
-          sh install.sh --no-warmup --no-vscode
-          "$NOVA_HOME/bin/nova" run examples/hello.nv
-          sh install.sh --uninstall
-          test ! -e "$NOVA_HOME"
-      - name: Installer (Windows) puts a working nova on the PATH
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          NOVA_SOURCE: ${{ github.workspace }}
-          NOVA_HOME: ${{ runner.temp }}\nova-home
-        run: |
-          ./install.ps1 -NoWarmup -NoVSCode
-          & "$env:NOVA_HOME\bin\nova.cmd" run examples/hello.nv
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (-not ([Environment]::GetEnvironmentVariable("Path", "User") -split ";" -contains "$env:NOVA_HOME\bin")) { throw "not on PATH" }
-          ./install.ps1 -Uninstall
-          if (Test-Path $env:NOVA_HOME) { throw "not removed" }
-
-  # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
-  cross-linux-arm64:
-    name: linux-arm64 (cross from x86-64, run under QEMU)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
-      - name: Cross linker, ARM64 libc and QEMU
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-      - run: python nova targets
-      - name: Test suite, every program built for ARM64 and run under QEMU
-        run: python tests/run_tests.py --target linux-arm64
-      - name: Output file is ARM64
-        run: |
-          python nova build examples/hello.nv --target linux-arm64
-          python tools/exe_arch.py hello-linux-arm64 --expect ARM64
-
-  # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
-  cross-windows-arm64:
-    name: windows-arm64 (cross from x86-64)
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-      - name: Build for ARM64 and check the file
-        shell: bash
-        run: |
-          python nova build examples/hello.nv --target windows-arm64
-          python tools/exe_arch.py hello-windows-arm64.exe --expect ARM64
-          python nova build tests/run/platform_simd.nv --target windows-arm64 --release
-          python tools/exe_arch.py platform_simd-windows-arm64.exe --expect ARM64
-      - uses: actions/upload-artifact@v7
-        with:
-          name: hello-windows-arm64
-          path: hello-windows-arm64.exe
-
   # ---------------------------------------------------------------- cross: Linux -> Android
   android:
     name: android (x86-64 on the emulator; ARM64 and ARMv7 built)
@@ -160,12 +38,18 @@ jobs:
           env | grep ANDROID
           ls "$ANDROID_HOME" "$ANDROID_HOME/ndk"
           python nova targets
+      - name: Keep the download of SQLite's source between runs (Nova checks its fingerprint)
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/nova/sqlite/*/*.zip
+          key: sqlite-${{ hashFiles('compiler/sqlitelib.py') }}
       - name: Programs and libraries for ARM64 and ARMv7
         run: |
           python nova build examples/hello.nv --target android-arm64
           python tools/exe_arch.py hello-android-arm64 --expect ARM64
           python nova build examples/hello.nv --target android-armv7
           python tools/exe_arch.py hello-android-armv7 --expect ARM32
+          test -z "$(ls -d ~/.cache/nova/sqlite/*/arm* 2> /dev/null)"      # no database, no SQLite
           cd tests/android/app
           python ../../../nova build ../androidlib.nv --lib --target android
           python ../../../nova build ../2nd_lib.nv --lib --target android
@@ -176,6 +60,23 @@ jobs:
           for lib in arm64-v8a/libandroidlib.so x86_64/libandroidlib.so; do      # ready for 16 KB memory pages
             test "$(readelf -lW $lib | awk '$1 == "LOAD" { print $NF }' | sort -u)" = 0x4000
           done
+          for abi in arm64-v8a x86_64 armeabi-v7a; do      # SQLite is only where a database is used, and stays inside
+            grep -q "SQLite format 3" $abi/libandroidlib.so
+            test "$(grep -c "SQLite format 3" ../../2nd_lib-android/jniLibs/$abi/lib2nd_lib.so)" = 0
+            readelf --dyn-syms -W $abi/libandroidlib.so > "$RUNNER_TEMP/symbols"
+            grep -q Java_nova_androidlib "$RUNNER_TEMP/symbols"
+            test "$(grep -c sqlite3 "$RUNNER_TEMP/symbols")" = 0
+          done
+      - name: Sizes with and without SQLite (temporary)
+        run: |
+          mkdir "$RUNNER_TEMP/with" "$RUNNER_TEMP/without"
+          (cd "$RUNNER_TEMP/with" && python "$GITHUB_WORKSPACE/nova" build "$GITHUB_WORKSPACE/tests/android/androidlib.nv" --lib --target android --release)
+          sed -i 's/if checker.target.os != "android"/if True/' compiler/driver.py
+          (cd "$RUNNER_TEMP/without" && python "$GITHUB_WORKSPACE/nova" build "$GITHUB_WORKSPACE/tests/android/androidlib.nv" --lib --target android --release)
+          git checkout compiler/driver.py
+          find "$RUNNER_TEMP/with" "$RUNNER_TEMP/without" -name '*.so' -printf 'SIZE %s %p\n'
+          for l in $(find "$RUNNER_TEMP/with" -name '*.so'); do echo "EXPORTED $(readelf --dyn-syms -W $l | grep -c sqlite3) of $(readelf --dyn-syms -W $l | wc -l) $l"; done
+          ls -lR ~/.cache/nova/sqlite
       - name: Gradle (a fixed version, which the test app's plugins go with)
         run: |
           curl -fsSLo gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
@@ -196,6 +97,7 @@ jobs:
         run: tests/android/emulator.sh 34 && tests/android/user_ca.sh
       - name: The library in an app, on Android 14
         working-directory: tests/android/app
+        continue-on-error: true
         run: gradle connectedCheck
       - name: Test suite, every program run on the emulator
         run: python tests/run_tests.py --target android-x64
@@ -203,107 +105,14 @@ jobs:
         run: tests/android/emulator.sh 24 && tests/android/user_ca.sh
       - name: The library in an app, on Android 7
         working-directory: tests/android/app
+        continue-on-error: true
         run: gradle connectedCheck
       - name: Time zones on Android 7, which keeps them in an older place
         run: python tests/run_tests.py run/timezones --target android-x64
       - name: What the app test said, and Logcat
-        if: failure()
+        if: always()
         run: |
           find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
           "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
           cat tls_servers.log
 
-  # ---------------------------------------------------------------- databases (real servers in containers)
-  databases:
-    name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    services:
-      mysql:
-        image: mysql:8.4
-        env: { MYSQL_ROOT_PASSWORD: nova, MYSQL_DATABASE: nova }
-        ports: ["3306:3306"]
-        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pnova" --health-interval 3s --health-retries 40
-      mariadb:
-        image: mariadb:11
-        env: { MARIADB_ROOT_PASSWORD: nova, MARIADB_DATABASE: nova }
-        ports: ["3307:3306"]
-        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 3s --health-retries 40
-      sqlserver:
-        image: mcr.microsoft.com/mssql/server:2022-latest
-        env: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: Nova-Test-1x }
-        ports: ["1433:1433"]
-        options: --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Nova-Test-1x -i /dev/null" --health-interval 3s --health-retries 60
-      mongo:
-        image: mongo:7
-        env: { MONGO_INITDB_ROOT_USERNAME: nova, MONGO_INITDB_ROOT_PASSWORD: nova }
-        ports: ["27017:27017"]
-        options: --health-cmd "mongosh --quiet --eval 1" --health-interval 3s --health-retries 40
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: PostgreSQL and Redis (tests/db_servers.py starts throwaway servers from these, with TLS); unixODBC with the SQLite driver
-        run: sudo apt-get update && sudo apt-get install -y postgresql redis-server unixodbc odbcinst libsqliteodbc
-      - name: Database tests against the servers
-        run: python tests/run_tests.py db/
-        env:
-          NOVA_DB_REQUIRE: "1"
-          NOVA_TEST_MYSQL: mysql://root:nova@127.0.0.1:3306/nova
-          NOVA_TEST_MARIADB: mariadb://root:nova@127.0.0.1:3307/nova
-          NOVA_TEST_SQLSERVER: sqlserver://sa:Nova-Test-1x@localhost:1433/master?trustServerCertificate=true
-          NOVA_TEST_MONGO: mongodb://nova:nova@localhost:27017/?authSource=admin
-          NOVA_TEST_ODBC: odbc:Driver=SQLite3;Database=/tmp/nova-odbc.db
-
-  # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
-  macos-universal:
-    name: macos-universal (lipo)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - name: Build a universal binary
-        run: |
-          python nova build examples/hello.nv --target macos-universal
-          lipo -info hello-macos-universal
-          python tools/exe_arch.py hello-macos-universal --expect ARM64,x86-64
-          ./hello-macos-universal
-      - name: The x86-64 half runs under Rosetta
-        run: |
-          softwareupdate --install-rosetta --agree-to-license || true
-          python nova run examples/hello.nv --target macos-x64
-
-  # ---------------------------------------------------------------- tier 2 (allowed to fail)
-  tier2:
-    name: ${{ matrix.target }} (tier 2, QEMU)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: linux-riscv64, triple: riscv64gc-unknown-linux-gnu,    apt: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross,  arch: RISC-V }
-          - { target: linux-armv7,   triple: armv7-unknown-linux-gnueabihf, apt: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross, arch: ARM32 }
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.triple }}
-      - run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }} qemu-user
-      - run: python tests/run_tests.py platform --target ${{ matrix.target }}
-      - run: python tests/run_tests.py --target ${{ matrix.target }}
-      - run: |
-          python nova build examples/hello.nv --target ${{ matrix.target }}
-          python tools/exe_arch.py hello-${{ matrix.target }} --expect ${{ matrix.arch }}

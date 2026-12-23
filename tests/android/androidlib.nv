@@ -210,6 +210,22 @@ fun database(url: String): Result<String, String> {
     return Ok("${db.queryOne("select len(?)", Json.of("x".repeat(3000)))?}")
 }
 
+/// Opens a database, runs a script in it, and closes it again. -> the first row that the query gives then
+@export
+fun sql(url: String, script: String, query: String): Result<String, String> {
+    val db = Db.connect(url)?
+    db.executeScript(script)?
+    val row = db.queryOne(query)?
+    db.close()
+    return Ok("$row")
+}
+
+@export
+fun sqlPool(url: String): Result<String, String> {
+    val row = Db.pool(url, 2)?.use { it.queryOne("select 1 as n") }?
+    return Ok("$row")
+}
+
 @export
 fun lookup(host: String): Result<Int, String> {
     val addresses = Dns.lookup(host)?

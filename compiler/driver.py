@@ -15,6 +15,7 @@ from .codegen import generate
 from .project import find_project
 from . import androidgen
 from . import targets as T
+from .sqlitelib import ensure_sqlite
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
@@ -288,11 +289,11 @@ def read_text(path):
         return None
 
 
-def build_stamp(crate, release, tgt, env):
+def build_stamp(crate, release, tgt, env, link):
     """What a build depends on: the crate's files, the runtime's files (by size and time),
     the profile, the target and the toolchain. Equal stamps mean cargo would do nothing."""
     h = hashlib.sha256()
-    h.update(f"{VERSION}|{release}|{tgt.triple}|{sorted(env.items())}|{sorted(CRATE_FEATURES)}".encode())
+    h.update(f"{VERSION}|{release}|{tgt.triple}|{sorted(env.items())}|{sorted(CRATE_FEATURES)}|{link}".encode())
     for var in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTUP_TOOLCHAIN", "PATH"):
         h.update(f"|{os.environ.get(var, '')}".encode())
     for root in (os.path.join(crate, "src"), os.path.join(RUNTIME, "src")):
@@ -423,10 +424,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     cargo = find_cargo()
     tgt = tgt or T.host()
     cross = tgt.triple != T.host().triple
-    extra_env = {}
+    extra_env, link = {}, []
     if cross:
         try:
             extra_env = T.check_buildable(tgt)
+            if "sqlite" in CRATE_FEATURES:
+                link = ["-L", "native=" + ensure_sqlite(tgt, extra_env), "-l", "static=sqlite3"]
         except T.TargetError as ex:
             target_error(ex)
     d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
@@ -434,12 +437,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     outdir = os.path.join(target, *([tgt.triple] if cross else []),
                           {"small": "small", "debug": "nova-debug"}.get(release, "release" if release else "debug"))
     exe = os.path.join(outdir, pkg + tgt.exe_ext)
-    stamp = build_stamp(d, release, tgt, extra_env)
+    stamp = build_stamp(d, release, tgt, extra_env, link)
     stamp_file = os.path.join(d, "nova-built-" + {"small": "small", "debug": "debug"}.get(release, "release" if release else "dev")
                               + ("-" + tgt.triple if cross else "") + ".txt")
     if not lib and os.path.isfile(exe) and read_text(stamp_file) == stamp:
         return exe              # nothing changed since the last build: skip cargo altogether
-    cmd = [cargo, "rustc" if release == "debug" else "build", "--offline", "--message-format=json",
+    cmd = [cargo, "rustc" if release == "debug" or link else "build", "--offline", "--message-format=json",
            "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release == "small":
         cmd += ["--profile", "small"]
@@ -449,9 +452,10 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
         cmd.append("--release")
     if cross:
         cmd += ["--target", tgt.triple]
-    if release == "debug" and REMAPS:
-        # the debug information names the real .nv files, wherever cargo ran rustc from
+    if link or (release == "debug" and REMAPS):
         cmd.append("--")
+    if release == "debug":
+        # the debug information names the real .nv files, wherever cargo ran rustc from
         for gen, real in REMAPS:
             rel = os.path.relpath(gen, d)
             prefixes = {gen, rel}
@@ -460,17 +464,11 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
                 prefixes.add("\\\\?\\" + gen)          # rustc may see the long-path form \\?\C:\...
             for prefix in sorted(prefixes, key=len, reverse=True):
                 cmd.append(f"--remap-path-prefix={prefix}={real}")
+    cmd += link
     env = dict(os.environ, CARGO_TARGET_DIR=target, **extra_env)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
         out = p.stdout + p.stderr
-        if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
-                                                 r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
-            print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
-                  "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
-                  "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",
-                  file=sys.stderr)
-            sys.exit(1)
         if cross and re.search(r"linking with .* failed|LNK\d{4}|cannot find -l|undefined reference|ld returned", out):
             hint = {"windows": "in the Visual Studio Installer, add \"MSVC ARM64 build tools\" (or x64 tools) to C++ Build Tools",
                     "macos": "install Xcode's command line tools: xcode-select --install",
@@ -614,6 +612,8 @@ def generate_for(checker):
     """Generate Rust and remember which optional runtime features (cargo features) it needs."""
     CRATE_FEATURES.clear()
     CRATE_FEATURES.update(getattr(checker, "used_features", set()))
+    if checker.target.os != "android" or checker.target.triple == T.host().triple:
+        CRATE_FEATURES.discard("sqlite")        # there a program loads the system's SQLite when it opens a database
     return generate(checker)
 
 

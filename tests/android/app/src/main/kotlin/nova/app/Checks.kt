@@ -1,6 +1,8 @@
 package nova.app
 
 import android.content.Context
+import android.database.DatabaseUtils
+import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import java.io.File
 import java.security.KeyStore
@@ -189,6 +191,44 @@ object Checks {
             val certificate = servers.getString("ca")
             same("HTTPS servers aren't supported on Android yet",
                 errorOf { Androidlib.httpsServer(certificate, certificate.replace("CERTIFICATE", "PRIVATE KEY")) })
+        },
+        check("sqlite") { context ->
+            val file = File(context.filesDir, "shop.db")
+            same(context.filesDir.path, Androidlib.homeDir())
+            SQLiteDatabase.deleteDatabase(file)
+            val url = "sqlite:${Androidlib.homeDir()}/shop.db"
+            same("{\"version\":\"3.54.0\"}", Androidlib.sql(url, "", "select sqlite_version() as version"))
+            Androidlib.sql(url, "create table items (name text, price real); insert into items values ('tea 👋', 2.5)", "select 1")
+            same("{\"name\":\"tea 👋\",\"price\":2.5}", Androidlib.sql(url, "", "select * from items"))
+            has("no such table: orders", errorOf { Androidlib.sql(url, "", "select * from orders") })
+            has("can't open database", errorOf { Androidlib.sql("sqlite:/no/such/folder/shop.db", "", "select 1") })
+            same("{\"n\":1}", Androidlib.sqlPool(url))
+            // the file is an ordinary one: Android's own SQLite, a second copy in this process, reads it
+            SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                same("tea 👋", DatabaseUtils.stringForQuery(db, "select name from items", null))
+            }
+        },
+        check("sqliteTemporaryFiles") { context ->     // 20 MB to sort: far more than SQLite's cache holds
+            val file = File(context.filesDir, "big.db")
+            SQLiteDatabase.deleteDatabase(file)
+            val url = "sqlite:${file.path}"
+            Androidlib.sql(url, """
+                create table big (x text);
+                insert into big with recursive n(i) as (select 1 union all select i + 1 from n where i < 100000)
+                    select hex(randomblob(100)) from n""", "select 1")
+            same("{\"n\":100000}", Androidlib.sql(url, "",
+                "select count(*) as n from (select x, row_number() over (order by x) from big)"))
+            Androidlib.sql(url, "create index by_x on big (x)", "select 1")
+            val before = file.length()
+            Androidlib.sql(url, "delete from big where rowid % 4 != 0; vacuum", "select 1")
+            if (file.length() > before / 2) throw AssertionError("VACUUM left ${file.length()} of $before bytes")
+            same("{\"n\":25000,\"ok\":\"ok\"}", Androidlib.sql(url, "",
+                "select count(*) as n, (select integrity_check from pragma_integrity_check) as ok from big"))
+            SQLiteDatabase.deleteDatabase(file)
+        },
+        check("odbc") {
+            same("ODBC isn't available on Android", errorOf { Androidlib.sql("odbc:DSN=shop", "", "select 1") })
+            same("ODBC isn't available on Android", errorOf { Androidlib.sqlPool("odbc:Driver={SQLite3};Database=shop.db") })
         },
         check("lookupFails") {                     // with the permission, that isn't the reason
             same(false, "INTERNET" in errorOf { Androidlib.lookup("no-such-host.invalid") }!!)

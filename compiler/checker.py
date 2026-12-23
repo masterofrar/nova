@@ -95,6 +95,8 @@ class Checker:
         self.expr_lambdas = []
         self.aliases = {}
         self.used_features = set()
+        self.calls = {}          # FunInfo of the standard library (None: the program) -> the functions it calls
+        self.in_fun = None       # the function whose body is being checked
         self.local_fun_list = []
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
@@ -278,6 +280,7 @@ class Checker:
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
         self.check_thread_captures()
+        self.note_features()
         if self.exports_to == "Kotlin":
             self.check_kotlin_exports()
         mode = getattr(self, "run_mode", None)
@@ -2399,7 +2402,8 @@ class Checker:
 
     def check_fun_body_inner(self, f: FunInfo):
         d = f.decl
-        saved_ctx, saved_scope = self.ctx, self.scope
+        saved_ctx, saved_scope, saved_fun = self.ctx, self.scope, self.in_fun
+        self.in_fun = f
         cls = f.owner
         this_ty = cls.self_ty() if cls else None
         if getattr(f, "enum_of", None) is not None:
@@ -2425,7 +2429,7 @@ class Checker:
             self.check_fun_body_rest(f, d)
         finally:
             self.ctx_frames = saved_frames
-            self.ctx, self.scope = saved_ctx, saved_scope
+            self.ctx, self.scope, self.in_fun = saved_ctx, saved_scope, saved_fun
 
     def check_fun_body_rest(self, f, d):
         for p, pd in zip(f.params, d.params):
@@ -5992,8 +5996,8 @@ class Checker:
             if not self.errors or True:
                 self.fold_const_call(e, f)
             return t
-        if e.loc is not None and not str(e.loc.file).startswith("<"):
-            self.note_feature(f)        # only calls in the program itself turn on optional features
+        by_std = e.loc is not None and str(e.loc.file).startswith("<std/")
+        self.calls.setdefault(self.in_fun if by_std else None, set()).add(f)
         if getattr(f, "native", None) is not None:
             saved = getattr(self, "_native_call", False)
             self._native_call = True
@@ -6003,11 +6007,17 @@ class Checker:
                 self._native_call = saved
         return self.call_fun_inner(e, f, expected)
 
-    def note_feature(self, f):
-        owner = getattr(f, "static_of", None) or f.owner
-        feat = getattr(owner, "feature", None) if owner is not None else None
-        if feat:
-            self.used_features.add(feat)
+    def note_features(self):
+        """Optional features of the runtime (@feature on a native class) that the program needs: those of
+        the functions it calls, itself or through the standard library."""
+        seen, todo = set(), [None]
+        while todo:
+            for f in self.calls.get(todo.pop(), set()) - seen:
+                seen.add(f)
+                todo.append(f)
+                feat = getattr(getattr(f, "static_of", None) or f.owner, "feature", None)
+                if feat:
+                    self.used_features.add(feat)
 
     def call_fun_inner(self, e, f: FunInfo, expected):
         if getattr(f, "target_features", None):

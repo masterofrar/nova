@@ -60,7 +60,7 @@ impl Lib {
 }
 
 /// `dyn_api! { pub struct Api ("what") { name: fn(args) -> ret; ... } }` makes a table of
-/// functions with `Api::load(&Lib) -> Result<Api, String>`.
+/// functions with `Api::load(&Lib) -> Result<Api, String>` and `Api::linked() -> Api`.
 #[macro_export]
 macro_rules! dyn_api {
     ($vis:vis struct $Api:ident ($what:expr) { $($name:ident : fn($($a:ty),*) -> $r:ty;)* }) => {
@@ -74,6 +74,12 @@ macro_rules! dyn_api {
                     if f.is_null() { return Err(format!("the {} library has no {}", $what, stringify!($name))); }
                     unsafe { std::mem::transmute::<$crate::dynlib::P, unsafe extern "C" fn($($a),*) -> $r>(f) }
                 },)* })
+            }
+            /// The functions of a library that is linked into the program.
+            #[allow(dead_code)]
+            pub fn linked() -> $Api {
+                unsafe extern "C" { $(fn $name($(_: $a),*) -> $r;)* }
+                $Api { $($name,)* }
             }
         }
     };

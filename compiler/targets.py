@@ -225,11 +225,15 @@ def find_ndk():
     return find_ndk_in(os.environ)
 
 
+def clang_target(t):
+    """clang's name for an Android target, with the oldest Android that the code runs on."""
+    return t.triple.replace("armv7-", "armv7a-") + str(ANDROID_API)
+
+
 def android_env(t):
     """Environment for building t with the NDK: the linker and its options for cargo, CC and AR for C code."""
     tools = ndk_bin(find_ndk())
-    triple = t.triple.replace("armv7-", "armv7a-")         # clang's name for it
-    clang = os.path.join(tools, f"{triple}{ANDROID_API}-clang" + (".cmd" if os.name == "nt" else ""))
+    clang = os.path.join(tools, f"{clang_target(t)}-clang" + (".cmd" if os.name == "nt" else ""))
     env = {env_key(t, "LINKER"): clang, "CC": clang, "AR": os.path.join(tools, "llvm-ar" + (".exe" if os.name == "nt" else ""))}
     page_size = "-Clink-arg=-Wl,-z,max-page-size=16384"    # Android 15 phones may use 16 KB memory pages
     flags = env_key(t, "RUSTFLAGS")

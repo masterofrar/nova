@@ -1,5 +1,6 @@
 // std.db: one interface for SQL databases, with drivers of Nova's own for PostgreSQL, MySQL/MariaDB
-// and SQL Server, SQLite through the system library, and ODBC for everything else; plus Redis and MongoDB.
+// and SQL Server, SQLite through the system library (on Android it's compiled into the program), and ODBC for
+// everything else; plus Redis and MongoDB.
 // Values go in and come out as Json: Json.of("text"), Json.of(42), Json.of(1.5), Json.of(true), Json.ofNull().
 // Use ? for each parameter, whatever the database.
 
@@ -17,6 +18,7 @@ interface Database {
 }
 
 @native("NSqlite")
+@feature("sqlite")
 class SqliteConnection {
     fun execute(sql: String, params: List<Json>): Result<Int, String>
     fun query(sql: String, params: List<Json>): Result<List<Json>, String>
@@ -84,6 +86,7 @@ shared class Sqlite(private val conn: SqliteConnection) : Database {
 }
 
 @native("NSqlConn")
+@feature("sqlite")
 class SqlConnection {
     fun execute(sql: String, params: List<Json>): Result<Int, String>
     fun query(sql: String, params: List<Json>): Result<List<Json>, String>
@@ -154,6 +157,7 @@ shared class SqlDatabase(private val conn: SqlConnection) : Database {
 }
 
 @native("NDbPool")
+@feature("sqlite")
 class DbPoolHandle {
     fun acquire(): Result<SqlConnection, String>
     fun release(c: SqlConnection)

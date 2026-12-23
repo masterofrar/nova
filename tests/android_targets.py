@@ -1,19 +1,33 @@
-"""The Android targets: finding the NDK, what cargo is told, and running programs through adb.
+"""The Android targets: finding the NDK, what cargo is told, SQLite, and running programs through adb.
 
 Uses a made-up NDK and a stand-in for adb, so it needs neither. Run by tests/run_tests.py.
 """
+import concurrent.futures
+import contextlib
+import functools
+import hashlib
+import http.server
+import io
 import os
+import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import zipfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 NOVA = os.path.join(ROOT, "nova")
 sys.path.insert(0, ROOT)
 
-from compiler import targets as T      # noqa: E402
+from compiler import driver              # noqa: E402
+from compiler import sqlitelib as S      # noqa: E402
+from compiler import targets as T        # noqa: E402
 
 CMD = ".cmd" if os.name == "nt" else ""
 FLAG = "-Wl,-z,max-page-size=16384"
@@ -222,6 +236,287 @@ def test_find_adb(tmp):
         assert T.find_adb() is None
 
 
+# Stands in for the NDK's clang and llvm-ar: the "object" is the source, the "library" is the object,
+# and the file `calls` next to it says what they were asked.
+FAKE_CC = r'''
+use std::{env, fs, io::Write};
+fn main() {
+    let me = env::current_exe().unwrap();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut calls = fs::OpenOptions::new().create(true).append(true).open(me.parent().unwrap().join("calls")).unwrap();
+    writeln!(calls, "{}\t{}", me.file_stem().unwrap().to_str().unwrap(), args.join("\t")).unwrap();
+    if args[0] == "rcs" {
+        fs::copy(&args[2], &args[1]).unwrap();
+    } else {
+        let out = args.iter().position(|a| a == "-o").unwrap() + 1;
+        if fs::read_to_string(args.last().unwrap()).unwrap().contains("#error") {
+            eprintln!("sqlite3.c:1:2: error: made for the test");
+            std::process::exit(1);
+        }
+        fs::copy(args.last().unwrap(), &args[out]).unwrap();
+    }
+}
+'''
+EXE = ".exe" if os.name == "nt" else ""
+C_FILE = f"sqlite-amalgamation-{S.VERSION}/sqlite3.c"
+
+
+@functools.lru_cache
+def fake_cc():
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "cc.rs"), "w") as f:
+            f.write(FAKE_CC)
+        subprocess.run([T.rustc_path(), "cc.rs", "-o", "cc" + EXE], cwd=folder, check=True)
+        with open(os.path.join(folder, "cc" + EXE), "rb") as f:
+            return f.read()
+
+
+def ndk_with_clang(path):
+    """An NDK whose clang is the stand-in. -> its bin folder"""
+    tools = T.ndk_bin(make_ndk(path))
+    for name in ("clang", "llvm-ar"):
+        with open(os.path.join(tools, name + EXE), "wb") as f:
+            f.write(fake_cc())
+        os.chmod(os.path.join(tools, name + EXE), 0o755)
+    return tools
+
+
+def zip_of(**files):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        z.writestr("../evil.txt", "out of the folder")
+        z.writestr(C_FILE, files.get("c", "int sqlite3_open;"))
+    return data.getvalue()
+
+
+@contextlib.contextmanager
+def sqlite_from(tmp, served, wanted=None, tls=None):
+    """Downloads of SQLite get `served` from a server on this machine, and must be like `wanted`; the
+    cache is a folder in tmp. -> the paths that were asked for"""
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(served)))
+            self.end_headers()
+            self.wfile.write(served)
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    old = S.SQLITE_URL, S.SQLITE_SHA3, S.CACHE
+    S.SQLITE_URL = f"http{'s' if tls else ''}://localhost:{server.server_port}/2026/sqlite.zip"
+    S.SQLITE_SHA3 = hashlib.sha3_256(wanted or served).hexdigest()
+    S.CACHE = os.path.join(tmp, "the cache", "sqlite")
+    try:
+        with environ(no_proxy="*"):
+            yield asked
+    finally:
+        S.SQLITE_URL, S.SQLITE_SHA3, S.CACHE = old
+        server.shutdown()
+        server.server_close()
+
+
+def files_in(folder):
+    return sorted(os.path.relpath(os.path.join(d, n), folder).replace(os.sep, "/") for d, _, names in os.walk(folder) for n in names)
+
+
+def ndk_env(tools):
+    return {"CC": os.path.join(tools, "aarch64-linux-android24-clang" + CMD), "AR": os.path.join(tools, "llvm-ar" + EXE)}
+
+
+def test_bad_download(tmp):
+    arm64 = T.TARGETS["android-arm64"]
+    env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
+    with sqlite_from(tmp, zip_of(c="int changed;"), wanted=zip_of()) as asked:
+        err = error_of(S.ensure_sqlite, arm64, env)
+        assert "the SQLite download doesn't match its fingerprint" in err.msg, err.msg
+        assert asked and not files_in(S.CACHE), files_in(S.CACHE)
+
+
+def test_untrusted_server(tmp):
+    """The right file, but from a server whose certificate nobody vouches for."""
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    data = os.path.join(ROOT, "runtime", "testdata")
+    tls.load_cert_chain(os.path.join(data, "quic_ec_cert.pem"), os.path.join(data, "quic_ec_key.pem"))
+    with sqlite_from(tmp, zip_of(), tls=tls) as asked:
+        err = error_of(S.ensure_sqlite, T.TARGETS["android-arm64"], {})
+        assert "certificate" in err.msg.lower() and not asked, err.msg
+        assert not files_in(S.CACHE), files_in(S.CACHE)
+
+
+def test_offline_message(tmp):
+    arm64 = T.TARGETS["android-arm64"]
+    env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
+    with sqlite_from(tmp, zip_of()):
+        with socket.socket() as nobody:                      # a port where nothing answers
+            nobody.bind(("127.0.0.1", 0))
+            S.SQLITE_URL = f"http://localhost:{nobody.getsockname()[1]}/2026/sqlite.zip"
+            err = error_of(S.ensure_sqlite, arm64, env)
+            assert S.SQLITE_URL in err.hint and S.zip_folder() in err.hint, err.hint
+            by_hand = os.path.join(S.zip_folder(), "sqlite.zip")
+            assert os.path.isdir(S.zip_folder())             # there to put it in
+            for damaged in (zip_of(c="int older;"), zip_of()[:-1]):
+                with open(by_hand, "wb") as f:
+                    f.write(damaged)
+                err = error_of(S.ensure_sqlite, arm64, env)
+                assert by_hand in err.msg and "doesn't match its fingerprint" in err.msg, err.msg
+            with open(by_hand, "wb") as f:
+                f.write(zip_of())
+            assert os.path.isfile(os.path.join(S.ensure_sqlite(arm64, env), "libsqlite3.a"))
+
+
+def test_sqlite_cache(tmp):
+    arm64 = T.TARGETS["android-arm64"]
+    tools = ndk_with_clang(os.path.join(tmp, "my ndk"))
+    env = ndk_env(tools)
+
+    def calls():
+        with open(os.path.join(tools, "calls")) as f:
+            return [line.split("\t") for line in f.read().splitlines()]
+
+    def good(folder):
+        with open(os.path.join(folder, "libsqlite3.a")) as f:
+            return f.read() == "int sqlite3_open;"
+
+    with sqlite_from(tmp, zip_of()) as asked:
+        folder = S.ensure_sqlite(arm64, env)
+        assert good(folder) and folder.startswith(os.path.join(S.CACHE, S.VERSION, "arm64-v8a")), folder
+        clang, ar = calls()
+        assert clang[:2] == ["clang", "--target=aarch64-linux-android24"] and ar[0] == "llvm-ar", (clang, ar)
+        assert {"-O2", "-fPIC", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3"} <= set(clang)
+        kept = files_in(tmp)
+        assert not [f for f in kept if "evil" in f or f.endswith((".c", ".o", ".tmp"))], kept
+        # what's there is used again
+        assert S.ensure_sqlite(arm64, env) == folder and len(asked) == 1 and len(calls()) == 2
+        # another kind of phone: the same download
+        other = S.ensure_sqlite(T.TARGETS["android-armv7"], env)
+        assert good(other) and "armeabi-v7a" in other and len(asked) == 1
+        assert calls()[2][1] == "--target=armv7a-linux-androideabi24", calls()[2]
+        # a library that was damaged or cut short
+        for text in ("int sqlite3_op", "int sqlite3_0pen;"):
+            with open(os.path.join(folder, "libsqlite3.a"), "w") as f:
+                f.write(text)
+            assert S.ensure_sqlite(arm64, env) == folder and good(folder)
+        assert len(asked) == 1 and len(calls()) == 8, calls()
+        # other flags: another library, and the old one stays as it was for older versions of Nova
+        flags = S.FLAGS
+        S.FLAGS = flags + ["-DSQLITE_NEW"]
+        try:
+            changed = S.ensure_sqlite(arm64, env)
+            assert changed != folder and good(changed) and good(folder)
+        finally:
+            S.FLAGS = flags
+        # a zip that was damaged is downloaded again
+        with open(os.path.join(S.zip_folder(), "sqlite.zip"), "r+b") as f:
+            f.write(b"damaged")
+        shutil.rmtree(folder)
+        assert good(S.ensure_sqlite(arm64, env)) and len(asked) == 2
+
+
+def test_sqlite_builds_at_once(tmp):
+    env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
+    with sqlite_from(tmp, zip_of(c="int sqlite3_open;" * 100_000)):
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for folder in pool.map(lambda _: S.ensure_sqlite(T.TARGETS["android-x64"], env), range(8)):
+                assert os.path.getsize(os.path.join(folder, "libsqlite3.a")) == 1_700_000
+        assert len(files_in(S.CACHE)) == 3, files_in(S.CACHE)          # the zip, the library, its fingerprint
+
+
+def test_sqlite_compile_error(tmp):
+    env = ndk_env(ndk_with_clang(os.path.join(tmp, "ndk")))
+    with sqlite_from(tmp, zip_of(c="#error")):
+        err = error_of(S.ensure_sqlite, T.TARGETS["android-arm64"], env)
+        assert "compiling SQLite" in err.msg and "made for the test" in err.msg and "NDK" in err.hint, (err.msg, err.hint)
+        env = ndk_env(os.path.join(tmp, "gone"))
+        assert "compiling SQLite" in error_of(S.ensure_sqlite, T.TARGETS["android-arm64"], env).msg
+        assert files_in(S.CACHE) == [S.VERSION + "/sqlite.zip"], files_in(S.CACHE)
+
+
+def features(path, target="android-arm64"):
+    checker, _ = driver.front_end(path, target=T.TARGETS[target], lib=path.endswith("lib.nv"))
+    driver.generate_for(checker)
+    return checker.used_features, set(driver.CRATE_FEATURES)
+
+
+def test_only_when_used(tmp):
+    def program(body, before=""):
+        path = os.path.join(tmp, "app.nv")
+        with open(path, "w") as f:
+            f.write(f"{before}\nfun main() {{\n    {body}\n}}\n")
+        return features(path)[0]
+
+    assert "sqlite" not in features(os.path.join(ROOT, "examples", "hello.nv"))[0]
+    assert "sqlite" not in features(os.path.join(HERE, "android", "2nd_lib.nv"))[0]
+    assert "sqlite" in features(os.path.join(HERE, "android", "androidlib.nv"))[0]
+    url = 'val url = "sqlite:shop.db"\n    '
+    for opens in ("println(Db.connect(url).isOk())", "println(Db.pool(url, 2).isOk())", "println(Sqlite.open(url).isOk())",
+                  "println(Sqlite.version())", "println(SqliteConnection.open(url).isOk())",
+                  "val f = { Db.connect(url).isOk() }\n    println(f())"):
+        assert "sqlite" in program(url + opens), opens
+    # in a function, a default value, a property, a global, another file, and code that a macro wrote
+    call = 'Db.connect("sqlite:shop.db").isOk()'
+    for before, body in ((f"fun open(): Bool = {call}", "println(open())"),
+                         (f"fun open(ok: Bool = {call}): Bool = ok", "println(open())"),
+                         (f"class Shop {{\n    val ok = {call}\n}}", "println(Shop().ok)"),
+                         (f"val ok = {call}", "println(ok)"),
+                         ("import shop.open", "println(open())"),
+                         ("@macro\nfun Opens(t: TypeDecl): String = \"fun open(): Bool = " + call.replace('"', '\\"') +
+                          "\"\n\n@derive(Opens)\nclass Shop(val n: Int)", "println(open())")):
+        with open(os.path.join(tmp, "shop.nv"), "w") as f:
+            f.write(f"fun open(): Bool = {call}\n")
+        assert "sqlite" in program(body, before), before
+    # the rest of std.db doesn't need it
+    for body in ('println(Redis.connect("redis://localhost").isOk())', 'println(Mongo.connect("mongodb://localhost").isOk())',
+                 'println(sql"select ${1}".text)'):
+        assert "sqlite" not in program(body), body
+    assert "sqlite" not in program("println(1)", "fun count(db: Database): Int = db.lastInsertId()")
+
+
+def test_sqlite_only_for_android(tmp):
+    """What cargo is told: only a build for Android compiles SQLite into the program."""
+    std_db = os.path.join(HERE, "run", "std_db.nv")
+    asked = []
+
+    class Told(Exception):
+        pass
+
+    def told(cmd, **_):
+        raise Told(cmd)
+
+    def build(target, source=std_db, **how):
+        checker, _ = driver.front_end(source, target=target)
+        rust = driver.generate_for(checker)
+        with mock.patch.object(driver, "BUILD_ROOT", tmp), mock.patch.object(driver.subprocess, "run", told), \
+                mock.patch.object(driver.T, "check_buildable", lambda t: {}), \
+                mock.patch.object(driver, "ensure_sqlite", lambda t, env: asked.append(t.name) or os.path.join(tmp, "my cache")):
+            try:
+                driver.cargo_build(source, rust, tgt=target, **how)
+            except Told as ex:
+                cmd = ex.args[0]
+        with open(os.path.join(cmd[cmd.index("--manifest-path") + 1])) as f:
+            return cmd, '["sqlite"]' in f.read()
+
+    T.host()                                   # asks rustc, once
+    link = ["-L", "native=" + os.path.join(tmp, "my cache"), "-l", "static=sqlite3"]
+    for how in ({}, {"release": True}, {"release": "debug"}, {"lib": True}):
+        cmd, feature = build(T.TARGETS["android-arm64"], **how)
+        assert cmd[1] == "rustc" and feature and cmd[cmd.index("--") + 1:][-4:] == link, cmd
+    assert asked == ["android-arm64"] * 4
+    for target, source in ((T.host(), std_db), (T.TARGETS["linux-arm64"], std_db), (T.TARGETS["windows-x64"], std_db),
+                           (T.TARGETS["android-arm64"], os.path.join(ROOT, "examples", "hello.nv"))):
+        if target == T.host() or target.os == "android" or target.os == T.host().os:
+            cmd, feature = build(target, source)
+            assert cmd[1] == "build" and "--" not in cmd and not feature, cmd
+    assert len(asked) == 4, asked
+
+
 def test_skip_list(tmp):
     """tests/android/skip.txt names tests that exist, each with its reason."""
     import run_tests
@@ -232,7 +527,7 @@ def test_skip_list(tmp):
 
 
 if __name__ == "__main__":
-    tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
+    tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and (len(sys.argv) < 2 or sys.argv[1] in n)]
     for name, test in tests:
         with tempfile.TemporaryDirectory() as folder:
             try:
