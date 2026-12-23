@@ -22,7 +22,6 @@ env:
 jobs:
   # ---------------------------------------------------------------- tier 1, native
   test:
-    if: false
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -95,7 +94,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
-    if: false
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -121,7 +119,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
-    if: false
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     timeout-minutes: 30
@@ -169,7 +166,6 @@ jobs:
           path: ~/.cache/nova/sqlite/*/*.zip
           key: sqlite-${{ hashFiles('compiler/sqlitelib.py') }}
       - name: Programs and libraries for ARM64 and ARMv7
-        if: false
         run: |
           python nova build examples/hello.nv --target android-arm64
           python tools/exe_arch.py hello-android-arm64 --expect ARM64
@@ -230,7 +226,6 @@ jobs:
       - name: Start an Android 14 emulator
         run: tests/android/emulator.sh 34 && tests/android/user_ca.sh
       - name: The library in an app, on Android 14
-        if: false
         working-directory: tests/android/app
         run: gradle connectedCheck
       - name: The sample app, on Android 14
@@ -245,12 +240,10 @@ jobs:
           done
           exit 1
       - name: Test suite, every program run on the emulator
-        if: false
         run: python tests/run_tests.py --target android-x64
       - name: Start an Android 7 emulator (the oldest that Nova supports)
         run: tests/android/emulator.sh 24 && tests/android/user_ca.sh
       - name: The library in an app, on Android 7
-        if: false
         working-directory: tests/android/app
         run: gradle connectedCheck
       - name: The sample app, on Android 7
@@ -260,11 +253,7 @@ jobs:
         with:
           name: sample-app-screens
           path: screens
-      - name: TEMPORARY the pictures, in the log
-        if: ${{ !cancelled() }}
-        run: for f in screens/*.png; do echo "PICTURE $f"; base64 -w 2000 "$f"; echo END; done
       - name: Time zones on Android 7, which keeps them in an older place
-        if: false
         run: python tests/run_tests.py run/timezones --target android-x64
       - name: What the app test said, and Logcat
         if: failure()
@@ -275,7 +264,6 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows -> Android
   android-windows:
-    if: false
     name: android (libraries built on Windows)
     runs-on: windows-2025
     timeout-minutes: 30
@@ -305,26 +293,8 @@ jobs:
           Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
           python ../../tools/exe_arch.py shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
 
-      - name: TEMPORARY spaces in the path of the SDK, the cache and the project
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $sdk = (Get-Item "$env:LOCALAPPDATA\Android\Sdk").Target
-          Get-ChildItem env:ANDROID* | Remove-Item
-          New-Item -ItemType Directory -Force "C:\Users\First Last\AppData\Local\Android", "C:\Users\First Last\my app" | Out-Null
-          New-Item -ItemType Junction -Path "C:\Users\First Last\AppData\Local\Android\Sdk" -Target "$sdk" | Out-Null
-          $env:LOCALAPPDATA = "C:\Users\First Last\AppData\Local"
-          $env:NOVA_BUILD_DIR = "C:\Users\First Last\.cache\nova"
-          $nova = "$pwd\nova"
-          Copy-Item examples/android/shop.nv "C:\Users\First Last\my app"
-          cd "C:\Users\First Last\my app"
-          python $nova build shop.nv --lib --target android
-          Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
-
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
-    if: false
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -369,7 +339,6 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
-    if: false
     name: macos-universal (lipo)
     runs-on: macos-15
     timeout-minutes: 30
@@ -394,7 +363,6 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
-    if: false
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

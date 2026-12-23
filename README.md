@@ -1224,8 +1224,8 @@ build those on the OS itself (or let CI do it).
 
 A Nova library can be the inside of an Android app: the screens are Kotlin, and what happens
 behind them (network, database, files, cryptography, threads) is Nova. `nova build` makes the
-native libraries and a Kotlin file that calls them, so you never touch the NDK yourself. It runs
-on Android 7 (API 24) and newer.
+native libraries and a Kotlin file that calls them, so there is no C and no glue code to write.
+The library runs on Android 7 (API 24) and newer.
 
 **What you need, once.** Install [Nova](#install) and [Android Studio](https://developer.android.com/studio).
 In Android Studio, open SDK Manager > SDK Tools, tick "NDK (Side by side)" and press Apply. Then
@@ -1485,7 +1485,8 @@ ordinary function, and the `Cpu.has` check sends calls to the portable path.
 - a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
   RISC-V and 32-bit ARM jobs
 - on Android emulators (Android 14 and 7): the whole suite as programs, a test app that calls Nova
-  from Kotlin, and the sample app. The ARM64 and ARMv7 libraries are built and checked as files
+  from Kotlin, and the sample app. The ARM64 and ARMv7 libraries are built and checked as files, and Android
+  libraries are also built on Windows
 
 ## Standard library
 

@@ -128,6 +128,9 @@ def main():
     print(f"Android {version}:", flush=True)
     finish(press(), CHECKS)
     picture("light")
+    log = shell("logcat -d -s NovaSample Nova")          # as the sample's README says; Nova's println is there too
+    if "9 of 9 passed" not in log or "saved https://example.com/" not in log:
+        raise SystemExit("Logcat has something else:\n" + log)
     if api >= 29:                        # dark mode came with Android 10
         shell("cmd uimode night yes")
         summary(f"{CHECKS} of {CHECKS} passed")          # the screen was made again, and kept its results
