@@ -5,10 +5,11 @@
 //! Each backend is an `Engine` that does one non-blocking step at a time and says whether it
 //! needs the socket to become readable or writable. `TlsStream` does the waiting outside its
 //! lock, so one thread can read while another writes, and async code can wait without a thread.
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use crate::conc::reactor::{self, Raw};
@@ -86,14 +87,16 @@ pub enum ServerCert {
 
 /// Whose turn it is to write on a connection. A write is many engine steps with waits between
 /// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
+/// Writers stand in one line, threads and async code alike, and are served as they came.
 #[derive(Default)]
-struct Turns { state: Mutex<TurnState>, changed: Condvar }
+struct Turns { state: Mutex<TurnState> }
 
 #[derive(Default)]
 struct TurnState {
     taken: bool,
     ended: Option<&'static str>,             // why nothing more can be written
-    waiting: Vec<Waker>,                     // async writers; the others wait on `changed`
+    line: VecDeque<(u64, Waker)>,            // who waits, the next one first
+    places: u64,                             // places given out so far
 }
 
 const CUT_OFF: &str = "an earlier write on this TLS connection stopped part-way, so nothing more can be sent on it";
@@ -102,42 +105,50 @@ const CLOSED: &str = "the TLS connection was closed";
 /// One write's turn. Dropping it before `done` means that the write stopped part-way.
 struct Turn<'a> { turns: &'a Turns, started: bool }
 
+/// A writer's place in the line. It leaves the line when this is dropped, for whatever reason: it
+/// got its turn, ran out of time, or was cancelled, even with the turn free and itself the next.
+struct Place<'a> { turns: &'a Turns, number: u64 }
+
 impl Turns {
     fn state(&self) -> std::sync::MutexGuard<'_, TurnState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Has writing ended for good?
     fn check(&self) -> std::io::Result<()> { self.state().ended.map_or(Ok(()), |why| Err(io_err(why.into()))) }
 
-    /// Changes the state and lets every waiting writer look at it.
+    /// Changes the state and wakes whoever can go on now: the next in line if the turn is free, or
+    /// everyone if writing has ended. A free turn belongs to the first in line but isn't handed to
+    /// it, so it can't get lost with a writer that never comes to take it.
     fn change(&self, f: impl FnOnce(&mut TurnState)) {
         let mut state = self.state();
         f(&mut state);
-        let waiting = std::mem::take(&mut state.waiting);
+        let n = if state.ended.is_some() { state.line.len() } else if state.taken { 0 } else { 1 };
+        let wake: Vec<Waker> = state.line.iter().take(n).map(|(_, w)| w.clone()).collect();
         drop(state);
-        self.changed.notify_all();
-        for w in waiting { w.wake(); }
+        for w in wake { w.wake(); }
     }
 
-    fn try_take(&self, state: &mut TurnState) -> std::io::Result<Option<Turn<'_>>> {
-        if let Some(why) = state.ended { return Err(io_err(why.into())); }
-        if state.taken { return Ok(None); }
-        state.taken = true;
-        Ok(Some(Turn { turns: self, started: false }))
+    /// Joins the line, at its end.
+    fn line_up(&self, waker: Waker) -> Place<'_> {
+        let mut state = self.state();
+        state.places += 1;
+        let number = state.places;
+        state.line.push_back((number, waker));
+        Place { turns: self, number }
     }
 
     /// Waits for a turn, on this thread, for as long as `timeout` says.
     fn take(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
         let until = timeout.map(|t| Instant::now() + t);
+        let place = self.line_up(Waker::from(Arc::new(Unpark(std::thread::current()))));
         loop {
+            if let Some(turn) = place.take()? { return Ok(turn); }
             let left = until.map(|t| t.saturating_duration_since(Instant::now()));
-            {
-                let mut state = self.state();
-                if let Some(turn) = self.try_take(&mut state)? { return Ok(turn); }
-                if left.is_some_and(|l| l.is_zero()) { return Err(timed_out()); }
-                // (at most a second at a time, to notice that the task was cancelled)
-                let wait = left.unwrap_or(Duration::MAX).min(Duration::from_secs(1));
-                let _ = crate::conc::blocking(|| self.changed.wait_timeout(state, wait));
-            }
+            if left.is_some_and(|l| l.is_zero()) { return Err(timed_out()); }
+            // (at most a second at a time, to notice that the task was cancelled)
+            let wait = left.unwrap_or(Duration::MAX).min(Duration::from_secs(1));
+            crate::conc::blocking(|| std::thread::park_timeout(wait));
             crate::conc::check_cancelled();
         }
     }
@@ -145,18 +156,40 @@ impl Turns {
     /// The same in async code: waiting gives the thread back.
     async fn take_async(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
         let mut late = timeout.map(|t| crate::conc::delay_async(t.as_millis().min(i64::MAX as u128) as i64));
+        let mut place = None;
         std::future::poll_fn(|cx| {
             crate::conc::check_cancelled();
-            {
-                let mut state = self.state();
-                if let Some(turn) = self.try_take(&mut state)? { return Poll::Ready(Ok(turn)); }
-                if !state.waiting.iter().any(|w| w.will_wake(cx.waker())) { state.waiting.push(cx.waker().clone()); }
-            }
+            let place = place.get_or_insert_with(|| self.line_up(cx.waker().clone()));
+            place.wake_with(cx.waker());
+            if let Some(turn) = place.take()? { return Poll::Ready(Ok(turn)); }
             match &mut late {
                 Some(late) => std::pin::Pin::new(late).poll(cx).map(|_| Err(timed_out())),
                 None => Poll::Pending,
             }
         }).await
+    }
+}
+
+impl<'a> Place<'a> {
+    /// The turn, if it's free and this is the first in line.
+    fn take(&self) -> std::io::Result<Option<Turn<'a>>> {
+        let mut state = self.turns.state();
+        if let Some(why) = state.ended { return Err(io_err(why.into())); }
+        if state.taken || state.line.front().is_none_or(|(n, _)| *n != self.number) { return Ok(None); }
+        state.taken = true;
+        state.line.pop_front();
+        Ok(Some(Turn { turns: self.turns, started: false }))
+    }
+
+    /// An async task can be polled with another waker than last time.
+    fn wake_with(&self, waker: &Waker) {
+        if let Some((_, w)) = self.turns.state().line.iter_mut().find(|(n, _)| *n == self.number) { w.clone_from(waker); }
+    }
+}
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let waits = self.turns.state().line.iter().any(|(n, _)| *n == self.number);
+        if waits { self.turns.change(|s| s.line.retain(|(n, _)| *n != self.number)); }
     }
 }
 
@@ -1800,6 +1833,120 @@ mod tests {
             for result in [result, parts.spawn(&format!("{name} after the close"), move || f(&c2)).join().unwrap()] {
                 assert!(if writes { result.is_err() } else { result.is_err() || matches!(result, Ok(0)) }, "{name}: {result:?}");
             }
+        }
+    }
+
+    /// A thread that writes block after block lets another writer in after the block that's going
+    /// out, not when it happens to lose a race.
+    #[test] fn a_busy_writer_lets_others_in() { for own in OWN { limited(|parts| a_busy_writer_lets_others_in_on(*own, parts)) } }
+    fn a_busy_writer_lets_others_in_on(own: bool, parts: &Parts) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        for (size, blocks) in [(1 << 20, 6), (1 << 16, 100)] {
+            let (c, s) = pair(own);
+            let (stop, written) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+            let busy = { let (c, stop, written) = (c.clone(), stop.clone(), written.clone()); parts.spawn("the busy writer", move || {
+                let block = vec![b'a'; size];
+                while !stop.load(SeqCst) { c.write_all_bytes(&block).unwrap(); written.fetch_add(1, SeqCst); }
+            }) };
+            // about 60 MB/s, so that the busy one always has to wait for the reader. -> how much came
+            // from the busy one before each byte of the others
+            let reader = parts.spawn("the slow reader", move || {
+                let (mut buf, mut busy, mut others) = (vec![0u8; 65536], 0, vec![]);
+                while let Ok(n @ 1..) = s.read_some(&mut buf) {
+                    for b in &buf[..n] { if *b == b'a' { busy += 1 } else { others.push(busy) } }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                others
+            });
+            while written.load(SeqCst) < blocks { std::thread::sleep(Duration::from_millis(1)); }
+            c.set_timeout(Some(5 * SECOND));
+            let limits = [false, true, false, true, false, true].map(|later| {
+                let c2 = c.clone();
+                let other = parts.spawn("the other writer", move || if later { wait(c2.write_async(b"b")) } else { c2.write_all_bytes(b"b") });
+                // one of the two writes and one waits: it's there
+                while !{ let t = c.turns.state(); t.taken && !t.line.is_empty() } && !other.is_finished() { std::thread::yield_now(); }
+                let limit = (written.load(SeqCst) + 1) * size;              // and the block that's going out
+                other.join().unwrap().unwrap();
+                limit
+            });
+            stop.store(true, SeqCst);
+            busy.join().unwrap();
+            wait(c.write_async(b"!")).unwrap();                             // (so that all six have been read)
+            while c.turns.state().taken { std::thread::yield_now(); }
+            std::thread::sleep(SECOND / 5);
+            c.close();
+            let came = reader.join().unwrap();
+            assert!(came.len() >= 6);
+            for (before, limit) in came.iter().zip(limits) {
+                assert!(*before <= limit, "{} blocks of {size} bytes went out before the other writer's turn", (before - limit) / size + 1);
+            }
+        }
+    }
+
+    /// Waits until `n` writers stand in line.
+    fn in_line(c: &TlsStream, n: usize) { while c.turns.state().line.len() != n { std::thread::sleep(Duration::from_millis(1)); } }
+
+    #[test] fn writers_are_served_in_order_of_arrival() { for own in OWN { limited(|parts| writers_are_served_in_order_of_arrival_on(*own, parts)) } }
+    fn writers_are_served_in_order_of_arrival_on(own: bool, parts: &Parts) {
+        let (c, s) = pair(own);
+        let turn = c.turns.take(None).unwrap();
+        let writers: Vec<_> = (0..8).map(|i: u8| {
+            let c2 = c.clone();
+            let writer = parts.spawn(&format!("writer {i}"), move || if i % 2 == 0 { c2.write_all_bytes(&[i]) } else { wait(c2.write_async(&[i])) });
+            in_line(&c, i as usize + 1);
+            writer
+        }).collect();
+        drop(turn);
+        let mut got: Vec<u8> = Vec::new();
+        while got.len() < 8 { let mut b = [0; 8]; let n = s.read_some(&mut b).unwrap(); got.extend(&b[..n]); }
+        assert_eq!(got, [0, 1, 2, 3, 4, 5, 6, 7]);
+        for w in writers { w.join().unwrap().unwrap(); }
+        in_line(&c, 0);
+    }
+
+    /// Writers that give up, wherever they stand in line, hold up nobody behind them.
+    #[test] fn a_writer_that_gives_up_leaves_the_line() { for own in OWN { limited(|parts| a_writer_that_gives_up_leaves_the_line_on(*own, parts)) } }
+    fn a_writer_that_gives_up_leaves_the_line_on(own: bool, parts: &Parts) {
+        let (c, s) = pair(own);
+        let poll_once = |f: &mut std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + '_>>| f.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        let writer = |byte: u8| { let c = c.clone(); parts.spawn(&format!("writer {byte}"), move || c.write_all_bytes(&[byte])) };
+        let next = || { let mut b = [0]; s.read_some(&mut b).unwrap(); b[0] };
+
+        // in the middle: one that is dropped, and a sync and an async one that time out
+        let turn = c.turns.take(None).unwrap();
+        let first = writer(1);
+        in_line(&c, 1);
+        let mut dropped: std::pin::Pin<Box<dyn Future<Output = _>>> = Box::pin(c.write_async(b"no"));
+        assert!(poll_once(&mut dropped).is_pending());
+        in_line(&c, 2);
+        c.set_timeout(Some(SECOND / 5));
+        let late = [false, true].map(|later| { let c = c.clone(); parts.spawn("a writer with a timeout", move || if later { wait(c.write_async(b"no")) } else { c.write_all_bytes(b"no") }) });
+        in_line(&c, 4);
+        c.set_timeout(None);
+        let last = writer(2);
+        in_line(&c, 5);
+        drop(dropped);
+        for w in late { assert_eq!(w.join().unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut); }
+        in_line(&c, 2);
+        drop(turn);
+        assert_eq!((next(), next()), (1, 2));
+        for w in [first, last] { w.join().unwrap().unwrap(); }
+
+        // at the front, with the turn free and the news on its way: the next one gets it at once
+        for later in [false, true] {
+            let turn = c.turns.take(None).unwrap();
+            let mut dropped: std::pin::Pin<Box<dyn Future<Output = _>>> = Box::pin(c.write_async(b"no"));
+            assert!(poll_once(&mut dropped).is_pending());
+            let behind = { let c = c.clone(); parts.spawn("the writer behind", move || if later { wait(c.write_async(&[3])) } else { c.write_all_bytes(&[3]) }) };
+            in_line(&c, 2);
+            drop(turn);
+            std::thread::sleep(SECOND / 10);
+            assert!(!behind.is_finished(), "it went out of turn");
+            let start = Instant::now();
+            drop(dropped);
+            assert_eq!(next(), 3);
+            assert!(start.elapsed() < SECOND / 2, "nobody told it: {:?}", start.elapsed());
+            behind.join().unwrap().unwrap();
         }
     }
 }
