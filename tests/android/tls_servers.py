@@ -10,7 +10,7 @@ test on this machine's Java; CI starts them for the app on the emulator.
 Most servers say how the client connected, in a line like "TLSv1.3 sni=shop.nova.test alpn=echo/1",
 and then send back what they get.
 """
-import json, os, selectors, socket, ssl, subprocess, sys, tempfile, threading, time
+import contextlib, json, os, selectors, socket, ssl, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -153,7 +153,8 @@ def udp_only(port):
     return front.getsockname()[1]
 
 
-def start(d):
+@contextlib.contextmanager
+def running(d):
     """Makes the certificates in the folder `d` and starts every server. -> what the tests need to know"""
     make_certificates(d)
     file = lambda name: os.path.join(d, name)
@@ -175,33 +176,25 @@ def start(d):
     for name in ("web", "webOther", "webExpired"):
         info[name] = int(web.stdout.readline())
         info[name + "Udp"] = udp_only(info[name])
-    info["process"] = web                              # ends when its stdin closes: with this program
-    return info
+    try:
+        yield info
+    finally:
+        web.communicate()                              # it ends when its stdin closes
 
 
 def main():
-    with tempfile.TemporaryDirectory() as d:
-        info = start(d)
-        web = info.pop("process")
+    with tempfile.TemporaryDirectory() as d, running(d) as info:
         body = json.dumps(info).encode()
         l = socket.create_server(("0.0.0.0", INFO_PORT))
         print(f"TLS test servers are ready: http://127.0.0.1:{INFO_PORT}/", flush=True)
-        try:
-            while True:
-                s, _ = l.accept()
-                with s:
-                    s.settimeout(5)
-                    try:
-                        s.recv(65536)
-                        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
-                    except OSError:
-                        pass
-        except KeyboardInterrupt:
-            pass
-        finally:
-            web.stdin.close()
-            web.wait(10)
+        while True:
+            s, _ = l.accept()
+            with s, contextlib.suppress(OSError):
+                s.settimeout(5)
+                s.recv(65536)
+                s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
 
 
 if __name__ == "__main__":
-    main()
+    with contextlib.suppress(KeyboardInterrupt):
+        main()

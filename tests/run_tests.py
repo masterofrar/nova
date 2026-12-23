@@ -57,8 +57,7 @@ def android_jvm():
     sys.path.insert(0, os.path.join(HERE, "android"))
     import tls_servers
     env = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}      # they add output
-    with tempfile.TemporaryDirectory() as tmp:
-        servers = tls_servers.start(tmp)
+    with tempfile.TemporaryDirectory() as tmp, tls_servers.running(tmp) as servers:
         trusted = os.path.join(tmp, "trusted.p12")                      # what this Java trusts from the start
         ports = [f"-Dport.{name}={port}" for name, port in servers.items() if isinstance(port, int)]
         libs = os.path.join(tmp, "androidlib-android", "jniLibs")
