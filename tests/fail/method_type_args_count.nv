@@ -2,4 +2,5 @@
 class Box2 {
     fun <T : JsonCodable> read(text: String): Result<T, String> = Json.decodeText<T>(text)
 }
+
 fun main() { println(Box2().read<Int, String>("1")) }
