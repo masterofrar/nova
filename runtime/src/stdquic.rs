@@ -389,7 +389,14 @@ impl TlsClient {
     /// The level at which the server's next message has to come.
     fn level(&self) -> Level { if self.order.is_over() { Level::App } else if self.suite.is_some() { Level::Handshake } else { Level::Initial } }
 
+    /// Takes handshake data. After an error it takes nothing any more.
     fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
+        let r = self.take(level, data);
+        if r.is_err() { self.order.fail(); }
+        r
+    }
+
+    fn take(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
         let mut out = Vec::new();
         self.bufs[level as usize].0.extend_from_slice(data);
         while level == self.level() {
@@ -541,14 +548,22 @@ impl TlsClient {
 struct TlsServer {
     id: std::sync::Arc<ServerIdentity>, alpn: Vec<String>, params: Params, transcript: Vec<u8>, suite: Option<Suite>,
     c_hs: Vec<u8>, c_ap_pending: Option<Vec<u8>>, peer_params: Option<Params>, alpn_chosen: Option<String>, done: bool, bufs: [MsgBuf; 3],
-    master: Vec<u8>, psk: bool, early: bool,
+    master: Vec<u8>, psk: bool, early: bool, failed: bool,
 }
 
 impl TlsServer {
     /// The level at which the client's next message has to come. (After its Finished none may.)
     fn level(&self) -> Level { if self.done { Level::App } else if self.suite.is_some() { Level::Handshake } else { Level::Initial } }
 
+    /// Takes handshake data. After an error it takes nothing any more.
     fn feed(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
+        if self.failed { return Err("the TLS handshake has failed already".into()); }
+        let r = self.take(level, data);
+        self.failed = r.is_err();
+        r
+    }
+
+    fn take(&mut self, level: Level, data: &[u8]) -> R<Vec<TlsEvent>> {
         let mut out = Vec::new();
         self.bufs[level as usize].0.extend_from_slice(data);
         while level == self.level() {
@@ -922,7 +937,7 @@ pub struct Conn {
     peer: Params, ours: Params, max_send_data: u64, sent_data: u64, max_recv_data: u64, recv_data: u64, read_data: u64, send_md: bool,
     cwnd: usize, in_flight: usize, ssthresh: usize, recovery_start: Option<Instant>,
     rtt: Duration, srtt: Duration, rttvar: Duration, min_rtt: Duration, has_rtt: bool, pto_count: u32,
-    last_rx: Instant, closing_until: Option<Instant>, close_frame: Option<Vec<u8>>, close_sent: bool, pub error: Option<String>,
+    last_rx: Instant, closing_until: Option<Instant>, close_frame: Option<Vec<u8>>, close_sent: bool, rx_closing: u32, pub error: Option<String>,
     rx_bytes: usize, tx_bytes: usize, validated: bool, pub new_streams: VecDeque<u64>, key_phase: bool, next_rx: Option<PKeys>,
     pub alpn: Option<String>, path_response: Option<Vec<u8>>, rr: u64,
     our_cids: Vec<Vec<u8>>, cids_to_route: Vec<Vec<u8>>, cids_issued: bool, path_challenge: Option<[u8; 8]>,
@@ -943,7 +958,7 @@ impl Conn {
             cwnd: 10 * MAX_DATAGRAM, in_flight: 0, ssthresh: usize::MAX, recovery_start: None,
             rtt: Duration::from_millis(333), srtt: Duration::from_millis(333), rttvar: Duration::from_millis(166),
             min_rtt: Duration::MAX, has_rtt: false, pto_count: 0, last_rx: now(), closing_until: None, close_frame: None,
-            close_sent: false, error: None, rx_bytes: 0, tx_bytes: 0, validated: !server, new_streams: VecDeque::new(),
+            close_sent: false, rx_closing: 0, error: None, rx_bytes: 0, tx_bytes: 0, validated: !server, new_streams: VecDeque::new(),
             key_phase: false, next_rx: None, alpn: None, path_response: None, rr: 0,
             our_cids: vec![], cids_to_route: vec![], cids_issued: false, path_challenge: None, path_wait: None, newest: false,
             cid_frames: vec![], cid_pending: vec![],
@@ -1001,7 +1016,7 @@ impl Conn {
         if retry.is_some() { ours.retry_scid = Some(scid.clone()); }
         let tls = TlsServer { id, alpn, params: ours.clone(), transcript: vec![], suite: None, c_hs: vec![], c_ap_pending: None,
                               peer_params: None, alpn_chosen: None, done: false, bufs: Default::default(),
-                              master: vec![], psk: false, early: false };
+                              master: vec![], psk: false, early: false, failed: false };
         let mut c = Conn::base(true, peer_scid.to_vec(), scid, Tls::Server(Box::new(tls)), ours);
         c.odcid = dcid.to_vec();
         c.got_peer_cid = true;
@@ -1046,17 +1061,23 @@ impl Conn {
     fn recv_inner(&mut self, dgram: &[u8]) {
         if self.state == State::Closed { return; }
         self.rx_bytes += dgram.len();
+        if self.state == State::Closing {
+            // our close may have got lost: say it again, less and less often (RFC 9000, 10.2.1)
+            self.rx_closing += 1;
+            if self.rx_closing.is_power_of_two() { self.close_sent = false; }
+        }
         let mut p = 0;
         while p < dgram.len() {
             match self.recv_packet(&dgram[p..]) {
                 Ok(n) => p += n.max(1),
-                Err(e) => { if self.error.is_none() && e.starts_with('!') { self.fail(0x0a, &e[1..]); } break; }
+                Err(e) => { if let Some(why) = e.strip_prefix('!') { self.fail(0x0a, why); } break; }
             }
             if self.state == State::Closed { return; }
         }
     }
 
-    /// One packet; returns its length. An error starting with '!' closes the connection.
+    /// One packet; returns its length. An error starting with '!' closes the connection. Once it's
+    /// closing, a packet can only say that the peer closes too: nothing else in it counts.
     fn recv_packet(&mut self, pkt: &[u8]) -> R<usize> {
         let first = pkt[0];
         let (level, pn_off, end, long);
@@ -1071,7 +1092,9 @@ impl Conn {
             let scid = r.bytes(sl)?.to_vec();
             if dl > 20 || sl > 20 { return Ok(pkt.len()); }
             if dcid != self.scid && !(self.server && dcid == self.odcid) { return Ok(pkt.len()); }
+            let closing = self.state == State::Closing;
             if version == 0 {
+                if closing { return Ok(pkt.len()); }
                 // Version Negotiation: only believed before the server has answered at all
                 let mut vs = Rd::new(&pkt[r.p..]);
                 let mut has_v1 = false;
@@ -1085,7 +1108,7 @@ impl Conn {
             let ty = (first >> 4) & 3;
             if ty == 3 {
                 // Retry (client only, once, before any server Initial)
-                if self.server || self.retried || self.got_peer_cid || pkt.len() < r.p + 16 { return Ok(pkt.len()); }
+                if closing || self.server || self.retried || self.got_peer_cid || pkt.len() < r.p + 16 { return Ok(pkt.len()); }
                 let tag = &pkt[pkt.len() - 16..];
                 if !ct_eq(&retry_tag(&self.dcid, &pkt[..pkt.len() - 16]), tag) { return Ok(pkt.len()); }
                 self.retried = true;
@@ -1108,7 +1131,7 @@ impl Conn {
             pn_off = r.p;
             end = pn_off.checked_add(len).filter(|&e| e <= pkt.len()).ok_or_else(trunc)?;
             long = true;
-            if level == Level::Initial && !self.server && !self.got_peer_cid {
+            if level == Level::Initial && !self.server && !self.got_peer_cid && !closing {
                 self.dcid = scid;
                 self.got_peer_cid = true;
             }
@@ -1156,6 +1179,10 @@ impl Conn {
         } else {
             match keys.open(pn, &header, body) { Some(p) => p, None => { if std::env::var("QDEBUG").is_ok() { eprintln!("{} drop {:?} pn {}", self.server, level, pn); } return Ok(end) } }
         };
+        if self.state == State::Closing {
+            if says_closed(&plain).unwrap_or(false) { self.state = State::Closed; }
+            return Ok(end);
+        }
         if header[0] & if long { 0x0c } else { 0x18 } != 0 { return Err("!a QUIC packet had reserved bits set".into()); }
         self.last_rx = now();
         if self.server && level == Level::Handshake && !self.validated {
@@ -1325,6 +1352,7 @@ impl Conn {
                     }
                 }
                 TlsEvent::Done => {
+                    if self.state != State::Handshake { return Err("!the TLS handshake ended twice".into()); }
                     self.state = State::Open;
                     match &self.tls {
                         Tls::Client(c) => {
@@ -1960,6 +1988,26 @@ impl Conn {
     pub fn mark_open(&mut self) { self.state = State::Open; self.confirmed = true; self.peer.max_bidi = 100; self.peer_bidi = 100; self.max_send_data = 1 << 20; }
 }
 
+/// Does a packet close the connection? (A close comes alone, or after padding, a PING or an ACK.)
+fn says_closed(b: &[u8]) -> R<bool> {
+    let mut r = Rd::new(b);
+    while r.left() > 0 {
+        match r.var()? {
+            0x00 | 0x01 => {}
+            ty @ (0x02 | 0x03) => {
+                r.var()?;
+                r.var()?;
+                let more = r.var()?;
+                r.var()?;
+                for _ in 0..more { r.var()?; r.var()?; }
+                if ty == 0x03 { for _ in 0..3 { r.var()?; } }
+            }
+            ty => return Ok(matches!(ty, 0x1c | 0x1d)),
+        }
+    }
+    Ok(false)
+}
+
 fn ack_frame(rx: &Ranges, largest: u64, _exp: u64) -> Vec<u8> {
     let mut f = Vec::new();
     let ranges: Vec<&(u64, u64)> = rx.0.iter().rev().take(32).collect();
@@ -2226,20 +2274,25 @@ mod tests {
 
     use crate::stdtls13::fake;
 
+    const PSK: [u8; 32] = [7; 32];
+
+    /// Leaves a ticket for connections with these options. -> their cache key
+    fn ticket_for(opts: &ClientOptions) -> String {
+        let key = format!("order:{}", u64::from_be_bytes(random_bytes(8).try_into().unwrap()));
+        tickets().lock().unwrap().entry((key.clone(), opts.trust_key())).or_default().push(Resume {
+            ticket: vec![1; 40], psk: PSK.to_vec(), suite: Suite::Aes128, issued: Instant::now(), lifetime: 3600, age_add: 0,
+            alpn: "h3".into(), early: false, params: Params::ours(b"12345678") });
+        key
+    }
+
     /// Runs a client against a server that sends `flight` (`ticket`: it accepts the client's). Does
     /// the client take the server for proven?
     fn handshake_with(flight: &str, opts: &ClientOptions, verify: crate::stdtls13::Verifier, ticket: bool) -> R<bool> {
         let opts = ClientOptions { alpn: vec!["h3".into()], ..opts.clone() };
-        let key = ticket.then(|| format!("order:{}", u64::from_be_bytes(random_bytes(8).try_into().unwrap())));
-        let psk = [7u8; 32];
-        if let Some(k) = &key {
-            tickets().lock().unwrap().entry((k.clone(), opts.trust_key())).or_default().push(Resume {
-                ticket: vec![1; 40], psk: psk.to_vec(), suite: Suite::Aes128, issued: Instant::now(), lifetime: 3600, age_add: 0,
-                alpn: "h3".into(), early: false, params: Params::ours(b"12345678") });
-        }
+        let key = ticket.then(|| ticket_for(&opts));
         let (mut c, ch, _) = TlsClient::new("localhost", opts, verify, Params::ours(b"abcdefgh").encode(), key);
         assert_eq!(c.resume.is_some(), ticket);
-        let early = ticket.then(|| Suite::Aes128.extract(&[], &psk));
+        let early = ticket.then(|| Suite::Aes128.extract(&[], &PSK));
         let (mut s, hello) = fake::Server::new(&ch, early.as_deref(), &Params::ours(b"12345678").encode());
         c.feed(Level::Initial, &hello)?;
         let mut done = false;
@@ -2346,5 +2399,142 @@ mod tests {
         let (_, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
         s.in_early = true;
         assert!(s.frames(Level::App, &[0x06, 0, 1, 20]).is_err());
+    }
+
+    // ------------------------------------------------ the same through whole packets
+
+    /// What became of a client: did it open, what stream data did it take, its first and its last
+    /// error, and what the server was told.
+    #[derive(Debug)]
+    struct Fate { opened: bool, data: Vec<u8>, first: Option<String>, last: Option<String>, told: Option<String>, told_again: bool }
+
+    /// Sends a client the ServerHello, `flight` and then stream data in real packets: `together` in
+    /// one datagram, or each message in one of its own. "initial extensions" goes out at the Initial
+    /// level; "hello" is the ServerHello again.
+    fn in_packets(flight: &str, ticket: bool, together: bool, close_first: bool) -> Fate {
+        let opts = ClientOptions { alpn: vec!["h3".into()], ..Default::default() };
+        let mut c = Conn::client("localhost", opts.clone(), fake::accept, ticket.then(|| ticket_for(&opts)));
+        let ch = c.queued_crypto(0);
+        let (dcid, scid, _) = route(&c.poll_send().unwrap()).unwrap();
+        // a server's connection for its packets, with the fake one's TLS
+        let mut s = Conn::server(&dcid, &scid.unwrap(), std::sync::Arc::new(fake::identity()), vec!["h3".into()], None);
+        s.validated = true;
+        let params = match &s.tls { Tls::Server(t) => t.params.encode(), _ => unreachable!() };
+        let early = ticket.then(|| Suite::Aes128.extract(&[], &PSK));
+        let (mut tls, hello) = fake::Server::new(&ch, early.as_deref(), &params);
+        let (s_hs, c_hs) = tls.handshake_secrets();
+        s.spaces[1].tx = Some(PKeys::new(Suite::Aes128, &s_hs));
+        s.spaces[1].rx = Some(PKeys::new(Suite::Aes128, &c_hs));
+        if close_first { c.close(0x100, "", true); }
+
+        let mut fate = Fate { opened: false, data: vec![], first: None, last: None, told: None, told_again: false };
+        let mut deliver = |c: &mut Conn, d: &[u8]| {
+            c.recv(d);
+            fate.opened |= c.is_open();
+            if fate.first.is_none() { fate.first = c.error.clone(); }
+            for id in [3, 7] { fate.data.extend(c.read(id).0); }
+        };
+        let flush = |s: &mut Conn| std::iter::from_fn(|| s.poll_send()).collect::<Vec<_>>().concat();
+        s.spaces[0].crypto_tx.write(&hello);
+        let mut all = Vec::new();
+        for what in flight.split(", ") {
+            if !together { let d = flush(&mut s); deliver(&mut c, &d); }
+            match what {
+                "hello" => s.spaces[0].crypto_tx.write(&hello),
+                _ => match what.strip_prefix("initial ") {
+                    Some(what) => s.spaces[0].crypto_tx.write(&tls.message(what)),
+                    None => s.spaces[1].crypto_tx.write(&tls.message(what)),
+                },
+            }
+        }
+        all.extend(flush(&mut s));
+        s.spaces[2].tx = Some(PKeys::new(Suite::Aes128, &tls.data_secret()));
+        let stream = |s: &mut Conn, id: u8| s.build(Level::App, [&[0x0b, id, 6][..], b"secret"].concat(), vec![], true, usize::MAX, false).unwrap().0;
+        if together { all.extend(stream(&mut s, 3)); }
+        deliver(&mut c, &all);
+        let d = stream(&mut s, 7);
+        deliver(&mut c, &d);
+        fate.last = c.error.clone();
+        if c.state == State::Closing {
+            // the first close gets lost; what the server goes on sending makes the client repeat it
+            let first = c.poll_send();
+            let d = stream(&mut s, 11);
+            let again = (0..8).find_map(|_| { c.recv(&d); c.poll_send() });          // (it does so less and less often)
+            fate.told_again = first.is_some() && again.is_some();
+            if let Some(d) = again { s.recv(&d); }
+            fate.told = s.error.clone();
+        }
+        fate
+    }
+
+    /// Each flight, and each again with one of its messages not counted by the server.
+    fn variants(flight: &str) -> Vec<String> {
+        let parts: Vec<&str> = flight.split(", ").collect();
+        let but = |i: usize| parts.iter().enumerate().map(|(k, p)| if k == i { format!("({p})") } else { p.to_string() }).collect::<Vec<_>>().join(", ");
+        std::iter::once(flight.to_string()).chain((0..parts.len()).map(but)).collect()
+    }
+
+    #[test]
+    fn an_error_in_the_handshake_ends_the_connection() {
+        for together in [true, false] {
+            for (flight, ticket) in [(GOOD, false), ("extensions, finished", true)] {
+                let f = in_packets(flight, ticket, together, false);
+                assert!(f.opened && !f.data.is_empty() && f.last.is_none(), "{flight}: {f:?}");
+            }
+        }
+        let bad = fake::BAD.iter().map(|(flight, _)| (*flight, false)).chain([
+            ("hello, extensions, certificate, signature, finished", false),
+            ("initial extensions, certificate, signature, finished", false),
+            ("initial (extensions), extensions, certificate, signature, finished", false),
+            ("extensions, certificate, signature, finished", true),
+            ("extensions, certificate, finished", true),
+            ("extensions, signature, finished", true),
+        ]);
+        let mut wrong = Vec::new();
+        for (flight, ticket) in bad {
+            for flight in if flight.contains("initial") || flight.contains("hello") { vec![flight.to_string()] } else { variants(flight) } {
+                for together in [true, false] {
+                    let f = in_packets(&flight, ticket, together, false);
+                    let right = !f.opened && f.data.is_empty() && f.first.is_some() && f.first == f.last && f.told.is_some() && f.told_again;
+                    if !right { wrong.push(format!("{flight} (ticket: {ticket}, together: {together}): {f:?}")); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} went wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_closed_client_stays_closed() {
+        for together in [true, false] {
+            let f = in_packets(GOOD, false, together, true);
+            assert!(!f.opened && f.data.is_empty() && f.last.is_none(), "{f:?}");
+        }
+        // while it's closing, the other side's close is all that counts
+        let (mut c, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        pump(&mut c, &mut s, |_| false, |c, s| c.is_open() && s.is_open() && c.confirmed);
+        c.close(0x100, "", true);
+        s.close(0x100, "", true);
+        c.recv(&s.poll_send().unwrap());
+        assert!(c.is_closed() && c.error.is_none());
+    }
+
+    #[test]
+    fn a_wrong_finished_ends_the_server_too() {
+        let (mut c, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        while !c.is_open() { while let Some(d) = s.poll_send() { c.recv(&d); } }
+        let right = c.queued_crypto(1);
+        let mut wrong = right.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let mut send = |c: &mut Conn, off: usize, m: &[u8]| {
+            let frame = [&[0x06, off as u8, m.len() as u8][..], m].concat();
+            let d = c.build(Level::Handshake, frame, vec![], true, usize::MAX, false).unwrap().0;
+            s.recv(&d);
+            (s.is_open(), s.error.clone())
+        };
+        let (open, error) = send(&mut c, 0, &wrong);
+        assert!(!open && error.as_ref().unwrap().contains("Finished"), "{error:?}");
+        assert_eq!(send(&mut c, wrong.len(), &right), (false, error));
+        c.recv(&s.poll_send().unwrap());
+        assert!(c.is_closed());
     }
 }

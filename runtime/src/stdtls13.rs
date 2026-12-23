@@ -157,40 +157,47 @@ pub(crate) mod order {
     impl Order {
         pub(crate) fn new() -> Order { Order { step: Step::Hello, retry: None, chain: Vec::new() } }
 
+        /// After any error nothing more is taken from this server.
+        pub(crate) fn fail(&mut self) { self.step = Step::Failed; }
+
+        /// The step whose turn it is. It's `Failed` until the message has passed and sets the next one.
+        fn take(&mut self) -> Step { std::mem::replace(&mut self.step, Step::Failed) }
+
         /// Has the server's flight ended, with everything in it right?
         pub(crate) fn is_over(&self) -> bool { matches!(self.step, Step::Over) }
 
         /// A HelloRetryRequest: at most one, and it has to change something.
         pub(crate) fn retry(&mut self, suite: Suite, offered: u16, group: u16) -> Result<(), String> {
-            if !matches!(self.step, Step::Hello) { return Err(wrong("HelloRetryRequest")); }
+            let Step::Hello = self.take() else { return Err(wrong("HelloRetryRequest")) };
             if self.retry.is_some() { return Err("the server asked twice to retry the TLS handshake".into()); }
             if group == offered { return Err("the server asked to retry the TLS handshake with the same key exchange".into()); }
             self.retry = Some(suite);
+            self.step = Step::Hello;
             Ok(())
         }
 
         /// The ServerHello; `ticket`: it accepts the ticket that the client offered.
         pub(crate) fn hello(&mut self, suite: Suite, ticket: bool) -> Result<(), String> {
-            if !matches!(self.step, Step::Hello) { return Err(wrong("ServerHello")); }
+            let Step::Hello = self.take() else { return Err(wrong("ServerHello")) };
             if self.retry.is_some_and(|s| s != suite) { return Err("the server changed the TLS cipher suite after a retry".into()); }
             self.step = Step::Extensions { ticket };
             Ok(())
         }
 
         pub(crate) fn extensions(&mut self) -> Result<(), String> {
-            let Step::Extensions { ticket } = self.step else { return Err(wrong("EncryptedExtensions")) };
+            let Step::Extensions { ticket } = self.take() else { return Err(wrong("EncryptedExtensions")) };
             self.step = if ticket { Step::Finished(Proven(())) } else { Step::Certificate { request: true } };
             Ok(())
         }
 
         pub(crate) fn certificate_request(&mut self) -> Result<(), String> {
-            if !matches!(self.step, Step::Certificate { request: true }) { return Err(wrong("CertificateRequest")); }
+            let Step::Certificate { request: true } = self.take() else { return Err(wrong("CertificateRequest")) };
             self.step = Step::Certificate { request: false };
             Ok(())
         }
 
         pub(crate) fn certificate(&mut self, body: &[u8]) -> Result<(), String> {
-            if !matches!(self.step, Step::Certificate { .. }) { return Err(wrong("Certificate")); }
+            let Step::Certificate { .. } = self.take() else { return Err(wrong("Certificate")) };
             let ctx = *body.first().ok_or_else(short)? as usize;
             let mut p = 1 + ctx;
             let end = p + 3 + u24be(body, p)?;
@@ -209,8 +216,7 @@ pub(crate) mod order {
         /// CertificateVerify: the server has the certificate's key, and the certificate is good for
         /// this server (`opts.insecure` leaves out only the second).
         pub(crate) fn signature(&mut self, body: &[u8], suite: Suite, transcript: &[u8], check: Check) -> Result<(), String> {
-            if !matches!(self.step, Step::Signature) { return Err(wrong("CertificateVerify")); }
-            self.step = Step::Failed;                                 // unless all of this goes well
+            let Step::Signature = self.take() else { return Err(wrong("CertificateVerify")) };
             let scheme = u16be(body, 0)? as u16;
             let sig = body.get(4..4 + u16be(body, 2)?).ok_or_else(short)?;
             let mut content = vec![0x20u8; 64];
@@ -224,7 +230,7 @@ pub(crate) mod order {
 
         /// Finished: both sides saw the same messages.
         pub(crate) fn finished(&mut self, body: &[u8], suite: Suite, secret: &[u8], transcript: &[u8]) -> Result<(), String> {
-            let Step::Finished(Proven(())) = std::mem::replace(&mut self.step, Step::Failed) else { return Err(wrong("Finished")) };
+            let Step::Finished(Proven(())) = self.take() else { return Err(wrong("Finished")) };
             let key = suite.expand_label(secret, "finished", b"", suite.hash_len());
             let want = suite.hmac(&key, &suite.hash(transcript));
             if !crate::stdcrypto::ct_eq(&want, body) { return Err("the server's TLS Finished message is wrong".into()); }
@@ -647,7 +653,7 @@ pub(crate) mod fake {
     pub(crate) fn refuse(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Err("the check refused it".into()) }
     pub(crate) fn accept(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
 
-    pub(crate) struct Server { id: ServerIdentity, transcript: Vec<u8>, s_hs: Vec<u8>, params: Vec<u8> }
+    pub(crate) struct Server { id: ServerIdentity, transcript: Vec<u8>, hs_secret: Vec<u8>, s_hs: Vec<u8>, params: Vec<u8> }
 
     const SUITE: Suite = Suite::Aes128;
 
@@ -673,12 +679,14 @@ pub(crate) mod fake {
             let hs_secret = SUITE.extract(&SUITE.derive(&early, "derived", b""), &share.shared(&key_share(ch)).unwrap());
             let transcript = [ch, &sh].concat();
             let s_hs = SUITE.derive(&hs_secret, "s hs traffic", &transcript);
-            (Server { id: identity(), transcript, s_hs, params: params.to_vec() }, sh)
+            (Server { id: identity(), transcript, hs_secret, s_hs, params: params.to_vec() }, sh)
         }
 
         /// One message of the flight: extensions, request, certificate, signature, wrong signature,
-        /// finished, short finished, long finished.
+        /// finished, short finished, long finished. One in brackets, "(certificate)", is sent but
+        /// not counted: the server goes on as if the client had never seen it.
         pub(crate) fn message(&mut self, what: &str) -> Vec<u8> {
+            let (what, counted) = (what.trim_matches(['(', ')']), !what.starts_with('('));
             let finished = || {
                 let key = SUITE.expand_label(&self.s_hs, "finished", b"", 32);
                 SUITE.hmac(&key, &SUITE.hash(&self.transcript))
@@ -718,8 +726,18 @@ pub(crate) mod fake {
                 "long finished" => handshake(20, &[finished(), vec![0]].concat()),
                 _ => panic!("what is {what}?"),
             };
-            self.transcript.extend_from_slice(&m);
+            if counted { self.transcript.extend_from_slice(&m); }
             m
+        }
+
+        /// For its packets in QUIC, before and after its Finished: its own handshake secret, the
+        /// client's (once the ServerHello is all there is), and its secret for data.
+        pub(crate) fn handshake_secrets(&self) -> (Vec<u8>, Vec<u8>) {
+            (self.s_hs.clone(), SUITE.derive(&self.hs_secret, "c hs traffic", &self.transcript))
+        }
+        pub(crate) fn data_secret(&self) -> Vec<u8> {
+            let master = SUITE.extract(&SUITE.derive(&self.hs_secret, "derived", b""), &[0; 32]);
+            SUITE.derive(&master, "s ap traffic", &self.transcript)
         }
 
         /// The keys its flight goes out with, in TLS over TCP.
