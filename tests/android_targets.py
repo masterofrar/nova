@@ -216,7 +216,8 @@ def test_find_adb(tmp):
         pass
     os.chmod(adb, os.stat(adb).st_mode | stat.S_IXUSR)
     with environ(PATH=empty, HOME=empty, USERPROFILE=empty, LOCALAPPDATA=None, ANDROID_HOME=os.path.join(tmp, "sdk")):
-        assert T.find_adb() == adb
+        found = T.find_adb()
+        assert found and os.path.normcase(found) == os.path.normcase(adb), found      # Windows finds adb.EXE
         os.environ["ANDROID_HOME"] = empty
         assert T.find_adb() is None
 
