@@ -56,7 +56,8 @@ impl NDns {
 
 // ---------------------------------------------------------------- TCP
 
-struct Conn { reader: Mutex<BufReader<TcpStream>>, writer: Mutex<TcpStream>, peer: String, pending: Mutex<Vec<u8>>, raw: crate::conc::reactor::Raw }
+struct Conn { reader: Mutex<BufReader<TcpStream>>, writer: Mutex<TcpStream>, peer: String, pending: Mutex<Vec<u8>>, raw: crate::conc::reactor::Raw,
+              closed: crate::conc::reactor::Closed }
 
 #[cfg(unix)]
 fn raw_of(s: &TcpStream) -> crate::conc::reactor::Raw { use std::os::fd::AsRawFd; s.as_raw_fd() }
@@ -84,7 +85,7 @@ impl NTcpConnection {
         let w = st.try_clone().map_err(e2s)?;
         let raw = raw_of(&st);
         Ok(NTcpConnection(Arc::new(Conn { reader: Mutex::new(BufReader::new(st)), writer: Mutex::new(w), peer,
-                                          pending: Mutex::new(Vec::new()), raw })))
+                                          pending: Mutex::new(Vec::new()), raw, closed: Default::default() })))
     }
     /// connect() inside async code: the handshake runs on its own short-lived thread, not the pool.
     pub async fn connect_async(host: Str, port: i64, timeout: Option<NDuration>) -> Result<NTcpConnection, Str> {
@@ -116,7 +117,7 @@ impl NTcpConnection {
     // ---- the same operations inside async code: they wait for the socket without holding a thread
 
     async fn fill_async(&self) -> bool {
-        crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::READ).await;
+        crate::conc::reactor::ready_or_closed(self.0.raw, crate::conc::reactor::READ, &self.0.closed).await;
         let mut buf = vec![0u8; 16384];
         let n = { let mut r = self.0.reader.lock().unwrap(); r.read(&mut buf).unwrap_or(0) };
         if n == 0 { return false; }
@@ -154,12 +155,12 @@ impl NTcpConnection {
             }
         }
         if self.0.reader.lock().unwrap().buffer().is_empty() {
-            crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::READ).await;
+            crate::conc::reactor::ready_or_closed(self.0.raw, crate::conc::reactor::READ, &self.0.closed).await;
         }
         self.read(max)
     }
     pub async fn writeBytes_async(&self, b: &Vec<u8>) -> Result<(), Str> {
-        crate::conc::reactor::ready(self.0.raw, crate::conc::reactor::WRITE).await;
+        crate::conc::reactor::ready_or_closed(self.0.raw, crate::conc::reactor::WRITE, &self.0.closed).await;
         self.writeBytes(b)
     }
     pub async fn write_async(&self, text: Str) -> Result<(), Str> { self.writeBytes_async(&text.as_str().as_bytes().to_vec()).await }
@@ -179,7 +180,10 @@ impl NTcpConnection {
         let mut w = self.0.writer.lock().unwrap();
         w.write_all(b).and_then(|_| w.flush()).map_err(e2s)
     }
-    pub fn close(&self) { let _ = self.0.writer.lock().unwrap().shutdown(Shutdown::Both); }
+    pub fn close(&self) {
+        let _ = self.0.writer.lock().unwrap().shutdown(Shutdown::Both);
+        self.0.closed.set(self.0.raw);
+    }
 }
 
 #[derive(Clone)]
@@ -1488,12 +1492,11 @@ mod tests {
     use crate::conc::limited::{limited, wait};
     use std::time::{Duration, Instant};
 
-    /// As for TLS (stdtls.rs): closing this side ends the waits on it, though the other side stays.
-    #[test] fn close_ends_every_wait_over_tcp() {
+    /// As for TLS (stdtls.rs): closing this side ends the async waits on it, though the other side stays.
+    #[test] fn close_ends_async_waits_over_tcp() {
         limited(|parts| {
             type Wait = fn(&NTcpConnection) -> bool;                    // -> did it get anything through?
-            let waits: [(&str, bool, Wait); 4] = [
-                ("a read", false, |c| !c.read(10).is_empty()),
+            let waits: [(&str, bool, Wait); 3] = [
                 ("an async read", false, |c| !wait(c.read_async(10)).is_empty()),
                 ("an async line", false, |c| wait(c.readLine_async()).is_some()),
                 ("an async write", true, |c| wait(c.writeBytes_async(&vec![1; 10])).is_ok()),

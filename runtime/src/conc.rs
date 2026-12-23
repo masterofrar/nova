@@ -346,31 +346,55 @@ pub mod reactor {
     }
     pub use sys::Raw;
 
-    /// Block this thread until the socket is ready (READ or WRITE) or the timeout passes.
-    /// Returns false on timeout.
-    pub fn wait_ready(fd: Raw, ev: i16, timeout: Option<std::time::Duration>) -> bool {
+    /// Whether this side has closed a socket. Those who wait for the socket have to be told: Unix's
+    /// `poll` notices a `shutdown`, but Windows' WSAPoll says nothing of it, neither to a call that
+    /// waits already nor to a new one, though reading and writing would both return at once.
+    #[derive(Default)]
+    pub struct Closed(AtomicBool);
+    impl Closed {
+        pub fn is_set(&self) -> bool { self.0.load(Ordering::SeqCst) }
+        /// Ends every wait on the socket. Call it after `shutdown`, so that whoever wakes finds it closed.
+        pub fn set(&self, fd: Raw) {
+            self.0.store(true, Ordering::SeqCst);
+            let Some(r) = REACTOR.get() else { return };
+            let mut regs = lock(&r.regs);
+            let (mine, others): (Vec<Reg>, Vec<Reg>) = std::mem::take(&mut *regs).into_iter().partition(|reg| reg.0 == fd);
+            *regs = others;
+            drop(regs);
+            for reg in mine { reg.3.store(true, Ordering::SeqCst); reg.2.wake(); }
+        }
+    }
+
+    /// How long a thread waits before it looks around: for a cancelled task, and on Windows also
+    /// whether the socket was closed, which nothing else would tell it.
+    const LOOK_AROUND: i32 = if cfg!(windows) { 100 } else { 1000 };
+
+    /// Block this thread until the socket is ready (READ or WRITE), or closed by this side, or the
+    /// timeout passes. Returns false on timeout.
+    pub fn wait_ready(fd: Raw, ev: i16, timeout: Option<std::time::Duration>, closed: &Closed) -> bool {
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         loop {
             let ms = match deadline {
-                None => 1000,
+                None => LOOK_AROUND,
                 Some(d) => {
                     let left = d.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() { return false; }
-                    left.as_millis().min(1000).max(1) as i32
+                    left.as_millis().min(LOOK_AROUND as u128).max(1) as i32
                 }
             };
             let mut fds = [sys::new(fd, ev)];
             super::blocking(|| sys::wait(&mut fds, ms));
-            if sys::fired(&fds[0]) { return true; }
+            if sys::fired(&fds[0]) || closed.is_set() { return true; }
             super::check_cancelled();
         }
     }
 
-    struct Reactor { regs: Mutex<Vec<(Raw, i16, Waker, Arc<AtomicBool>)>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }
+    type Reg = (Raw, i16, Waker, Arc<AtomicBool>);
+    static REACTOR: std::sync::OnceLock<Reactor> = std::sync::OnceLock::new();
+    struct Reactor { regs: Mutex<Vec<Reg>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }
 
     fn reactor() -> &'static Reactor {
-        static R: std::sync::OnceLock<Reactor> = std::sync::OnceLock::new();
-        R.get_or_init(|| {
+        REACTOR.get_or_init(|| {
             let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("can't start the I/O reactor");
             let addr = rx.local_addr().expect("reactor address");
             let _ = rx.set_nonblocking(true);
@@ -403,9 +427,11 @@ pub mod reactor {
     }
 
     /// Resolves when the socket can be read (READ) or written (WRITE) without blocking.
-    pub struct Ready { fd: Raw, ev: i16, fired: Option<Arc<AtomicBool>> }
-    pub fn ready(fd: Raw, ev: i16) -> Ready { Ready { fd, ev, fired: None } }
-    impl Future for Ready {
+    pub struct Ready<'a> { fd: Raw, ev: i16, fired: Option<Arc<AtomicBool>>, closed: Option<&'a Closed> }
+    pub fn ready(fd: Raw, ev: i16) -> Ready<'static> { Ready { fd, ev, fired: None, closed: None } }
+    /// The same for a socket that this side can close meanwhile, which ends the wait too.
+    pub fn ready_or_closed(fd: Raw, ev: i16, closed: &Closed) -> Ready<'_> { Ready { fd, ev, fired: None, closed: Some(closed) } }
+    impl Future for Ready<'_> {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             check_cancelled();
@@ -415,6 +441,8 @@ pub mod reactor {
             lock(&r.regs).push((self.fd, self.ev, cx.waker().clone(), flag.clone()));
             let _ = r.wake.send_to(&[1], r.wake_to);
             self.fired = Some(flag);
+            // closed before that was on the list: `set` has missed it
+            if self.closed.is_some_and(|c| c.is_set()) { return Poll::Ready(()); }
             Poll::Pending
         }
     }

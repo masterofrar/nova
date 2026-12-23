@@ -178,6 +178,7 @@ fn timed_out() -> std::io::Error { std::io::Error::new(std::io::ErrorKind::Timed
 pub struct TlsStream {
     engine: Mutex<Box<dyn Engine>>,
     turns: Turns,
+    closed: reactor::Closed,
     sock: TcpStream,
     raw: Raw,
     timeout: Mutex<Option<Duration>>,
@@ -197,7 +198,7 @@ impl TlsStream {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let alpn = engine.alpn();
-        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::default(), sock, timeout: Mutex::new(None), peer, alpn })
+        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::default(), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn })
     }
 
     /// Run the client handshake on a connected socket. `host` is checked against the certificate.
@@ -247,14 +248,32 @@ impl TlsStream {
     /// Runs a step until it's done; each wait for the socket may take as long as `timeout` says.
     fn drive<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
-            let r = { let mut e = self.engine.lock().unwrap(); step(&mut **e) };
-            let ev = match r.map_err(io_err)? {
-                Io::Done(v) => return Ok(v),
-                Io::WantRead => reactor::READ,
-                Io::WantWrite => reactor::WRITE,
-            };
-            if !reactor::wait_ready(self.raw, ev, timeout) {
-                return Err(timed_out());
+            match self.step(&mut step)? {
+                Ok(v) => return Ok(v),
+                Err(ev) => if !reactor::wait_ready(self.raw, ev, timeout, &self.closed) { return Err(timed_out()); },
+            }
+        }
+    }
+
+    /// One step: its result, or what the socket has to be ready for before the next one.
+    fn step<T>(&self, step: &mut impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<Result<T, i16>> {
+        let closed = self.closed.is_set();
+        let r = { let mut e = self.engine.lock().unwrap(); step(&mut **e) };
+        let ev = match r.map_err(io_err)? {
+            Io::Done(v) => return Ok(Ok(v)),
+            Io::WantRead => reactor::READ,
+            Io::WantWrite => reactor::WRITE,
+        };
+        if closed { return Err(io_err(CLOSED.into())); }                 // nothing will ever make it ready
+        Ok(Err(ev))
+    }
+
+    /// `drive` for async code: waiting for the socket gives the thread back.
+    async fn drive_async<T>(&self, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
+        loop {
+            match self.step(&mut step)? {
+                Ok(v) => return Ok(v),
+                Err(ev) => reactor::ready_or_closed(self.raw, ev, &self.closed).await,
             }
         }
     }
@@ -265,8 +284,7 @@ impl TlsStream {
     }
 
     /// Writes all of `buf`, after any write that another thread has begun, with the timeout that is
-    /// set now, whatever is set while it runs. If this stops part-way
-    /// (a timeout), nothing more can be written on the connection; reading goes on.
+    /// set now, whatever is set while it runs. If this stops part-way (a timeout), nothing more can be written on the connection; reading goes on.
     pub fn write_all_bytes(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
         let mut turn = self.turns.take(timeout)?;
@@ -286,38 +304,27 @@ impl TlsStream {
     }
 
     /// The same, for async code: waiting for the socket gives the thread back.
-    pub async fn read_async(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let r = { let mut e = self.engine.lock().unwrap(); e.read(buf) };
-            match r.map_err(io_err)? {
-                Io::Done(v) => return Ok(v),
-                Io::WantRead => reactor::ready(self.raw, reactor::READ).await,
-                Io::WantWrite => reactor::ready(self.raw, reactor::WRITE).await,
-            }
-        }
-    }
+    pub async fn read_async(&self, buf: &mut [u8]) -> std::io::Result<usize> { self.drive_async(|e| e.read(buf)).await }
 
     pub async fn write_async(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
         let mut turn = self.turns.take_async(timeout).await?;
         while !buf.is_empty() {
             turn.started = true;
-            let r = { let mut e = self.engine.lock().unwrap(); self.write_step(&mut **e, buf) };
-            match r.map_err(io_err)? {
-                Io::Done(n) => buf = &buf[n..],
-                Io::WantRead => reactor::ready(self.raw, reactor::READ).await,
-                Io::WantWrite => reactor::ready(self.raw, reactor::WRITE).await,
-            }
+            let n = self.drive_async(|e| self.write_step(e, buf)).await?;
+            buf = &buf[n..];
         }
         turn.done();
         Ok(())
     }
 
-    /// Closes the connection at once. A write that is still going on, or waits for its turn, fails.
+    /// Closes the connection at once. A write that is still going on, or waits for its turn, fails,
+    /// and a read ends.
     pub fn close(&self) {
         self.turns.change(|s| s.ended = Some(CLOSED));
         self.engine.lock().unwrap().close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        self.closed.set(self.raw);
     }
 }
 
