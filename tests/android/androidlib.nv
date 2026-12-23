@@ -1,0 +1,65 @@
+// The library that the Android tests call: from Java on this machine (jvm/NovaJvmTest.java) and
+// from an app on the emulator (app/).
+
+@export
+fun add(a: Int, b: Int): Int = a + b
+
+@export
+fun echo(s: String): String = s
+
+@export
+fun echoBytes(b: List<UInt8>): List<UInt8> = b
+
+@export
+fun maybe(s: String?): String? = s
+
+@export
+fun maybeBytes(b: List<UInt8>?): List<UInt8>? = b
+
+@export
+fun maybeInt(n: Int?): Int? = n
+
+@export
+fun maybeInt32(n: Int32?): Int32? = n
+
+@export
+fun maybeFloat(x: Float?): Float? = x
+
+@export
+fun maybeBool(b: Bool?): Bool? = b
+
+@export
+fun same(n: Int32, x: Float, yes: Bool): Bool = yes && n.toFloat() == x
+
+@export
+fun fail(msg: String): Result<Int, String> = Err(msg)
+
+@export
+fun crash(): Int {
+    val items = listOf(1, 2, 3)
+    var at = 0
+    while (at < 5) at += 1
+    return items[at]
+}
+
+@export
+fun tempDir(): String = Fs.tempDir()
+
+@export
+fun homeDir(): String? = Os.homeDir()
+
+/// n threads that each ask Java for the temp folder and then end.
+@export
+fun threads(n: Int): Int = (1..n).map { spawn { if (Fs.tempDir() != "") 1 else 0 } }.map { it.join() }.sum()
+
+@export
+fun say(text: String) = println(text)
+
+@export
+fun sayPart(text: String) = print(text)
+
+@export
+fun logError(text: String) = Log.error(text)
+
+@export
+fun localZone(): String = TimeZone.local().id

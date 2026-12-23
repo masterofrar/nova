@@ -11,6 +11,7 @@ from . import derive as D
 from . import consteval as CE
 from . import targets as TG
 from . import modules as MOD
+from . import androidgen
 
 
 @dataclass(eq=False)
@@ -98,6 +99,7 @@ class Checker:
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
         self.local_funs = 0
+        self.kotlin_exports = False      # a library for Android: @export functions are called from Kotlin, not C
 
     # ------------------------------------------------------------ errors
     def err(self, msg, loc, hint=None):
@@ -280,7 +282,10 @@ class Checker:
             self.collect_tests(decls, mode)
         elif getattr(self, "lib_mode", False):
             if not any(getattr(f, "is_export", False) for f in self.funs.values()):
-                self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
+                self.err(f"a library needs at least one `@export fun` for {'Kotlin' if self.kotlin_exports else 'C'} to call",
+                         self.prog.loc)
+            if self.kotlin_exports:
+                self.check_kotlin_exports()
         elif "main" not in self.funs and mode != "module":
             self.err("the program has no `fun main()`", self.prog.loc)
         elif "main" in self.funs and mode != "module":
@@ -301,6 +306,15 @@ class Checker:
         if self.errors:
             raise NovaErrors(self.errors)
         return self
+
+    def check_kotlin_exports(self):
+        """What can only be checked once every function's return type is known."""
+        androidgen.check_names(self)
+        for f in androidgen.exports(self):
+            ret = self.fun_ret(f, f.decl.loc)
+            if ret is not ERROR and not androidgen.ret_ok(ret):
+                self.err(f"a {ret} can't be returned to Kotlin; {androidgen.USE}, or a Result<T, String> of them "
+                         f"(for anything else, return JSON text)", f.decl.loc)
 
     def collect_tests(self, decls, mode):
         """`nova test` / `nova bench`: find the @Test (or @Bench) functions of the file."""
@@ -1572,10 +1586,14 @@ class Checker:
             if owner is not None or d.receiver is not None or d.type_params or "async" in mods or "unsafe" in mods:
                 self.err("@export functions must be top-level, not generic, async or unsafe", d.loc)
             for p in params:
-                if not (self.ffi_type_ok(p.ty) or p.ty is STRING):
+                if self.kotlin_exports:
+                    if p.ty is not ERROR and not androidgen.param_ok(p.ty):
+                        self.err(f"'{p.name}': a {p.ty} can't be passed from Kotlin; {androidgen.USE} "
+                                 f"(for anything else, pass JSON text)", d.loc)
+                elif not (self.ffi_type_ok(p.ty) or p.ty is STRING):
                     self.err(f"'{p.name}': a {p.ty} can't be passed from C; use Int, Int32, Float, Bool, String, "
                              f"Ptr<T> or a @repr(C) class", d.loc)
-            if ret is not None and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
+            if ret is not None and not self.kotlin_exports and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
                 self.err(f"an exported function can't return a {ret} to C", d.loc)
         tf = [a for n, a in (getattr(d, "annotations", None) or []) if n == "targetFeature"]
         f.target_features = []

@@ -45,6 +45,8 @@ pub use seq::*;
 pub mod template;
 pub use template::*;
 pub mod android;
+#[cfg(any(target_os = "android", feature = "jvm"))]
+pub mod jni;
 pub mod platform;
 pub mod delegate;
 pub mod flow;

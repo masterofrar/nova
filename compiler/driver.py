@@ -13,6 +13,7 @@ from .modules import load as load_modules
 from .checker import Checker
 from .codegen import generate
 from .project import find_project
+from . import androidgen
 from . import targets as T
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +31,9 @@ usage:
   nova build <file.nv> --lib [--release]
                                    compile the @export functions into a C library
                                    (shared + static) and write a C header <name>.h
+  nova build <file.nv> --lib --target android [--package com.example.app] [--release]
+                                   compile them for Android apps: the folder <name>-android gets
+                                   the libraries and a Kotlin file that calls them
   nova test <file.nv> [filter...]  run the @Test functions (only those whose name contains a filter)
   nova bench <file.nv> [filter...] time the @Bench functions (release build)
   nova debug <file.nv> [args...]   build with debug information and start gdb or lldb on it:
@@ -100,7 +104,7 @@ def take_target(cmd, argv):
         target_error(ex)
 
 
-def front_end(path, lib=False, mode=None, target=None):
+def front_end(path, lib=False, mode=None, target=None, jvm=False):
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
@@ -113,6 +117,7 @@ def front_end(path, lib=False, mode=None, target=None):
         checker.root_path = os.path.abspath(path)
         checker.target = target or T.host()
         checker.lib_mode = lib
+        checker.kotlin_exports = lib and (jvm or checker.target.os == "android")
         checker.run_mode = mode
         checker.run()
     except NovaErrors as es:
@@ -198,6 +203,11 @@ def crate_dir(path):
     stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower() or "main"
     h = hashlib.sha1(absp.encode()).hexdigest()[:10]
     return os.path.join(BUILD_ROOT, "crates", f"{stem}_{h}"), f"nv_{stem}"
+
+
+def lib_stem(path):
+    """The name of the library made from this file: shop.nv -> shop."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
 
 
 CRATE_FEATURES = set()     # optional runtime features the program uses (set by generate_for)
@@ -605,6 +615,43 @@ def generate_for(checker):
     return generate(checker)
 
 
+def take_package(argv, stem):
+    """The Kotlin package for an Android library: `--package <name>`, or nova.<file name>."""
+    if "--package" not in argv:
+        return androidgen.default_package(stem)
+    i = argv.index("--package")
+    if i + 1 >= len(argv):
+        target_error(T.TargetError("--package needs a name", hint="for example: --package com.example.shop"))
+    if not androidgen.package_ok(argv[i + 1]):
+        target_error(T.TargetError(f"'{argv[i + 1]}' isn't a package name",
+                                   hint="write words of a-z, 0-9 and _ with dots between them: com.example.shop"))
+    return argv[i + 1]
+
+
+def build_kotlin_lib(path, argv, release, tgt, jvm):
+    """`nova build --lib` for Android: the library for one kind of phone, and the Kotlin file.
+    With jvm, for this machine's Java instead, which is how the tests reach the JNI code."""
+    stem = lib_stem(path)
+    package = take_package(argv, stem)
+    checker, _ = front_end(path, lib=True, target=tgt, jvm=jvm)
+    rust = generate_for(checker) + androidgen.jni_rust(checker, stem, package)
+    if jvm:
+        CRATE_FEATURES.add("jvm")
+    outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
+    prefix, ext = {"windows": ("", ".dll"), "macos": ("lib", ".dylib")}.get(tgt.os, ("lib", ".so"))
+    lib_dir = os.path.join(stem + "-android", "jniLibs", tgt.name if jvm else T.ANDROID_ABI[tgt.arch])
+    kotlin_dir = os.path.join(stem + "-android", "kotlin", *package.split("."))
+    os.makedirs(lib_dir, exist_ok=True)
+    os.makedirs(kotlin_dir, exist_ok=True)
+    lib = os.path.join(lib_dir, prefix + stem + ext)
+    shutil.copy2(os.path.join(outdir, prefix + pkg + ext), lib)
+    kotlin = os.path.join(kotlin_dir, androidgen.object_name(stem) + ".kt")
+    with open(kotlin, "w", encoding="utf-8") as f:
+        f.write(androidgen.kotlin_file(checker, stem, package))
+    print(f"built {lib}, {kotlin}")
+    return 0
+
+
 def checker_fname(f):
     from .codegen import rid
     return getattr(f, "rust_name", None) or rid(f.name)
@@ -821,16 +868,23 @@ def main(argv=None):
         exe = cargo_build(path, rust, release=("debug" if "-g" in argv and cmd == "test" else
                                                cmd == "bench" or "--release" in argv), tgt=tgt)
         return run_exe(exe, [a for a in argv if a not in ("--release", "-g")], tgt)
+    jvm = cmd == "build" and "--jvm" in argv
+    if jvm and ("--lib" not in argv or explicit_target):
+        target_error(T.TargetError("--jvm goes with --lib, and without --target"))
     if cmd == "build" and tgt == T.UNIVERSAL:
         return build_universal(path, argv)
     if tgt == T.ANDROID:
         return max(main(["build", path] + argv + ["--target", t.name]) for t in T.TARGETS.values() if t.os == "android")
     if cmd == "build" and "--lib" in argv:
         release = "small" if "--small" in argv else "--release" in argv
+        if jvm or tgt.os == "android":
+            return build_kotlin_lib(path, argv, release, tgt, jvm)
+        if "--package" in argv:
+            target_error(T.TargetError("--package is for Android libraries", hint="add --target android"))
         checker, _ = front_end(path, lib=True, target=tgt)
         rust = generate_for(checker)
         outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
-        stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
+        stem = lib_stem(path)
         made = []
         for fn in os.listdir(outdir):
             base, ext = os.path.splitext(fn)

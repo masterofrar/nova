@@ -7,5 +7,6 @@ edition = "2024"
 path = "src/lib.rs"
 
 [features]
+jvm = []             # the JNI layer on desktop Java too, to test Android libraries (`nova build --lib --jvm`)
 # (kept so older generated crates still build)
 sqlite = []          # no longer needed: SQLite is loaded when a program first opens a database

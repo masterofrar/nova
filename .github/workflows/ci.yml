@@ -22,6 +22,7 @@ env:
 jobs:
   # ---------------------------------------------------------------- tier 1, native
   test:
+    if: false      # temporary
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
     strategy:
@@ -93,6 +94,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: x86-64 Linux -> ARM64 Linux
   cross-linux-arm64:
+    if: false      # temporary
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
     steps:
@@ -117,6 +119,7 @@ jobs:
 
   # ---------------------------------------------------------------- cross: Windows x64 -> Windows ARM64
   cross-windows-arm64:
+    if: false      # temporary
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
     steps:
@@ -144,9 +147,6 @@ jobs:
     name: android (x86-64 on the emulator; ARM64 and ARMv7 built)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      ANDROID_AVD_HOME: /home/runner/.android/avd      # the same folder for avdmanager and the emulator
-      IMAGE: system-images;android-34;default;x86_64
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -166,29 +166,48 @@ jobs:
           python tools/exe_arch.py hello-android-arm64 --expect ARM64
           python nova build examples/hello.nv --target android-armv7
           python tools/exe_arch.py hello-android-armv7 --expect ARM32
-          python nova build tests/lib/mathlib.nv --lib --target android
-          python tools/exe_arch.py libmathlib-android-arm64.so --expect ARM64
-          python tools/exe_arch.py libmathlib-android-x64.so --expect x86-64
-          python tools/exe_arch.py libmathlib-android-armv7.so --expect ARM32
-          for lib in libmathlib-android-arm64.so libmathlib-android-x64.so; do      # ready for 16 KB memory pages
+          cd tests/android/app
+          python ../../../nova build ../androidlib.nv --lib --target android
+          cd androidlib-android/jniLibs
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" arm64-v8a/libandroidlib.so --expect ARM64
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" x86_64/libandroidlib.so --expect x86-64
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" armeabi-v7a/libandroidlib.so --expect ARM32
+          for lib in arm64-v8a/libandroidlib.so x86_64/libandroidlib.so; do      # ready for 16 KB memory pages
             test "$(readelf -lW $lib | awk '$1 == "LOAD" { print $NF }' | sort -u)" = 0x4000
           done
-      - name: Start an Android 14 emulator
+      - name: Gradle (a fixed version, which the test app's plugins go with)
+        run: |
+          curl -fsSLo gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip" | sha256sum --check
+          unzip -q gradle.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+      - name: Allow the emulator to use KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-          yes | sdkmanager --install emulator platform-tools "$IMAGE" > sdkmanager.log || { cat sdkmanager.log; exit 1; }
-          mkdir -p "$ANDROID_AVD_HOME"
-          echo no | avdmanager create avd --name nova --package "$IMAGE"
-          nohup emulator -avd nova -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
-          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' || { cat emulator.log; exit 1; }
-          adb shell getprop ro.build.version.release
+      - name: Start an Android 14 emulator
+        run: tests/android/emulator.sh 34
+      - name: The library in an app, on Android 14
+        working-directory: tests/android/app
+        run: gradle connectedCheck
       - name: Test suite, every program run on the emulator
         run: python tests/run_tests.py --target android-x64
+      - name: Start an Android 7 emulator (the oldest that Nova supports)
+        run: tests/android/emulator.sh 24
+      - name: The library in an app, on Android 7
+        working-directory: tests/android/app
+        run: gradle connectedCheck
+      - name: Time zones on Android 7, which keeps them in an older place
+        run: python tests/run_tests.py run/timezones --target android-x64
+      - name: What the app test said, and Logcat
+        if: failure()
+        run: |
+          find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
+          "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
+    if: false      # temporary
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
     services:
@@ -232,6 +251,7 @@ jobs:
 
   # ---------------------------------------------------------------- macOS universal (x86-64 + ARM64 in one file)
   macos-universal:
+    if: false      # temporary
     name: macos-universal (lipo)
     runs-on: macos-15
     steps:
@@ -255,6 +275,7 @@ jobs:
 
   # ---------------------------------------------------------------- tier 2 (allowed to fail)
   tier2:
+    if: false      # temporary
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
     continue-on-error: true

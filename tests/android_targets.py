@@ -124,8 +124,8 @@ def test_program_for_all_targets_refused(tmp):
         p = nova(cmd, app, "--target", "android")
         assert p.returncode == 2 and "needs --lib" in p.stderr, p.stderr
     # a library is built for each target in turn (here it stops at the first when Rust can't build for Android)
-    p = subprocess.run([sys.executable, NOVA, "build", os.path.join(HERE, "lib", "mathlib.nv"), "--lib", "--target",
-                        "android"], cwd=tmp, capture_output=True, text=True)
+    p = subprocess.run([sys.executable, NOVA, "build", os.path.join(HERE, "android", "androidlib.nv"), "--lib",
+                        "--target", "android"], cwd=tmp, capture_output=True, text=True)
     assert p.returncode == 0 or "android-arm64" in p.stderr, p.stderr
 
 

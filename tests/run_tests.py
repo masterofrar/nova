@@ -44,6 +44,33 @@ def android_skips():
     return {name: reason.strip() for name, _, reason in (l.partition(": ") for l in lines)}
 
 
+JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "tempDirBeforeInit",
+              "tempDirAfterInit", "manyThreads"]
+
+
+def android_jvm():
+    """Build tests/android/androidlib.nv for this machine's Java and call it from there, with
+    Java's own checks of JNI calls on. -> what went wrong, or None."""
+    env = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}      # they add output
+    with tempfile.TemporaryDirectory() as tmp:
+        libs = os.path.join(tmp, "androidlib-android", "jniLibs")
+        for cmd in ([sys.executable, NOVA, "build", os.path.join(HERE, "android", "androidlib.nv"), "--lib", "--jvm"],
+                    ["javac", "-encoding", "UTF-8", "-d", tmp, os.path.join(HERE, "android", "jvm", "NovaJvmTest.java")],
+                    ["java", "-Xcheck:jni", "-cp", tmp, "LIBS", "nova.androidlib.NovaJvmTest"]):
+            if "LIBS" in cmd:
+                cmd[cmd.index("LIBS")] = "-Djava.library.path=" + os.path.join(libs, os.listdir(libs)[0])
+            r = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=900)
+            if r.returncode != 0:
+                return f"$ {' '.join(cmd)}\n{r.stdout}{r.stderr}"
+        if not os.path.isfile(os.path.join(tmp, "androidlib-android", "kotlin", "nova", "androidlib", "Androidlib.kt")):
+            return "there is no Kotlin file"
+    # nothing but the ok lines: Java prints its warnings about JNI calls among them
+    if r.stdout.splitlines() != [f"ok {name}" for name in JVM_CHECKS] or r.stderr:
+        return r.stdout + r.stderr
+    return None
+
+
 def main():
     args = sys.argv[1:]
     if "--target" in args:
@@ -208,7 +235,7 @@ def main():
         top = os.path.dirname(HERE)
         r = subprocess.run([sys.executable, NOVA, "fmt", "--check"] +
                            [os.path.join(top, d) for d in ("examples", "stdlib", "benchmarks")] +
-                           [os.path.join(HERE, d) for d in ("run", "unit", "panic", "fail")],
+                           [os.path.join(HERE, d) for d in ("run", "unit", "panic", "fail", "android")],
                            capture_output=True, text=True, encoding="utf-8")
         if r.returncode == 0:
             passed += 1
@@ -294,6 +321,29 @@ def main():
         else:
             failed.append("android/targets")
             print("  FAIL  android/targets\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # Android libraries: the generated Kotlin and JNI code, and the errors for types that can't cross
+    if not TARGET and (flt == "" or flt in "android/gen"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "android_gen.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    android/gen ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("android/gen")
+            print("  FAIL  android/gen\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # an Android library called from Java on this machine (skipped without a JDK)
+    if sys.platform == "linux" and not TARGET and (flt == "" or flt in "android/jvm"):
+        if shutil.which("javac") and shutil.which("java"):
+            problem = android_jvm()
+            if problem is None:
+                passed += 1
+                print("  ok    android/jvm (a Nova library called from Java: text, errors, folders, threads)")
+            else:
+                failed.append("android/jvm")
+                print("  FAIL  android/jvm\n" + "\n".join("    " + l for l in problem.splitlines()[-40:]))
+        else:
+            skipped.append("android/jvm")
+            print("  skip  android/jvm (no JDK on this machine)")
     # HTTP/3 against a real browser (skipped when Chrome isn't installed)
     if not TARGET and (flt == "" or flt in "http3/browser"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,

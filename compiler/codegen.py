@@ -3230,6 +3230,8 @@ class Gen:
         self.emit()
 
     def gen_exports(self):
+        if self.c.kotlin_exports:
+            return               # androidgen.jni_rust writes them
         exports = [f for f in self.c.funs.values() if getattr(f, "is_export", False)]
         for f in exports:
             ps, args = [], []
