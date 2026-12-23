@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -630,6 +631,24 @@ def take_package(argv, stem):
     return argv[i + 1]
 
 
+def elf_page_alignment(path):
+    """The smallest memory page that a 64-bit ELF file is laid out for: its loaded parts' least alignment."""
+    with open(path, "rb") as f:
+        data = f.read()
+    (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
+    parts = [struct.unpack_from("<I44xQ", data, start + i * size) for i in range(count)]
+    return min(align for kind, align in parts if kind == 1)        # 1: PT_LOAD
+
+
+def check_page_size(lib, tgt):
+    """Stop when a library for 64-bit phones can't be loaded on one with 16 KB pages (32-bit ones all have 4 KB)."""
+    if tgt.os == "android" and tgt.arch != "arm" and elf_page_alignment(lib) < 16384:
+        target_error(T.TargetError(f"the {tgt.name} library is laid out for memory pages of {elf_page_alignment(lib) // 1024} KB, "
+                                   "but some newer phones have pages of 16 KB, and Google Play asks for that",
+                                   hint="update the Android NDK (Android Studio: SDK Manager > SDK Tools > NDK), take any "
+                                        "linker options for the page size out of RUSTFLAGS, and build again"))
+
+
 def build_kotlin_lib(path, argv, release, tgt, jvm):
     """`nova build --lib` for Android: the library for one kind of phone, and the Kotlin file.
     With jvm, for this machine's Java instead, which is how the tests reach the JNI code."""
@@ -641,12 +660,14 @@ def build_kotlin_lib(path, argv, release, tgt, jvm):
         CRATE_FEATURES.add("jvm")
     outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
     prefix, ext = {"windows": ("", ".dll"), "macos": ("lib", ".dylib")}.get(tgt.os, ("lib", ".so"))
+    built = os.path.join(outdir, prefix + pkg + ext)
+    check_page_size(built, tgt)
     lib_dir = os.path.join(stem + "-android", "jniLibs", tgt.name if jvm else T.ANDROID_ABI[tgt.arch])
     kotlin_dir = os.path.join(stem + "-android", "kotlin", *package.split("."))
     os.makedirs(lib_dir, exist_ok=True)
     os.makedirs(kotlin_dir, exist_ok=True)
     lib = os.path.join(lib_dir, prefix + stem + ext)
-    shutil.copy2(os.path.join(outdir, prefix + pkg + ext), lib)
+    shutil.copy2(built, lib)
     kotlin = os.path.join(kotlin_dir, androidgen.object_name(stem) + ".kt")
     with open(kotlin, "w", encoding="utf-8") as f:
         f.write(androidgen.kotlin_file(checker, stem, package))

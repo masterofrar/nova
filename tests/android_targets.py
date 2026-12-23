@@ -13,6 +13,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -515,6 +516,54 @@ def test_sqlite_only_for_android(tmp):
             cmd, feature = build(target, source)
             assert cmd[1] == "build" and "--" not in cmd and not feature, cmd
     assert len(asked) == 4, asked
+
+
+def elf64(path, *segments):
+    """Writes a 64-bit ELF file with nothing but these (type, alignment) segments. -> path"""
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4s5B7xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 0, 3, 0xB7, 1, 0, 64, 0, 0, 64, 56, len(segments), 0, 0, 0))
+        for kind, align in segments:
+            f.write(struct.pack("<IIQQQQQQ", kind, 4, 0, 0, 0, 0, 0, align))
+    return path
+
+
+def test_page_alignment(tmp):
+    load, stack = 1, 0x6474E551
+    path = os.path.join(tmp, "lib.so")
+    assert driver.elf_page_alignment(elf64(path, (load, 0x1000))) == 4096
+    assert driver.elf_page_alignment(elf64(path, (load, 0x4000), (stack, 16))) == 16384         # only what is loaded counts
+    assert driver.elf_page_alignment(elf64(path, (load, 0x4000), (load, 0x1000), (load, 0x10000))) == 4096
+
+
+def test_small_pages_refused(tmp):
+    """`nova build` looks at the library that came out, whatever the linker was told."""
+    source = os.path.join(tmp, "small.nv")
+    with open(source, "w") as f:
+        f.write("@export\nfun one(): Int = 1\n")
+
+    def build(target, align):
+        elf64(os.path.join(tmp, "libbuilt.so"), (1, align))
+        said, before = io.StringIO(), os.getcwd()
+        os.chdir(tmp)
+        try:
+            with mock.patch.object(driver, "cargo_build", lambda *_, **__: (tmp, "built")), \
+                    contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                code = driver.build_kotlin_lib(source, [], False, T.TARGETS[target], False)
+        except SystemExit as ex:
+            code = ex.code
+        finally:
+            os.chdir(before)
+        abi = T.ANDROID_ABI[T.TARGETS[target].arch]
+        return code, said.getvalue(), os.path.isfile(os.path.join(tmp, "small-android", "jniLibs", abi, "libsmall.so"))
+
+    for target in ("android-arm64", "android-x64"):
+        code, said, made = build(target, 0x1000)
+        assert code == 2 and not made, (code, said, made)
+        assert target in said and "4 KB" in said and "16 KB" in said and "SDK Manager" in said and "RUSTFLAGS" in said, said
+        code, said, made = build(target, 0x4000)
+        assert code == 0 and made, said
+    code, said, made = build("android-armv7", 0x1000)          # 32-bit phones have 4 KB pages
+    assert code == 0 and made, said
 
 
 def test_skip_list(tmp):
