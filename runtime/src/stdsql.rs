@@ -175,14 +175,30 @@ pub fn rewrite_placeholders(sql: &str, style: Style) -> (String, usize) {
                 }
                 i += 1;
             }
-            b'[' if style == Style::AtP => { while i < b.len() && b[i] != b']' { i += 1; } i += 1; }
+            b'[' if style == Style::AtP => {
+                // [name], where ]] is a ] inside the name
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b']' { if b.get(i + 1) == Some(&b']') { i += 2; continue; } break; }
+                    i += 1;
+                }
+                i += 1;
+            }
             b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'#' if style == Style::Question => { while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'/' if b.get(i + 1) == Some(&b'*') => {
+                // PostgreSQL's block comments nest; other databases end at the first */
+                let nests = style == Style::Dollar;
+                let mut depth = 1;
                 i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
-                i += 2;
+                while i + 1 < b.len() {
+                    if b[i] == b'*' && b[i + 1] == b'/' { depth -= 1; i += 2; if depth == 0 || !nests { break; } continue; }
+                    if nests && b[i] == b'/' && b[i + 1] == b'*' { depth += 1; i += 2; continue; }
+                    i += 1;
+                }
+                if depth > 0 && (nests || i + 1 >= b.len()) { i = b.len(); }
             }
+            b'$' if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$') => i += 1,   // part of a name
             b'$' => {
                 // $tag$ ... $tag$ (tag: letters, digits, _ ; not starting with a digit), or $$
                 let mut j = i + 1;
@@ -519,6 +535,14 @@ mod tests {
         assert_eq!(rewrite_placeholders("[a?] = ?", Style::AtP).0, "[a?] = @p1");
         assert_eq!(rewrite_placeholders("select $1::int, ?", Style::Dollar).0, "select $1::int, $1");
         assert_eq!(rewrite_placeholders("'unterminated ?", Style::Dollar), ("'unterminated ?".to_string(), 0));
+    }
+    #[test] fn placeholders_identifiers_brackets_nested_comments() {
+        // $ inside a name isn't a $tag$ (PostgreSQL and MySQL allow it in identifiers)
+        assert_eq!(rewrite_placeholders("select a$b$c, ? from t", Style::Dollar), ("select a$b$c, $1 from t".to_string(), 1));
+        // ]] is an escaped ] inside SQL Server brackets
+        assert_eq!(rewrite_placeholders("select [a]]?b], ? from t", Style::AtP), ("select [a]]?b], @p1 from t".to_string(), 1));
+        // PostgreSQL block comments nest
+        assert_eq!(rewrite_placeholders("/* a /* b */ ? */ select ?", Style::Dollar), ("/* a /* b */ ? */ select $1".to_string(), 1));
     }
     #[test] fn placeholders_backslash_and_escape() {
         // a backslash is an ordinary character in standard SQL strings (Windows paths)
