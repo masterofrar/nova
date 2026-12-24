@@ -1489,36 +1489,307 @@ impl NWebSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conc::limited::{limited, wait};
+    use crate::conc::limited::{limited, wait, Parts};
+    use std::future::Future;
+    use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    /// As for TLS (stdtls.rs): closing this side ends the async waits on it, though the other side stays.
-    #[test] fn close_ends_async_waits_over_tcp() {
+    const SECOND: Duration = Duration::from_secs(1);
+    const BIG: usize = 64 << 20;                       // more than any system keeps on the way
+
+    fn tcp_pair() -> (NTcpConnection, NTcpConnection) {
+        let l = NTcpListener::bind(s("127.0.0.1"), 0).ok().unwrap();
+        let c = NTcpConnection::connect(s("127.0.0.1"), l.localPort(), None).ok().unwrap();
+        (c, l.accept().ok().unwrap())
+    }
+
+    /// `n` bytes of text without a repeating pattern, so that lost or doubled parts show.
+    fn text(n: usize) -> String { let mut t = String::with_capacity(n + 10); let mut i = 0; while t.len() < n { t += &format!("{i} "); i += 1; } t.truncate(n); t }
+
+    /// Closing one side ends every read and write on it, at once, though the other side stays and
+    /// neither reads nor writes. Blocking calls and async ones; those under way and later ones.
+    #[test] fn close_ends_every_read_and_write_over_tcp() {
         limited(|parts| {
-            type Wait = fn(&NTcpConnection) -> bool;                    // -> did it get anything through?
-            let waits: [(&str, bool, Wait); 3] = [
-                ("an async read", false, |c| !wait(c.read_async(10)).is_empty()),
-                ("an async line", false, |c| wait(c.readLine_async()).is_some()),
-                ("an async write", true, |c| wait(c.writeBytes_async(&vec![1; 10])).is_ok()),
+            type Call = fn(&NTcpConnection) -> bool;                    // -> did it get anything through?
+            let calls: [(&str, Call); 11] = [
+                ("read", |c| !c.read(10).is_empty()),
+                ("readLine", |c| c.readLine().is_some()),
+                ("readAll", |c| !c.readAll().as_str().is_empty()),
+                ("write", |c| c.write(s("x".repeat(BIG))).is_ok()),
+                ("writeBytes", |c| c.writeBytes(&vec![1; BIG]).is_ok()),
+                ("async read", |c| !wait(c.read_async(10)).is_empty()),
+                ("async readLine", |c| wait(c.readLine_async()).is_some()),
+                ("async write", |c| wait(c.write_async(s("x".repeat(BIG)))).is_ok()),
+                ("async writeLine", |c| wait(c.writeLine_async(s("x".repeat(BIG)))).is_ok()),
+                ("async writeBytes", |c| wait(c.writeBytes_async(&vec![1; BIG])).is_ok()),
+                ("async writeBytes, begun while full", |c| {
+                    c.setTimeout(Some(NDuration::ofMillis(100)));
+                    while c.writeBytes(&vec![1; 1 << 20]).is_ok() {}
+                    c.setTimeout(None);
+                    wait(c.writeBytes_async(&vec![1; BIG])).is_ok()
+                }),
             ];
-            for (name, full, f) in waits {
-                let l = TcpListener::bind("127.0.0.1:0").unwrap();
-                let c = NTcpConnection::connect(s("127.0.0.1"), l.local_addr().unwrap().port() as i64, None).ok().unwrap();
-                let _other = l.accept().unwrap();
-                if full {
-                    let w = c.0.writer.lock().unwrap();
-                    w.set_nonblocking(true).unwrap();
-                    for _ in 0..3 { while (&*w).write(&[1; 16384]).is_ok() {} std::thread::sleep(Duration::from_millis(100)); }
-                    w.set_nonblocking(false).unwrap();
+            let all: Vec<_> = calls.into_iter().map(|(name, call)| {
+                let (c, other) = tcp_pair();
+                let c1 = c.clone();
+                (name, call, c, other, parts.spawn(name, move || (call(&c1), Instant::now())))
+            }).collect();
+            std::thread::sleep(SECOND);
+            // each on a thread of its own, so that one that hangs doesn't hide the others
+            let ends: Vec<_> = all.into_iter().map(|(name, call, c, other, call_under_way)| parts.spawn(&format!("the end of {name}"), {
+                let parts = parts.clone();
+                move || {
+                    assert!(!call_under_way.is_finished(), "{name} ended by itself");
+                    let start = Instant::now();
+                    { let c = c.clone(); parts.spawn(&format!("close during {name}"), move || c.close()) }.join().unwrap();
+                    assert!(start.elapsed() < SECOND / 2, "close during {name} took {:?}", start.elapsed());
+                    let (through, end) = call_under_way.join().unwrap();
+                    assert!(!through && end - start < SECOND, "{name}: {through}, {:?}", end - start);
+                    let later = parts.spawn(&format!("{name} after the close"), move || call(&c));
+                    assert!(!later.join().unwrap(), "{name} after the close");
+                    drop(other);
                 }
-                let c2 = c.clone();
-                let waiting = parts.spawn(name, move || (f(&c2), Instant::now()));
-                std::thread::sleep(Duration::from_millis(300));
-                assert!(!waiting.is_finished(), "{name}");
-                let start = Instant::now();
+            })).collect();
+            for end in ends { end.join().unwrap(); }
+        });
+    }
+
+    #[test] fn a_long_async_write_gives_its_thread_back() {
+        limited(|parts| {
+            let (c, other) = tcp_pair();
+            let data = text(BIG);
+            let sent = s(data.clone());
+            let writer = parts.spawn("the async write", move || {
+                let mut longest = Duration::ZERO;                        // that it held the thread
+                let mut writing = Box::pin(c.write_async(sent));
+                let ok = wait(std::future::poll_fn(|cx| {
+                    let start = Instant::now();
+                    let r = writing.as_mut().poll(cx);
+                    longest = longest.max(start.elapsed());
+                    r
+                })).is_ok();
                 c.close();
-                let (through, end) = waiting.join().unwrap();
-                assert!(!through && end - start < Duration::from_secs(1), "{name}: {through}, {:?}", end - start);
+                (ok, longest)
+            });
+            std::thread::sleep(3 * SECOND);                              // nobody reads for a while
+            assert!(other.readAll().as_str() == data);
+            let (ok, longest) = writer.join().unwrap();
+            assert!(ok && longest < SECOND, "{ok}, {longest:?}");
+        });
+    }
+
+    #[test] fn writers_dont_mix_over_tcp() {
+        limited(|parts| {
+            let (c, other) = tcp_pair();
+            let n = 12_000_000;
+            let writers = [b'a', b'b', b'c', b'd'].map(|byte| { let c = c.clone(); parts.spawn(&format!("writer {}", byte as char), move || {
+                let data = vec![byte; n];
+                if byte % 2 == 0 { wait(c.writeBytes_async(&data)).is_ok() } else { c.writeBytes(&data).is_ok() }
+            }) });
+            let all = { let other = other.clone(); parts.spawn("the reader", move || other.readAll()) };
+            for w in writers { assert!(w.join().unwrap()); }
+            c.close();
+            let all = all.join().unwrap();
+            assert_eq!(all.as_str().len(), 4 * n);
+            for block in all.as_str().as_bytes().chunks(n) { assert!(block.iter().all(|b| *b == block[0]), "mixed"); }
+        });
+    }
+
+    #[test] fn what_was_written_before_a_close_arrives() {
+        limited(|parts| {
+            for later in [false, true] {
+                let (c, other) = tcp_pair();
+                let data = text(3_000_000);
+                let sent = s(data.clone());
+                let writer = parts.spawn("the writer", move || {
+                    let ok = if later { wait(c.write_async(sent)) } else { c.write(sent) }.is_ok();
+                    c.close();
+                    ok
+                });
+                std::thread::sleep(SECOND / 5);                          // some of it is still on its way
+                let mut got = Vec::new();
+                loop { let part = other.read(50_000); if part.is_empty() { break; } got.extend(part); std::thread::sleep(SECOND / 1000); }
+                assert!(writer.join().unwrap());
+                assert!(got == data.as_bytes(), "{} of {} bytes arrived", got.len(), data.len());
+            }
+        });
+    }
+
+    /// A timeout is for each wait: a read gives up, a stuck write too, and the connection goes on.
+    #[test] fn timeouts_over_tcp() {
+        limited(|_| {
+            for later in [false, true] {
+                let (c, other) = tcp_pair();
+                let write = |data: &str| if later { wait(c.write_async(s(data))) } else { c.write(s(data)) };
+                c.setTimeout(Some(NDuration::ofMillis(300)));
+                let start = Instant::now();
+                assert!(c.read(10).is_empty() && c.readLine().is_none());
+                assert!((SECOND / 2..3 * SECOND).contains(&start.elapsed()), "{:?}", start.elapsed());
+                assert!(write("half a line").is_ok() && other.read(100) == b"half a line");
+                let start = Instant::now();
+                assert!(write(&"x".repeat(BIG)).is_err());
+                assert!((SECOND / 4..5 * SECOND).contains(&start.elapsed()), "{:?}", start.elapsed());
+                // what comes in bits of less than the timeout is no reason to give up
+                other.write(s("one")).ok().unwrap();
+                assert_eq!(c.read(10), b"one");
+                other.setTimeout(Some(NDuration::ofMillis(300)));
+                while !other.read(1 << 20).is_empty() {}
+                assert!(write("more").is_ok() && other.read(100) == b"more", "later: {later}");
+            }
+        });
+    }
+
+    #[test] fn nothing_is_sent_after_a_cancelled_write_over_tcp() {
+        limited(|_| {
+            let (c, other) = tcp_pair();
+            let data = vec![1; BIG];
+            let mut writing = Box::pin(c.writeBytes_async(&data));
+            assert!(writing.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            drop(writing);
+            for r in [c.writeBytes(&vec![2]), wait(c.writeBytes_async(&vec![2]))] { assert!(r.err().unwrap().as_str().contains("stopped part-way")); }
+            other.write(s("still here")).ok().unwrap();
+            assert_eq!(c.read(100), b"still here");
+        });
+    }
+
+    #[test] fn lines_and_blocks_over_tcp() {
+        limited(|_| {
+            let (c, other) = tcp_pair();
+            other.write(s("one\r\ntwo\nthree\nfour\nfive")).ok().unwrap();
+            other.close();
+            assert_eq!(c.readLine().unwrap().as_str(), "one");
+            assert_eq!(wait(c.readLine_async()).unwrap().as_str(), "two");
+            assert_eq!(c.read(2), b"th");
+            assert_eq!(wait(c.read_async(4)), b"ree\n");
+            assert_eq!(c.readLine().unwrap().as_str(), "four");
+            assert_eq!(c.readLine().unwrap().as_str(), "five");
+            assert!(c.readLine().is_none() && wait(c.readLine_async()).is_none() && c.read(10).is_empty());
+        });
+    }
+
+    // ------------------------------------------------ WebSockets
+
+    /// The other side of a WebSocket, which reads and writes only when it's told to.
+    enum Peer { Plain(NTcpConnection), Tls(NTlsConnection) }
+    impl Peer {
+        fn read(&self, n: i64) -> Vec<u8> { match self { Peer::Plain(c) => c.read(n), Peer::Tls(c) => c.read(n) } }
+        fn line(&self) -> String { match self { Peer::Plain(c) => c.readLine(), Peer::Tls(c) => c.readLine() }.unwrap().as_str().into() }
+        fn write(&self, t: &str) { match self { Peer::Plain(c) => c.write(s(t)), Peer::Tls(c) => c.write(s(t)) }.ok().unwrap() }
+        /// Everything until the end of the connection, slowly.
+        fn rest(&self) -> Vec<u8> {
+            let mut all = Vec::new();
+            loop { let part = self.read(100_000); if part.is_empty() { return all; } all.extend(part); std::thread::sleep(SECOND / 1000); }
+        }
+    }
+
+    fn certificate() -> NTlsCertificate {
+        NTlsCertificate::fromPem(s(include_str!("../testdata/quic_rsa_cert.pem")), s(include_str!("../testdata/quic_rsa_key.pem"))).ok().unwrap()
+    }
+    fn unchecked() -> NTlsOptions { NTlsOptions::create().acceptInvalidCertificates() }
+
+    /// A client's WebSocket, and the server that it's connected to.
+    fn websocket(tls: bool) -> (NWebSocket, Peer) {
+        let (port, accept): (i64, Box<dyn FnOnce() -> Peer + Send>) = if tls {
+            let l = NTlsListener::bind(s("127.0.0.1"), 0, certificate(), vec![]).ok().unwrap();
+            (l.localPort(), Box::new(move || Peer::Tls(l.accept().ok().unwrap())))
+        } else {
+            let l = NTcpListener::bind(s("127.0.0.1"), 0).ok().unwrap();
+            (l.localPort(), Box::new(move || Peer::Plain(l.accept().ok().unwrap())))
+        };
+        let server = std::thread::spawn(move || {
+            let peer = accept();
+            let mut key = String::new();
+            loop {
+                let line = peer.line();
+                if line.is_empty() { break; }
+                if let Some(k) = line.strip_prefix("Sec-WebSocket-Key: ") { key = k.into(); }
+            }
+            peer.write(&format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws_accept(&key)));
+            peer
+        });
+        let ws = NWebSocket::connect(s(format!("{}://127.0.0.1:{port}/", if tls { "wss" } else { "ws" })), Some(unchecked()), None).ok().unwrap();
+        (ws, server.join().unwrap())
+    }
+
+    /// The other way round: a server's WebSocket, and a client that reads nothing by itself.
+    fn server_websocket(tls: bool) -> (NHttpServer, NWebSocket, Peer) {
+        let (tell, told) = channel();
+        let tell = Mutex::new(tell);
+        let server = NHttpServer::new();
+        server.websocket(s("/"), NFn(Arc::new(move |_: NHttpRequest, ws: NWebSocket| {
+            tell.lock().unwrap().send(ws.clone()).unwrap();
+            while ws.isOpen() { std::thread::sleep(SECOND / 100); }
+        })));
+        let port = if tls { server.startTls(0, certificate(), s("127.0.0.1")) } else { server.start(0, s("127.0.0.1")) }.ok().unwrap();
+        let peer = if tls { Peer::Tls(NTlsConnection::connect(s("127.0.0.1"), port, Some(unchecked()), None).ok().unwrap()) }
+            else { Peer::Plain(NTcpConnection::connect(s("127.0.0.1"), port, None).ok().unwrap()) };
+        peer.write("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n");
+        while !peer.line().is_empty() {}
+        (server, told.recv().unwrap(), peer)
+    }
+
+    /// Takes a WebSocket's frames apart. -> (the kind, the data) of each, and what is left over
+    fn frames(mut b: &[u8]) -> (Vec<(u8, Vec<u8>)>, usize) {
+        let mut out = Vec::new();
+        loop {
+            let whole = (|| {
+                let (n, mut at) = match *b.get(1)? & 0x7f {
+                    126 => (u16::from_be_bytes(b.get(2..4)?.try_into().unwrap()) as usize, 4),
+                    127 => (u64::from_be_bytes(b.get(2..10)?.try_into().unwrap()) as usize, 10),
+                    n => (n as usize, 2),
+                };
+                let mut key = [0; 4];
+                if b[1] & 0x80 != 0 { key.copy_from_slice(b.get(at..at + 4)?); at += 4; }
+                let data = b.get(at..at + n)?.iter().enumerate().map(|(i, x)| x ^ key[i & 3]).collect();
+                Some((b[0], data, at + n))
+            })();
+            let Some((kind, data, n)) = whole else { return (out, b.len()) };
+            out.push((kind & 0x0f, data));
+            b = &b[n..];
+        }
+    }
+
+    #[test] fn a_websocket_closes_although_a_send_is_stuck() {
+        limited(|parts| {
+            let ends: Vec<_> = [(false, false), (true, false), (false, true), (true, true)].into_iter().map(|(tls, server)| {
+                let name = format!("{} {}", if server { "a server's" } else { "a client's" }, if tls { "wss" } else { "ws" });
+                parts.spawn(&format!("the end of {name}"), { let parts = parts.clone(); move || {
+                    let (_server, ws, _peer) = if server { let (s, w, p) = server_websocket(tls); (Some(s), w, p) } else { let (w, p) = websocket(tls); (None, w, p) };
+                    let big = s("x".repeat(BIG));
+                    let sends: Vec<_> = (0..2).map(|i| { let (ws, big) = (ws.clone(), big.clone());
+                        parts.spawn(&format!("{name}: send {i}"), move || (ws.send(big).is_ok(), Instant::now())) }).collect();
+                    let receive = { let ws = ws.clone(); parts.spawn(&format!("{name}: receive"), move || (ws.receive().is_some(), Instant::now())) };
+                    std::thread::sleep(SECOND);
+                    assert!(!receive.is_finished() && sends.iter().all(|x| !x.is_finished()), "{name}");
+                    let start = Instant::now();
+                    { let ws = ws.clone(); parts.spawn(&format!("{name}: close"), move || ws.close(1000, s("bye"))) }.join().unwrap();
+                    assert!(start.elapsed() < 5 * SECOND, "{name}: {:?}", start.elapsed());
+                    for call in sends.into_iter().chain([receive]) {
+                        let (through, end) = call.join().unwrap();
+                        assert!(!through && end - start < 6 * SECOND, "{name}: {through}, {:?}", end - start);
+                    }
+                    assert!(ws.send(s("x")).is_err() && ws.receive().is_none());
+                } })
+            }).collect();
+            for end in ends { end.join().unwrap(); }
+        });
+    }
+
+    #[test] fn a_websocket_says_goodbye_when_it_can() {
+        limited(|parts| {
+            for (tls, server) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (_server, ws, peer) = if server { let (s, w, p) = server_websocket(tls); (Some(s), w, p) } else { let (w, p) = websocket(tls); (None, w, p) };
+                let data = text(3_000_000);                              // it takes a moment, but it goes on
+                let big = { let (ws, data) = (ws.clone(), data.clone()); parts.spawn("the send", move || { assert!(ws.send(s("hi")).is_ok()); ws.send(s(data)).is_ok() }) };
+                std::thread::sleep(SECOND / 10);
+                let close = parts.spawn("the close", move || ws.close(1001, s("bye")));
+                let all = peer.rest();
+                assert!(big.join().unwrap());
+                close.join().unwrap();
+                let (got, left) = frames(&all);
+                let kinds: Vec<_> = got.iter().map(|(kind, data)| (*kind, data.len())).collect();
+                assert_eq!((&kinds[..], left), (&[(1, 2), (1, data.len()), (8, 5)][..], 0), "tls: {tls}, server: {server}");
+                assert!(got[1].1 == data.as_bytes() && got[2].1 == b"\x03\xe9bye");
             }
         });
     }
