@@ -431,6 +431,16 @@ pub mod reactor {
     pub fn ready(fd: Raw, ev: i16) -> Ready<'static> { Ready { fd, ev, fired: None, closed: None } }
     /// The same for a socket that this side can close meanwhile, which ends the wait too.
     pub fn ready_or_closed(fd: Raw, ev: i16, closed: &Closed) -> Ready<'_> { Ready { fd, ev, fired: None, closed: Some(closed) } }
+    /// The same, for as long as `timeout` says. -> false when it passed first
+    pub async fn ready_within(fd: Raw, ev: i16, timeout: Option<std::time::Duration>, closed: &Closed) -> bool {
+        let mut ready = ready_or_closed(fd, ev, closed);
+        let Some(timeout) = timeout else { ready.await; return true };
+        let mut late = super::delay_async(timeout.as_millis().clamp(1, i64::MAX as u128) as i64);
+        std::future::poll_fn(|cx| {
+            if Pin::new(&mut ready).poll(cx).is_ready() { return Poll::Ready(true); }
+            Pin::new(&mut late).poll(cx).map(|_| false)
+        }).await
+    }
     impl Future for Ready<'_> {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {

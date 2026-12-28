@@ -88,8 +88,7 @@ pub enum ServerCert {
 /// Whose turn it is to write on a connection. A write is many engine steps with waits between
 /// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
 /// Writers stand in one line, threads and async code alike, and are served as they came.
-#[derive(Default)]
-struct Turns { state: Mutex<TurnState> }
+struct Turns { state: Mutex<TurnState>, says: &'static Says }
 
 #[derive(Default)]
 struct TurnState {
@@ -99,8 +98,17 @@ struct TurnState {
     places: u64,                             // places given out so far
 }
 
-const CUT_OFF: &str = "an earlier write on this TLS connection stopped part-way, so nothing more can be sent on it";
-const CLOSED: &str = "the TLS connection was closed";
+/// What a connection says when something ends it.
+struct Says { cut_off: &'static str, closed: &'static str, timed_out: &'static str }
+static TLS: Says = Says {
+    cut_off: "an earlier write on this TLS connection stopped part-way, so nothing more can be sent on it",
+    closed: "the TLS connection was closed", timed_out: "the TLS connection timed out",
+};
+static TCP: Says = Says {
+    cut_off: "an earlier write on this connection stopped part-way, so nothing more can be sent on it",
+    closed: "the connection was closed", timed_out: "the connection timed out",
+};
+impl Says { fn late(&self) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::TimedOut, self.timed_out) } }
 
 /// One write's turn. Dropping it before `done` means that the write stopped part-way.
 struct Turn<'a> { turns: &'a Turns, started: bool }
@@ -110,6 +118,7 @@ struct Turn<'a> { turns: &'a Turns, started: bool }
 struct Place<'a> { turns: &'a Turns, number: u64 }
 
 impl Turns {
+    fn new(says: &'static Says) -> Turns { Turns { state: Default::default(), says } }
     fn state(&self) -> std::sync::MutexGuard<'_, TurnState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Has writing ended for good?
@@ -145,7 +154,7 @@ impl Turns {
         loop {
             if let Some(turn) = place.take()? { return Ok(turn); }
             let left = until.map(|t| t.saturating_duration_since(Instant::now()));
-            if left.is_some_and(|l| l.is_zero()) { return Err(timed_out()); }
+            if left.is_some_and(|l| l.is_zero()) { return Err(self.says.late()); }
             // (at most a second at a time, to notice that the task was cancelled)
             let wait = left.unwrap_or(Duration::MAX).min(Duration::from_secs(1));
             crate::conc::blocking(|| std::thread::park_timeout(wait));
@@ -163,7 +172,7 @@ impl Turns {
             place.wake_with(cx.waker());
             if let Some(turn) = place.take()? { return Poll::Ready(Ok(turn)); }
             match &mut late {
-                Some(late) => std::pin::Pin::new(late).poll(cx).map(|_| Err(timed_out())),
+                Some(late) => std::pin::Pin::new(late).poll(cx).map(|_| Err(self.says.late())),
                 None => Poll::Pending,
             }
         }).await
@@ -201,13 +210,37 @@ impl Drop for Turn<'_> {
         let cut_off = self.started;
         self.turns.change(|s| {
             s.taken = false;
-            if cut_off && s.ended.is_none() { s.ended = Some(CUT_OFF); }
+            if cut_off && s.ended.is_none() { s.ended = Some(self.turns.says.cut_off); }
         });
     }
 }
 
-fn timed_out() -> std::io::Error { std::io::Error::new(std::io::ErrorKind::TimedOut, "the TLS connection timed out") }
+/// A TCP connection without TLS, as an engine: every step is one call that doesn't wait.
+struct Plain(TcpStream);
+impl Plain {
+    fn step(mut f: impl FnMut() -> std::io::Result<usize>, wait: Io<usize>) -> Result<Io<usize>, String> {
+        loop {
+            return match f() {
+                Ok(n) => Ok(Io::Done(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(wait),
+                Err(e) => Err(e.to_string()),
+            };
+        }
+    }
+}
+impl Engine for Plain {
+    fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String> { Self::step(|| self.0.read(buf), Io::WantRead) }
+    fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
+        let part = &buf[..buf.len().min(1 << 18)];                       // (Windows would take all of it into memory)
+        Self::step(|| self.0.write(part), Io::WantWrite)
+    }
+    fn alpn(&self) -> Option<String> { None }
+    fn close(&mut self) {}
+}
 
+/// A connection with TLS, or with `plain` one over TCP alone. Both wait, take turns to write, and
+/// are closed in the same way.
 pub struct TlsStream {
     engine: Mutex<Box<dyn Engine>>,
     turns: Turns,
@@ -217,6 +250,7 @@ pub struct TlsStream {
     timeout: Mutex<Option<Duration>>,
     pub peer: String,
     alpn: Option<String>,
+    says: &'static Says,
 }
 
 #[cfg(unix)]
@@ -227,11 +261,20 @@ pub(crate) fn raw_of(s: &TcpStream) -> Raw { use std::os::windows::io::AsRawSock
 fn io_err(m: String) -> std::io::Error { std::io::Error::other(m) }
 
 impl TlsStream {
-    fn finish(sock: TcpStream, engine: Box<dyn Engine>) -> Result<TlsStream, String> {
+    fn finish(sock: TcpStream, engine: Box<dyn Engine>) -> Result<TlsStream, String> { Self::with(sock, engine, &TLS) }
+
+    /// A connected socket as it is, without TLS.
+    pub fn plain(sock: TcpStream) -> Result<TlsStream, String> {
+        let engine = Plain(sock.try_clone().map_err(|e| e.to_string())?);
+        engine.0.set_nonblocking(true).map_err(|e| e.to_string())?;      // (on Windows a clone has its own setting)
+        Self::with(sock, Box::new(engine), &TCP)
+    }
+
+    fn with(sock: TcpStream, engine: Box<dyn Engine>, says: &'static Says) -> Result<TlsStream, String> {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let alpn = engine.alpn();
-        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::default(), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn })
+        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
     }
 
     /// Run the client handshake on a connected socket. `host` is checked against the certificate.
@@ -275,7 +318,10 @@ impl TlsStream {
     }
 
     pub fn alpn(&self) -> Option<String> { self.alpn.clone() }
-    pub fn set_timeout(&self, t: Option<Duration>) { *self.timeout.lock().unwrap() = t; }
+    pub fn set_timeout(&self, t: Option<Duration>) {
+        if std::ptr::eq(self.says, &TCP) && t.is_some_and(|t| t.is_zero()) { return; }       // a socket takes no such timeout, and keeps its own
+        *self.timeout.lock().unwrap() = t;
+    }
     pub fn raw(&self) -> Raw { self.raw }
 
     /// Runs a step until it's done; each wait for the socket may take as long as `timeout` says.
@@ -283,7 +329,7 @@ impl TlsStream {
         loop {
             match self.step(&mut step)? {
                 Ok(v) => return Ok(v),
-                Err(ev) => if !reactor::wait_ready(self.raw, ev, timeout, &self.closed) { return Err(timed_out()); },
+                Err(ev) => if !reactor::wait_ready(self.raw, ev, timeout, &self.closed) { return Err(self.says.late()); },
             }
         }
     }
@@ -297,16 +343,16 @@ impl TlsStream {
             Io::WantRead => reactor::READ,
             Io::WantWrite => reactor::WRITE,
         };
-        if closed { return Err(io_err(CLOSED.into())); }                 // nothing will ever make it ready
+        if closed { return Err(io_err(self.says.closed.into())); }                 // nothing will ever make it ready
         Ok(Err(ev))
     }
 
     /// `drive` for async code: waiting for the socket gives the thread back.
-    async fn drive_async<T>(&self, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
+    async fn drive_async<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
             match self.step(&mut step)? {
                 Ok(v) => return Ok(v),
-                Err(ev) => reactor::ready_or_closed(self.raw, ev, &self.closed).await,
+                Err(ev) => if !reactor::ready_within(self.raw, ev, timeout, &self.closed).await { return Err(self.says.late()); },
             }
         }
     }
@@ -317,17 +363,31 @@ impl TlsStream {
     }
 
     /// Writes all of `buf`, after any write that another thread has begun, with the timeout that is
-    /// set now, whatever is set while it runs. If this stops part-way (a timeout), nothing more can be written on the connection; reading goes on.
-    pub fn write_all_bytes(&self, mut buf: &[u8]) -> std::io::Result<()> {
+    /// set now, whatever is set while it runs. If this stops part-way (a timeout), nothing more can
+    /// be written on a TLS connection; reading goes on.
+    pub fn write_all_bytes(&self, buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
+        self.write_within(buf, timeout)
+    }
+
+    /// The same with a timeout of its own, for its turn and then for each wait.
+    pub fn write_within(&self, mut buf: &[u8], timeout: Option<Duration>) -> std::io::Result<()> {
         let mut turn = self.turns.take(timeout)?;
         while !buf.is_empty() {
             turn.started = true;
-            let n = self.drive(timeout, |e| self.write_step(e, buf))?;
-            buf = &buf[n..];
+            match self.drive(timeout, |e| self.write_step(e, buf)) {
+                Ok(n) => buf = &buf[n..],
+                Err(e) => { self.stopped(turn, &e); return Err(e); }
+            }
         }
         turn.done();
         Ok(())
+    }
+
+    /// A write has stopped part-way. Over TCP alone, a program may go on after a timeout, as with any
+    /// socket; TLS can't, and nobody can after a write that was cancelled.
+    fn stopped(&self, turn: Turn, why: &std::io::Error) {
+        if std::ptr::eq(self.says, &TCP) && why.kind() == std::io::ErrorKind::TimedOut { turn.done(); }
     }
 
     /// One step of a write; `close` may have come between two of them.
@@ -337,15 +397,17 @@ impl TlsStream {
     }
 
     /// The same, for async code: waiting for the socket gives the thread back.
-    pub async fn read_async(&self, buf: &mut [u8]) -> std::io::Result<usize> { self.drive_async(|e| e.read(buf)).await }
+    pub async fn read_async(&self, buf: &mut [u8]) -> std::io::Result<usize> { self.drive_async(None, |e| e.read(buf)).await }
 
     pub async fn write_async(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
         let mut turn = self.turns.take_async(timeout).await?;
         while !buf.is_empty() {
             turn.started = true;
-            let n = self.drive_async(|e| self.write_step(e, buf)).await?;
-            buf = &buf[n..];
+            match self.drive_async(timeout, |e| self.write_step(e, buf)).await {
+                Ok(n) => buf = &buf[n..],
+                Err(e) => { self.stopped(turn, &e); return Err(e); }
+            }
         }
         turn.done();
         Ok(())
@@ -354,7 +416,7 @@ impl TlsStream {
     /// Closes the connection at once. A write that is still going on, or waits for its turn, fails,
     /// and a read ends.
     pub fn close(&self) {
-        self.turns.change(|s| s.ended = Some(CLOSED));
+        self.turns.change(|s| s.ended = Some(self.says.closed));
         self.engine.lock().unwrap().close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
         self.closed.set(self.raw);
