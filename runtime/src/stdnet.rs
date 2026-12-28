@@ -1765,9 +1765,10 @@ mod tests {
         fn line(&self) -> String { match self { Peer::Plain(c) => c.readLine(), Peer::Tls(c) => c.readLine() }.unwrap().as_str().into() }
         fn write(&self, t: &str) { match self { Peer::Plain(c) => c.write(s(t)), Peer::Tls(c) => c.write(s(t)) }.ok().unwrap() }
         fn bytes(&self, b: &[u8]) { match self { Peer::Plain(c) => c.writeBytes(&b.to_vec()), Peer::Tls(c) => c.writeBytes(&b.to_vec()) }.ok().unwrap() }
-        /// Everything until the end of the connection.
-        fn rest(&self) -> Vec<u8> {
-            let mut all = Vec::new();
+        /// The first `n` bytes or more: whoever sends them has begun.
+        fn begin(&self, n: usize) -> Vec<u8> { let mut all = Vec::new(); while all.len() < n { all.extend(self.read(1000)); } all }
+        /// Everything until the end of the connection, after `all`.
+        fn rest(&self, mut all: Vec<u8>) -> Vec<u8> {
             loop { let part = self.read(100_000); if part.is_empty() { return all; } all.extend(part); }
         }
     }
@@ -1871,10 +1872,10 @@ mod tests {
                 let (_server, ws, peer) = if server { let (s, w, p) = server_websocket(tls); (Some(s), w, p) } else { let (w, p) = websocket(tls); (None, w, p) };
                 let data = text(8_000_000);                              // more than fits on the way: the other side has to read
                 let big = { let (ws, data) = (ws.clone(), data.clone()); parts.spawn("the send", move || { ws.send(s("hi")).and_then(|_| ws.send(s(data))) }) };
-                std::thread::sleep(SECOND / 10);
+                let all = peer.begin(100);
                 let close = parts.spawn("the close", move || ws.close(1001, s("bye")));
                 std::thread::sleep(SECOND / 5);                          // (by now the server's handler has returned)
-                let all = peer.rest();
+                let all = peer.rest(all);
                 if let Err(e) = big.join().unwrap() { panic!("tls: {tls}, server: {server}: {}", e.as_str()); }
                 close.join().unwrap();
                 let (got, left) = frames(&all);
@@ -1894,13 +1895,13 @@ mod tests {
                     let (ws, peer) = websocket(tls);
                     let data = s("x".repeat(if trickle { BIG } else { 30_000_000 }));
                     let send = { let (ws, data) = (ws.clone(), data.clone()); parts.spawn(&format!("{name}: the send"), move || ws.send(data).is_ok()) };
-                    std::thread::sleep(SECOND / 5);
+                    let mut all = peer.begin(100);
                     let close = { let ws = ws.clone(); parts.spawn(&format!("{name}: the close"), move || {
                         let start = Instant::now();
                         ws.close(1000, s("bye"));
                         start.elapsed()
                     }) };
-                    let (mut all, start) = (Vec::new(), Instant::now());
+                    let start = Instant::now();
                     loop {                                               // 10 MB a second, or 10 KB
                         let part = peer.read(if trickle { 1000 } else { 100_000 });
                         if part.is_empty() || (trickle && close.is_finished()) { break; }
@@ -1951,7 +1952,7 @@ mod tests {
                     peer.bytes(&[&[0x01, a.len() as u8], a.as_bytes(), &[0x89, 0], &[0x80, b.len() as u8], b.as_bytes()].concat());
                 }
                 peer.bytes(b"\x88\x00");
-                peer.rest()
+                peer.rest(Vec::new())
             });
             let readers: Vec<_> = (0..4).map(|k| { let ws = ws.clone(); parts.spawn(&format!("receiver {k}"), move || {
                 std::iter::from_fn(|| ws.receiveText()).map(|t| t.as_str().strip_prefix("message ").unwrap().parse::<usize>().unwrap()).collect::<Vec<_>>()
