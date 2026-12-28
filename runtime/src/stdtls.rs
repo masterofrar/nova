@@ -459,6 +459,7 @@ impl TlsStream {
 
     pub async fn write_async(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
+        std::future::poll_fn(|cx| crate::conc::poll_turn(cx, 1)).await;      // (an empty write does nothing else)
         let mut turn = self.turns.take_async(timeout).await?;
         while !buf.is_empty() {
             turn.started = true;

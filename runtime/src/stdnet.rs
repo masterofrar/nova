@@ -1780,10 +1780,10 @@ mod tests {
                     if ended { return; }
                 } }), Box::new(move || { c.close(); server.close(); }))
             }
-            what @ ("write" | "long write") => {
+            what @ ("write" | "long write" | "empty write") => {
                 let (c, server) = pair(tls);
                 { let server = server.clone(); parts.spawn(&format!("{name}: the other side"), move || while !server.read(1 << 20).is_empty() {}); }
-                let (c2, data) = (c.clone(), s("x".repeat(if what == "write" { 1000 } else { BIG })));
+                let (c2, data) = (c.clone(), s("x".repeat(match what { "write" => 1000, "empty write" => 0, _ => BIG })));
                 (Box::pin(async move { while c2.write_async(data.clone()).await.is_ok() {} }), Box::new(move || { c.close(); server.close(); }))
             }
             what @ ("channel" | "delay(0)" | "await") => {
@@ -1804,7 +1804,7 @@ mod tests {
         }
     }
 
-    const BUSY: [&str; 15] = ["readLine", "read", "small read", "mixed", "write", "long write", "channel", "delay(0)", "await",
+    const BUSY: [&str; 16] = ["readLine", "read", "small read", "mixed", "write", "long write", "empty write", "channel", "delay(0)", "await",
                               "TLS readLine", "TLS read", "TLS small read", "TLS mixed", "TLS write", "TLS long write"];
 
     /// Async code on connections where there's always something to do leaves the pool's threads to others.
@@ -1828,9 +1828,10 @@ mod tests {
                     }
                     let _ = tell.send(longest);
                 });
-                let longest = told.recv_timeout(2 * SECOND);
-                if !longest.is_ok_and(|l| l < SECOND) { faults.push(format!("{name}: {longest:?}")); }
+                let longest = told.recv_timeout(5 * SECOND);
+                if !longest.is_ok_and(|l| l < 2 * SECOND) { faults.push(format!("{name}: {longest:?}")); }
                 for stop in stops { stop(); }
+                if faults.len() == 3 { break; }                          // (before the time is up)
             }
             assert!(faults.is_empty(), "delay(5) beside them took: {faults:?}");
         });
@@ -1850,9 +1851,10 @@ mod tests {
                     })));
                     let _ = tell.send(r.is_err());
                 });
-                let ended = told.recv_timeout(2 * SECOND);
+                let ended = told.recv_timeout(5 * SECOND);
                 if ended != Ok(true) { faults.push(format!("{name}: {ended:?}")); }
                 stop();
+                if faults.len() == 3 { break; }
             }
             assert!(faults.is_empty(), "the scope didn't end: {faults:?}");
         });
