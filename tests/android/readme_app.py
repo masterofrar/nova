@@ -84,7 +84,10 @@ def make(app, readme):
         assert text.count(after) == 1, (name, after)
         write(text.replace(after, after + lines), os.path.join(app, name))
 
-    insert(GRADLE, "\ndependencies {\n", need(files.get(GRADLE), f"which lines {GRADLE} needs"))
+    lines = need(files.get(GRADLE), f"which lines {GRADLE} needs")
+    for library in ("androidx.activity:activity-ktx:", "org.jetbrains.kotlinx:kotlinx-coroutines-android:"):
+        need(f'implementation("{library}' in lines, f"that {GRADLE} needs {library[:-1]}")     # one can bring the other along
+    insert(GRADLE, "\ndependencies {\n", lines)
     for line in need(files.get(MANIFEST), f"which lines {MANIFEST} needs").splitlines():
         if line.startswith("<uses-permission"):
             insert(MANIFEST, 'res/android">\n', line + "\n")

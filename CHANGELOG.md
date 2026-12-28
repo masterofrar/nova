@@ -12,10 +12,13 @@
   affected. The server's messages now have to come once each and in order.
 - An error in an HTTP/3 handshake closed the connection, but a right message after it could open it
   again. It is final now, on both sides. Affected: HTTP/3 clients and servers in 1.2 and 1.3.
-- Nova's HTTP/3 server ran requests that arrived before the client's last handshake message, which
-  confirms that both sides saw the same handshake. It now waits for that message. Affected: servers
-  with `setHttp3(true)` in 1.2 and 1.3. Only the client that had made the connection could send such
-  a request, so this let nobody else in.
+- Nova's HTTP/3 server ran ordinary (1-RTT) requests that arrived before the client's last handshake
+  message, which confirms that both sides saw the same handshake. They now wait for it. Affected:
+  servers with `setHttp3(true)` in 1.2 and 1.3. Only the client that had made the connection could
+  send such a request, so this let nobody else in. GET, HEAD and OPTIONS requests that a returning
+  client sends with its first packet (0-RTT) still run early, by design. Someone who records such a
+  packet can send it again for about 10 seconds, and the handler runs again. So these handlers
+  shouldn't change anything; other methods wait for the handshake.
 - After `Http.acceptInvalidCertificates(true)` and back to `false`, HTTP/3 requests could still go
   over a connection made without a check, or resume such a session. Connections and sessions are now
   kept apart by trust settings. Affected: programs that switch this setting while they run and use
@@ -24,11 +27,12 @@
   timed out, could lose or mix data. Writers now take turns, in the order in which they came, and
   after a write that stopped part-way the connection takes no more. Affected: all systems, up to
   1.3.
-- On Windows, closing a connection didn't end what other threads and tasks were waiting for on it:
-  reads and writes on TLS connections, and async ones (`read`, `readLine`, `write`, `writeLine`,
-  `writeBytes` in async code) on plain TCP connections too. Closing now ends them. Affected:
-  programs on Windows, up to 1.3. A blocking `read` on a plain TCP connection still isn't ended
-  there.
+- `close()` on a TCP connection waited for a write that was under way, and `close()` on a WebSocket
+  for a `send`. The other side could hold up both for ever by not reading. On Windows, closing also
+  didn't end what others were waiting for: reads and writes on TLS connections, and reads on plain
+  TCP ones. `close()` now ends every read and write on the connection, blocking and async, on every
+  system. A WebSocket still sends its close frame first, if sends under way and the network let it
+  within a second each. Affected: all systems, up to 1.3.
 
 **Android**
 
@@ -47,6 +51,10 @@
 
 **Fixes**
 
+- An async write of a large block on a TCP connection gives its thread back while it waits, and
+  `setTimeout` counts for async writes on TLS connections too.
+- On Windows, `setTimeout` on a TCP connection now counts for reads.
+- A blocking read on a TCP connection after an async one no longer loses what had arrived already.
 - An error in a `deinit` that runs because of another error no longer aborts the program: the
   first error is the one that is reported.
 

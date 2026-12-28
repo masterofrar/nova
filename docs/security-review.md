@@ -92,13 +92,14 @@ but a later Finished could open it again. With the check above in place this let
 a server still had to prove itself. It affected clients and servers in 1.2 and 1.3. A connection
 that is closing now takes nothing but the other side's close.
 
-**The HTTP/3 server read requests before the client's Finished.** The client's Finished confirms
-that both sides saw the same handshake, and the standard (RFC 9001, 5.7) has a server wait for it.
-Nova's ran requests that arrived earlier. This affected servers with `setHttp3(true)` in 1.2 and
-1.3. Such a request needs the connection's keys, which only the client that made the connection has,
-and Nova's server doesn't ask clients for certificates, so nobody else could send one or read the
-answer, and no check of the client was skipped. The server now drops what comes too early, and the
-client sends it again.
+**The HTTP/3 server read ordinary requests before the client's Finished.** The client's Finished
+confirms that both sides saw the same handshake, and the standard (RFC 9001, 5.7) has a server
+wait for it before it takes ordinary (1-RTT) data. Nova's ran requests that arrived earlier. This
+affected servers with `setHttp3(true)` in 1.2 and 1.3. Such a request needs the connection's keys,
+which only the client that made the connection has, and Nova's server doesn't ask clients for
+certificates, so nobody else could send one or read the answer, and no check of the client was
+skipped. The server now drops 1-RTT data that comes too early, and the client sends it again.
+Requests in 0-RTT are another matter, and still run early: see "Still open".
 
 **Unchecked HTTP/3 connections and sessions were reused for checked requests.** Connections were
 kept by host and port alone, and session tickets by name and port. After
@@ -116,13 +117,14 @@ which they came, and after a write that was cut off the connection refuses furth
 TLS 1.3 client, used on macOS, also sent a write's data twice when new keys arrived in the middle
 of it (1.0 to 1.3); it doesn't any more.
 
-**Closing a connection didn't end waits on it on Windows.** After one thread had closed a
-connection, reads and writes that waited on it without a timeout stayed stuck until the other side
-went away, and a hostile one could simply stay. This affected programs on Windows, up to 1.3:
-reads and writes on TLS connections, blocking and async, and async ones on plain TCP connections
-(`read`, `readLine`, `write`, `writeLine` and `writeBytes` in async code). Closing now ends all of
-these. A *blocking* read on a plain TCP connection still isn't ended by `close()` on Windows; see
-"Still open".
+**The other side could keep a connection from closing.** `close()` on a TCP connection waited for
+the lock of a write that was under way, and `close()` on a WebSocket for a `send`. When the other
+side stopped reading, neither the write nor the close ended, and each held a thread; an async
+write held one too. On Windows, closing also didn't end what others were waiting for without a
+timeout: reads and writes on TLS connections, and reads on plain TCP ones. This affected every
+system, up to 1.3, and any server that uses these and that a hostile client could reach. `close()` now ends every read
+and write on the connection, blocking and async, and waits for none of them. A WebSocket sends its
+close frame first, but waits at most a second for sends under way and a second for the network.
 
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server
@@ -291,7 +293,13 @@ objects are freed at once. This was found before Android support was released.
   don't trust.
 - **Android on a real phone.** The ARM64 and ARMv7 libraries are built and checked in CI but
   haven't run on a phone yet; the tests run on x86-64 emulators.
-- **A blocking read on a plain TCP connection** isn't ended by `close()` from another thread on
-  Windows. It ends when the other side sends something or goes away, or at its timeout.
+- **HTTP/3 requests in 0-RTT can be replayed.** A client that has talked to a server before sends
+  GET, HEAD and OPTIONS requests with its very first packet, and Nova's server runs them before
+  the handshake proves anything. Someone who can record that packet can send it again, as often as
+  they like, for about 10 seconds, and the handler runs each time. They can't read the answer or
+  change the request. These methods are meant to change nothing; a GET handler that does (counts,
+  buys, deletes) can be made to do it again. All other methods wait for the client's Finished,
+  which a replay can't give. There is no setting that turns off only this: leave HTTP/3 off (the
+  default), or use POST for whatever changes something.
 - **HTTP/3 request handlers run on a thread each**, so a flood of requests is limited only by
   the stream and connection limits above.

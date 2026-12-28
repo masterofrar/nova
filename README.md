@@ -1243,7 +1243,8 @@ rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-android
 
 Nova finds the NDK where Android Studio puts it. If yours is somewhere else, set
 `ANDROID_NDK_HOME` to its folder. Everything is there when `nova targets` says "ready" for the
-three `android-` lines ("ready to build" is enough).
+three `android-` lines ("ready to build" is enough). If Android Studio was open while you installed
+Nova, close it and open it again, so that its terminal finds `nova`.
 
 **2. Make an empty app.** In Android Studio: New Project > Empty Activity, and fill in:
 
@@ -1255,7 +1256,8 @@ Any empty app in Kotlin will do. If its package has another name, use that name 
 line of both Kotlin files below, and in the folders that they go into.
 
 **3. Write the library.** Put this file into the project's own folder, the one that has the folder
-`app` in it. Kotlin will see the functions marked `@export`:
+`app` in it. In Android Studio, that folder shows when the list on the left is set to "Project" and
+not "Android"; Explorer or Finder shows it too. Kotlin will see the functions marked `@export`:
 
 ```kotlin
 // shop.nv
@@ -1372,8 +1374,11 @@ class MainActivity : ComponentActivity() {
 }
 ```
 
-**9. Press Run** (the green triangle), with a phone connected or an emulator chosen next to it. If
-there is none to choose, make one under Tools > Device Manager. The middle of the screen says
+**9. Press Run** (the green triangle), with a phone connected or an emulator chosen next to it. A
+phone needs USB debugging turned on first: in its Settings, tap "Build number" seven times (often
+under "About phone"), then turn on "USB debugging" in the "Developer options" that appear, connect
+the cable, and allow this computer on the phone. If there is no emulator to choose, make one under
+Tools > Device Manager. The middle of the screen says
 "tea costs 2.5". Ask for "cake" instead of "tea", and it says "there is no cake in this shop".
 
 What an exported function can take and return:
@@ -1531,8 +1536,9 @@ ordinary function, and the `Cpu.has` check sends calls to the portable path.
 - a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
   RISC-V and 32-bit ARM jobs
 - on an Android 14 emulator: the suite's programs (`python tests/run_tests.py --target
-  android-x64`) without the two for TLS and HTTP/3, which need an app around them; a test app that
-  calls Nova from Kotlin and covers those; the sample app; and the app from the
+  android-x64`) without the two for TLS and HTTP/3, which need an app around them, and without
+  those that need a database server; a test app that calls Nova from Kotlin and covers TLS and
+  HTTP/3; the sample app; and the app from the
   [Android](#android) section. On an Android 7 emulator: the test app, the sample app and the time
   zone test, not the whole suite. The ARM64 and ARMv7 libraries are built and checked as files,
   and Android libraries are also built on Windows
@@ -1990,15 +1996,18 @@ Standard library limits:
   HTTP/1.1 connections.
 - HTTP/3 runs on Nova's own QUIC and TLS 1.3, client and server, and is off by default:
   `server.setHttp3(true)` serves it on the HTTPS port number over UDP (and advertises it with
-  `Alt-Svc`), with a PEM or .p12 certificate; `Http.setHttp3(true)` makes the client try it first and fall back to HTTP/2 or
-  HTTP/1.1 when a server doesn't answer over UDP. Certificates are checked by the system's
-  verifier, as for HTTPS. The server follows clients that change address (a new network, NAT
-  rebinding), and under load it checks new clients' addresses with a Retry first (set
-  `NOVA_HTTP3_RETRY=1` to always do so). A new connection to a server Nova has talked to
-  resumes the session with a ticket and sends GET, HEAD and OPTIONS requests at once (0-RTT);
-  the server runs other requests that arrive that early only once the handshake has proved the
-  client, so a replayed copy can't repeat them. `Http.closeConnections()` closes the kept
-  HTTP/3 connections. Not supported yet: server push.
+  `Alt-Svc`), with a PEM or .p12 certificate; `Http.setHttp3(true)` makes the client try it first
+  and fall back to HTTP/2 or HTTP/1.1 when a server doesn't answer over UDP. Certificates are
+  checked by the system's verifier, as for HTTPS. The server follows clients that change address
+  (a new network, NAT rebinding), and under load it checks new clients' addresses with a Retry
+  first (set `NOVA_HTTP3_RETRY=1` to always do so). A new connection to a server Nova has talked
+  to resumes the session with a ticket and sends GET, HEAD and OPTIONS requests at once (0-RTT);
+  the server runs these three at once, and other requests that arrive that early only once the
+  handshake has proved the client. So someone who records such a first packet can send it again
+  for about 10 seconds, and a GET, HEAD or OPTIONS handler runs again; use POST for whatever
+  changes something. There's no setting for this alone: without `setHttp3(true)` it doesn't
+  happen. `Http.closeConnections()` closes the kept HTTP/3 connections. Not supported yet: server
+  push.
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
