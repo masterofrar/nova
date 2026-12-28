@@ -61,12 +61,6 @@ fn raw_listener(s: &TcpListener) -> crate::conc::reactor::Raw { use std::os::fd:
 #[cfg(windows)]
 fn raw_listener(s: &TcpListener) -> crate::conc::reactor::Raw { use std::os::windows::io::AsRawSocket; s.as_raw_socket() as usize }
 
-fn take_line(buf: &mut Vec<u8>) -> Option<Str> {
-    let i = buf.iter().position(|&b| b == b'\n')?;
-    let line: Vec<u8> = buf.drain(..=i).collect();
-    Some(s(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string()))
-}
-
 /// A TCP connection: what a TLS connection is, over a stream without TLS. So both wait, take turns
 /// to write, and are closed in the same way.
 #[derive(Clone, PartialEq)]
@@ -1012,7 +1006,7 @@ impl NHttp {
 
 // ---------------------------------------------------------------- TLS
 
-use crate::stdtls::{ClientOptions, ServerCert, TlsStream};
+use crate::stdtls::{ClientOptions, Engine, Io, ServerCert, TlsStream};
 
 /// Options for TLS clients: extra trusted certificates, ALPN protocols.
 #[derive(Clone, Default)]
@@ -1057,7 +1051,99 @@ impl NTlsCertificate {
     }
 }
 
-struct TlsConn { st: TlsStream, pending: Mutex<Vec<u8>> }
+/// What has been read from a connection and not been asked for yet: `data` from `at` on. Before
+/// `searched` there is no end of a line.
+#[derive(Default)]
+struct Held { data: Vec<u8>, at: usize, searched: usize }
+
+/// How much is read at a time, also for whoever asks for less: a small read empties the socket like
+/// a large one (a system answers a close with bytes unread by dropping what isn't sent yet), and the
+/// next ones cost no call to the system.
+const BLOCK: usize = 16384;
+
+impl Held {
+    fn bytes(&self) -> &[u8] { &self.data[self.at..] }
+    fn skip(&mut self, n: usize) {
+        self.at += n;
+        if self.at < self.data.len() { return; }
+        self.data.clear();
+        if self.data.capacity() > 4 * BLOCK { self.data = Vec::new(); }
+        (self.at, self.searched) = (0, 0);
+    }
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let n = n.min(self.bytes().len());
+        if self.at == 0 && n == self.data.len() && 2 * n >= self.data.capacity() { return std::mem::take(self).data; }
+        let part = self.bytes()[..n].to_vec();
+        self.skip(n);
+        part
+    }
+    /// The next `n` bytes as a line, without its end.
+    fn text(&mut self, n: usize) -> Str {
+        let line = s(String::from_utf8_lossy(&self.bytes()[..n]).trim_end_matches(['\n', '\r']));
+        self.skip(n);
+        line
+    }
+    fn line(&mut self) -> Option<Str> {
+        let from = self.searched.max(self.at);
+        match self.data[from..].iter().position(|&b| b == b'\n') {
+            Some(i) => Some(self.text(from + i + 1 - self.at)),
+            None => { self.searched = self.data.len(); None }
+        }
+    }
+    /// One step of reading, straight into here: bytes that have left the socket can't get lost.
+    fn fill(&mut self, e: &mut dyn Engine, block: usize) -> Result<Io<usize>, String> {
+        if self.at > self.data.len() / 2 {
+            self.data.drain(..self.at);
+            self.searched = self.searched.saturating_sub(self.at);
+            self.at = 0;
+        }
+        let old = self.data.len();
+        if old == 0 && self.data.capacity() < block { self.data = vec![0; block]; } else { self.data.resize(old + block, 0); }
+        let r = e.read(&mut self.data[old..]);
+        self.data.truncate(old + if let Ok(Io::Done(n)) = r { n } else { 0 });
+        r
+    }
+}
+
+/// A connection with what is held from it. Whoever reads takes a turn for all of one call, so that
+/// each gets connected bytes and none waits for the socket while another one has what it wants.
+/// A reader that gives up, for whatever reason, leaves what there is to the next.
+struct TlsConn { st: Arc<TlsStream>, held: Mutex<Held> }
+
+impl TlsConn {
+    fn new(st: Arc<TlsStream>, data: Vec<u8>) -> TlsConn { TlsConn { st, held: Mutex::new(Held { data, ..Default::default() }) } }
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> { self.held.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Reads until `want` finds what it wants. It's asked once more at the end of the connection, or
+    /// when the time is up. For the one whose turn it is.
+    fn next<T>(&self, block: usize, timeout: Option<std::time::Duration>, mut want: impl FnMut(&mut Held, bool) -> Option<T>) -> Option<T> {
+        loop {
+            if let Some(found) = want(&mut self.held(), false) { return Some(found); }
+            if let Ok(0) | Err(_) = self.st.drive(timeout, |e| self.held().fill(e, block)) { return want(&mut self.held(), true); }
+        }
+    }
+    fn get<T>(&self, block: usize, want: impl FnMut(&mut Held, bool) -> Option<T>) -> Option<T> {
+        let timeout = self.st.timeout();
+        let _turn = self.st.readers.take(timeout).ok()?;
+        self.next(block, timeout, want)
+    }
+    /// The same in async code: waiting gives the thread back.
+    async fn get_async<T>(&self, block: usize, mut want: impl FnMut(&mut Held, bool) -> Option<T>) -> Option<T> {
+        let _turn = self.st.readers.take_async(None).await.ok()?;
+        loop {
+            if let Some(found) = want(&mut self.held(), false) { return Some(found); }
+            if let Ok(0) | Err(_) = self.st.drive_async(None, |e| self.held().fill(e, block)).await { return want(&mut self.held(), true); }
+        }
+    }
+}
+
+// what the ways of reading want: (what is held, is that all?)
+fn a_line(h: &mut Held, ended: bool) -> Option<Str> {
+    h.line().or_else(|| { let n = h.bytes().len(); (ended && n > 0).then(|| h.text(n)) })
+}
+fn some(n: usize) -> impl FnMut(&mut Held, bool) -> Option<Vec<u8>> { move |h, _| (!h.bytes().is_empty()).then(|| h.take(n)) }
+/// How many bytes `read` may give at once, and how many to read for them.
+fn sizes(max: i64) -> (usize, usize) { let n = max.clamp(1, 1 << 24) as usize; (n, n.clamp(BLOCK, 1 << 20)) }
 
 /// A TLS connection (client or server side).
 #[derive(Clone)]
@@ -1068,7 +1154,7 @@ impl Show for NTlsConnection { fn show(&self) -> String { format!("TlsConnection
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl NTlsConnection {
-    fn wrap(st: TlsStream) -> NTlsConnection { NTlsConnection(Arc::new(TlsConn { st, pending: Mutex::new(Vec::new()) })) }
+    fn wrap(st: TlsStream) -> NTlsConnection { NTlsConnection(Arc::new(TlsConn::new(Arc::new(st), Vec::new()))) }
 
     pub fn connect(host: Str, port: i64, options: Option<NTlsOptions>, timeout: Option<NDuration>) -> Result<NTlsConnection, Str> {
         let t = timeout.map(|t| t.std()).unwrap_or(HANDSHAKE_TIMEOUT);
@@ -1085,36 +1171,11 @@ impl NTlsConnection {
     pub fn alpnProtocol(&self) -> Option<Str> { self.0.st.alpn().map(s) }
     pub fn setTimeout(&self, t: Option<NDuration>) { self.0.st.set_timeout(t.map(|t| t.std())) }
 
-    fn fill(&self) -> bool {
-        let mut buf = vec![0u8; 16384];
-        match self.0.st.read_some(&mut buf) {
-            Ok(0) | Err(_) => false,
-            Ok(n) => { self.0.pending.lock().unwrap().extend_from_slice(&buf[..n]); true }
-        }
-    }
-    pub fn readLine(&self) -> Option<Str> {
-        loop {
-            if let Some(l) = take_line(&mut self.0.pending.lock().unwrap()) { return Some(l); }
-            if !self.fill() {
-                let rest = std::mem::take(&mut *self.0.pending.lock().unwrap());
-                if rest.is_empty() { return None; }
-                return Some(s(String::from_utf8_lossy(&rest).trim_end_matches(['\n', '\r']).to_string()));
-            }
-        }
-    }
-    pub fn read(&self, max: i64) -> Vec<u8> {
-        let max = max.clamp(1, 1 << 24) as usize;
-        {
-            let mut p = self.0.pending.lock().unwrap();
-            if !p.is_empty() { let n = max.min(p.len()); return p.drain(..n).collect(); }
-        }
-        let mut buf = vec![0u8; max];
-        match self.0.st.read_some(&mut buf) { Ok(n) => { buf.truncate(n); buf } Err(_) => vec![] }
-    }
+    pub fn readLine(&self) -> Option<Str> { self.0.get(BLOCK, a_line) }
+    pub fn read(&self, max: i64) -> Vec<u8> { let (n, block) = sizes(max); self.0.get(block, some(n)).unwrap_or_default() }
     pub fn readAll(&self) -> Str {
-        while self.fill() {}
-        let all = std::mem::take(&mut *self.0.pending.lock().unwrap());
-        s(String::from_utf8_lossy(&all))
+        let all = self.0.get(4 * BLOCK, |h, ended| ended.then(|| { let n = h.bytes().len(); h.take(n) }));
+        s(String::from_utf8_lossy(&all.unwrap_or_default()))
     }
     pub fn write(&self, text: Str) -> Result<(), Str> { self.writeBytes(&text.as_str().as_bytes().to_vec()) }
     pub fn writeLine(&self, text: Str) -> Result<(), Str> { self.write(s(format!("{}\n", text.as_str()))) }
@@ -1122,32 +1183,8 @@ impl NTlsConnection {
     pub fn close(&self) { self.0.st.close() }
 
     // async versions: waiting on the socket gives the thread back
-    async fn fill_async(&self) -> bool {
-        let mut buf = vec![0u8; 16384];
-        match self.0.st.read_async(&mut buf).await {
-            Ok(0) | Err(_) => false,
-            Ok(n) => { self.0.pending.lock().unwrap().extend_from_slice(&buf[..n]); true }
-        }
-    }
-    pub async fn readLine_async(&self) -> Option<Str> {
-        loop {
-            if let Some(l) = take_line(&mut self.0.pending.lock().unwrap()) { return Some(l); }
-            if !self.fill_async().await {
-                let rest = std::mem::take(&mut *self.0.pending.lock().unwrap());
-                if rest.is_empty() { return None; }
-                return Some(s(String::from_utf8_lossy(&rest).trim_end_matches(['\n', '\r']).to_string()));
-            }
-        }
-    }
-    pub async fn read_async(&self, max: i64) -> Vec<u8> {
-        let max = max.clamp(1, 1 << 24) as usize;
-        {
-            let mut p = self.0.pending.lock().unwrap();
-            if !p.is_empty() { let n = max.min(p.len()); return p.drain(..n).collect(); }
-        }
-        let mut buf = vec![0u8; max];
-        match self.0.st.read_async(&mut buf).await { Ok(n) => { buf.truncate(n); buf } Err(_) => vec![] }
-    }
+    pub async fn readLine_async(&self) -> Option<Str> { self.0.get_async(BLOCK, a_line).await }
+    pub async fn read_async(&self, max: i64) -> Vec<u8> { let (n, block) = sizes(max); self.0.get_async(block, some(n)).await.unwrap_or_default() }
     pub async fn writeBytes_async(&self, b: &Vec<u8>) -> Result<(), Str> { self.0.st.write_async(b).await.map_err(e2s) }
     pub async fn write_async(&self, text: Str) -> Result<(), Str> { self.writeBytes_async(&text.as_str().as_bytes().to_vec()).await }
     pub async fn writeLine_async(&self, text: Str) -> Result<(), Str> { self.write_async(s(format!("{}\n", text.as_str()))).await }
@@ -1195,18 +1232,13 @@ fn ws_accept(key: &str) -> String {
     crate::NBase64::encodeBytes(&h).as_str().to_string()
 }
 
-type WsReader = BufReader<std::io::Chain<std::io::Cursor<Vec<u8>>, ArcTls>>;
 struct WsInner {
-    r: Mutex<WsReader>,
-    st: Arc<TlsStream>,
+    conn: TlsConn,
+    begun: Mutex<Option<(bool, Vec<u8>)>>,        // a message of which more frames have to come: (is it text, what there is)
     client: bool,
     closed: AtomicBool,
     max: AtomicUsize,
 }
-
-/// How long the last frame may wait, first for sends that are under way and then for the network.
-/// The other side may have stopped reading, and closing mustn't depend on it.
-const GOODBYE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct NWebSocket(Arc<WsInner>);
@@ -1226,13 +1258,11 @@ impl NWebSocketMessage {
     pub fn bytes(&self) -> Vec<u8> { self.data.clone() }
 }
 
-fn ws_err(m: &str) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string()) }
-
 impl NWebSocket {
     /// `read`: what came with the handshake already.
     fn new(read: &[u8], st: Arc<TlsStream>, client: bool) -> NWebSocket {
-        let r = BufReader::new(std::io::Cursor::new(read.to_vec()).chain(ArcTls(st.clone())));
-        NWebSocket(Arc::new(WsInner { r: Mutex::new(r), st, client, closed: AtomicBool::new(false), max: AtomicUsize::new(16 << 20) }))
+        NWebSocket(Arc::new(WsInner { conn: TlsConn::new(st, read.to_vec()), begun: Mutex::new(None), client,
+                                      closed: AtomicBool::new(false), max: AtomicUsize::new(16 << 20) }))
     }
 
     /// Connect to ws://host[:port]/path or wss://... (TLS).
@@ -1277,7 +1307,7 @@ impl NWebSocket {
     pub fn isOpen(&self) -> bool { !self.0.closed.load(Ordering::Relaxed) }
     pub fn setMaxMessageSize(&self, bytes: i64) { self.0.max.store(bytes.max(1) as usize, Ordering::Relaxed) }
 
-    fn write_frame(&self, op: u8, data: &[u8]) -> std::io::Result<()> { self.0.st.write_all_bytes(&self.frame(op, data)) }
+    fn write_frame(&self, op: u8, data: &[u8]) -> std::io::Result<()> { self.0.conn.st.write_all_bytes(&self.frame(op, data)) }
 
     fn frame(&self, op: u8, data: &[u8]) -> Vec<u8> {
         let mut f = Vec::with_capacity(data.len() + 14);
@@ -1298,44 +1328,42 @@ impl NWebSocket {
         f
     }
 
-    fn read_frame(&self, r: &mut WsReader) -> std::io::Result<(bool, u8, Vec<u8>)> {
-        let mut h = [0u8; 2];
-        r.read_exact(&mut h)?;
-        let fin = h[0] & 0x80 != 0;
-        if h[0] & 0x70 != 0 { return Err(ws_err("WebSocket frame uses an extension that wasn't negotiated")); }
-        let op = h[0] & 0x0f;
-        let masked = h[1] & 0x80 != 0;
-        if masked == self.0.client { return Err(ws_err(if self.0.client { "the server masked a frame" } else { "the client sent an unmasked frame" })); }
-        let mut len = (h[1] & 0x7f) as u64;
-        if len == 126 { let mut b = [0u8; 2]; r.read_exact(&mut b)?; len = u16::from_be_bytes(b) as u64; }
-        else if len == 127 { let mut b = [0u8; 8]; r.read_exact(&mut b)?; len = u64::from_be_bytes(b); }
-        if len > self.0.max.load(Ordering::Relaxed) as u64 { return Err(ws_err("WebSocket message is too big")); }
+    /// The next frame, once all of it is there: (is it the last of its message, the kind, the data).
+    fn read_frame(&self, held: &mut Held) -> Option<Result<(bool, u8, Vec<u8>), &'static str>> {
+        let b = held.bytes();
+        let &[first, second, ..] = b else { return None };
+        if first & 0x70 != 0 { return Some(Err("WebSocket frame uses an extension that wasn't negotiated")); }
+        let masked = second & 0x80 != 0;
+        if masked == self.0.client { return Some(Err(if self.0.client { "the server masked a frame" } else { "the client sent an unmasked frame" })); }
+        let (len, mut at) = match second & 0x7f {
+            126 => (u16::from_be_bytes(b.get(2..4)?.try_into().unwrap()) as u64, 4),
+            127 => (u64::from_be_bytes(b.get(2..10)?.try_into().unwrap()), 10),
+            n => (n as u64, 2),
+        };
+        if len > self.0.max.load(Ordering::Relaxed) as u64 { return Some(Err("WebSocket message is too big")); }
         let mut key = [0u8; 4];
-        if masked { r.read_exact(&mut key)?; }
-        let mut data = vec![0u8; len as usize];
-        r.read_exact(&mut data)?;
+        if masked { key.copy_from_slice(b.get(at..at + 4)?); at += 4; }
+        let mut data = b.get(at..at + len as usize)?.to_vec();
         if masked { for (i, b) in data.iter_mut().enumerate() { *b ^= key[i & 3]; } }
-        Ok((fin, op, data))
+        held.skip(at + len as usize);
+        Some(Ok((first & 0x80 != 0, first & 0x0f, data)))
     }
 
     /// The next message, or null once the connection is closed.
     pub fn receive(&self) -> Option<NWebSocketMessage> {
         if !self.isOpen() { return None; }
-        let mut r = self.0.r.lock().unwrap();
-        let mut msg: Option<(bool, Vec<u8>)> = None;
+        let _turn = self.0.conn.st.readers.take(None).ok()?;               // for all frames of one message
         loop {
-            let (fin, op, data) = match self.read_frame(&mut r) {
-                Ok(f) => f,
-                Err(e) => {
-                    let code = if e.kind() == std::io::ErrorKind::InvalidData { 1002 } else { 1006 };
-                    drop(r);
-                    if code == 1002 { self.close(1002, s(e.to_string())); } else { self.finish(); }
-                    return None;
-                }
+            if !self.isOpen() { return None; }
+            let (fin, op, data) = match self.0.conn.next(4 * BLOCK, None, |held, _| self.read_frame(held)) {
+                Some(Ok(frame)) => frame,
+                Some(Err(why)) => { self.close(1002, s(why)); return None; }
+                None => { self.finish(); return None; }
             };
+            let mut begun = self.0.begun.lock().unwrap_or_else(|e| e.into_inner());
             match op {
                 0x8 => {
-                    drop(r);
+                    drop(begun);
                     if self.isOpen() {
                         let code = if data.len() >= 2 { data[..2].to_vec() } else { vec![] };
                         self.goodbye(&code);
@@ -1343,24 +1371,25 @@ impl NWebSocket {
                     self.finish();
                     return None;
                 }
-                0x9 => { let _ = self.write_frame(0xA, &data); }
+                0x9 => { drop(begun); let _ = self.write_frame(0xA, &data); continue; }
                 0xA => {}
                 0x1 | 0x2 => {
-                    if msg.is_some() { drop(r); self.close(1002, s("a new message started inside another")); return None; }
-                    msg = Some((op == 0x1, data));
+                    if begun.is_some() { drop(begun); self.close(1002, s("a new message started inside another")); return None; }
+                    *begun = Some((op == 0x1, data));
                 }
-                0x0 => match msg.as_mut() {
+                0x0 => match begun.as_mut() {
                     Some(m) => {
-                        if m.1.len() + data.len() > self.0.max.load(Ordering::Relaxed) { drop(r); self.close(1009, s("message too big")); return None; }
+                        if m.1.len() + data.len() > self.0.max.load(Ordering::Relaxed) { drop(begun); self.close(1009, s("message too big")); return None; }
                         m.1.extend_from_slice(&data);
                     }
-                    None => { drop(r); self.close(1002, s("a continuation frame with no message")); return None; }
+                    None => { drop(begun); self.close(1002, s("a continuation frame with no message")); return None; }
                 },
-                _ => { drop(r); self.close(1002, s("unknown WebSocket frame type")); return None; }
+                _ => { drop(begun); self.close(1002, s("unknown WebSocket frame type")); return None; }
             }
             if fin && op != 0x9 && op != 0xA {
-                if let Some((text, data)) = msg.take() {
-                    if text && std::str::from_utf8(&data).is_err() { drop(r); self.close(1007, s("text message isn't UTF-8")); return None; }
+                if let Some((text, data)) = begun.take() {
+                    drop(begun);
+                    if text && std::str::from_utf8(&data).is_err() { self.close(1007, s("text message isn't UTF-8")); return None; }
                     return Some(NWebSocketMessage { text, data });
                 }
             }
@@ -1386,18 +1415,18 @@ impl NWebSocket {
 
     fn finish(&self) {
         self.0.closed.store(true, Ordering::Relaxed);
-        self.0.st.close();
+        self.0.conn.st.close();
     }
 
     /// The close frame, unless the connection is stuck.
-    fn goodbye(&self, data: &[u8]) { let _ = self.0.st.write_within(&self.frame(0x8, data), Some(GOODBYE)); }
+    fn goodbye(&self, data: &[u8]) { let _ = self.0.conn.st.write_last(&self.frame(0x8, data)); }
 
     pub fn close(&self, code: i64, reason: Str) {
         if self.0.closed.swap(true, Ordering::Relaxed) { return; }
         let mut p = (code.clamp(1000, 4999) as u16).to_be_bytes().to_vec();
         p.extend_from_slice(&reason.as_str().as_bytes()[..reason.as_str().len().min(123)]);
         self.goodbye(&p);
-        self.0.st.close();
+        self.0.conn.st.close();
     }
 }
 
@@ -1582,6 +1611,136 @@ mod tests {
         });
     }
 
+    // ------------------------------------------------ reading, over TCP and TLS alike
+
+    /// Two ends of a connection. (A TCP connection has the same inside as a TLS one.)
+    fn pair(tls: bool) -> (NTlsConnection, NTlsConnection) {
+        if !tls { let (c, other) = tcp_pair(); return (c.0, other.0); }
+        let l = NTlsListener::bind(s("127.0.0.1"), 0, certificate(), vec![]).ok().unwrap();
+        let port = l.localPort();
+        let server = std::thread::spawn(move || l.accept().ok().unwrap());
+        let c = NTlsConnection::connect(s("127.0.0.1"), port, Some(unchecked()), None).ok().unwrap();
+        (c, server.join().unwrap())
+    }
+
+    /// A server that reads only the beginning of a request, answers and closes: the whole answer
+    /// arrives. (With bytes unread, a system resets the connection and drops what isn't sent yet.)
+    #[test] fn an_answer_arrives_whole_after_a_small_read() {
+        limited(|parts| {
+            let all: Vec<_> = [(100, 4), (6000, 1000)].into_iter().flat_map(|x| [(x, false), (x, true)]).flat_map(|x| [(x, false), (x, true)])
+                .map(|(((request, first), later), tls)| {
+                    let name = format!("read({first}) of {request}, async: {later}, tls: {tls}");
+                    parts.spawn(&name.clone(), move || {
+                        let (c, server) = pair(tls);
+                        c.writeBytes(&vec![b'q'; request]).ok().unwrap();
+                        std::thread::sleep(SECOND / 5);
+                        let answer = std::thread::spawn(move || {
+                            assert_eq!(if later { wait(server.read_async(first as i64)) } else { server.read(first as i64) }.len(), first);
+                            assert!(server.writeBytes(&vec![b'a'; 3_000_000]).is_ok());
+                            server.close();
+                        });
+                        let mut got = 0;
+                        loop {
+                            let n = c.read(64_000).len();
+                            if n == 0 { break; }
+                            got += n;
+                            std::thread::sleep(SECOND / 200);
+                        }
+                        answer.join().unwrap();
+                        (name, got)
+                    })
+                }).collect();
+            for one in all { let (name, got) = one.join().unwrap(); assert_eq!(got, 3_000_000, "{name}"); }
+        });
+    }
+
+    /// Several threads and tasks that read lines from one connection each get whole ones, in their
+    /// order, and every line goes to one of them.
+    #[test] fn several_readers_get_whole_lines() {
+        limited(|parts| {
+            for (tls, n, rounds) in [(false, 200_000, 5), (true, 100_000, 3)] {
+                for round in 0..rounds {
+                    let (c, server) = pair(tls);
+                    let writer = parts.spawn("the writer", move || {
+                        let mut block = String::new();
+                        for i in 0..n {
+                            block += &format!("line {i} of the text\n");
+                            if block.len() > 5000 { server.write(s(std::mem::take(&mut block))).ok().unwrap(); }
+                        }
+                        server.write(s(block + "the last one")).ok().unwrap();
+                        server.close();
+                    });
+                    let readers: Vec<_> = (0..4).map(|k| { let c = c.clone(); parts.spawn(&format!("reader {k}"), move || {
+                        let mut mine = Vec::new();
+                        while let Some(l) = if k % 2 == round % 2 { wait(c.readLine_async()) } else { c.readLine() } { mine.push(l.as_str().to_string()); }
+                        mine
+                    }) }).collect();
+                    writer.join().unwrap();
+                    let (mut seen, mut last) = (vec![false; n], 0);
+                    for r in readers {
+                        let mut before = None;
+                        for l in r.join().unwrap() {
+                            if l == "the last one" { last += 1; continue; }
+                            let i: usize = l.strip_prefix("line ").and_then(|l| l.strip_suffix(" of the text")).and_then(|i| i.parse().ok())
+                                .unwrap_or_else(|| panic!("tls: {tls}, round {round}: a broken line: {l:?}"));
+                            assert!(!std::mem::replace(&mut seen[i], true) && before < Some(i), "tls: {tls}: line {i} came twice or late");
+                            before = Some(i);
+                        }
+                    }
+                    assert!(last == 1 && seen.iter().all(|x| *x), "tls: {tls}: a line is missing");
+                }
+            }
+        });
+    }
+
+    /// Readers that give up, by a timeout or because their task ended, lose nothing and hold up nobody.
+    #[test] fn readers_that_give_up_lose_nothing() {
+        limited(|parts| {
+            for tls in [false, true] {
+                let (c, server) = pair(tls);
+                let noop = || std::task::Context::from_waker(std::task::Waker::noop());
+                server.write(s("the first ha")).ok().unwrap();
+                std::thread::sleep(SECOND / 5);
+                let mut dropped = Box::pin(c.readLine_async());
+                assert!(dropped.as_mut().poll(&mut noop()).is_pending());         // it has taken half a line from the socket
+                let mut waiting = Box::pin(c.readLine_async());
+                assert!(waiting.as_mut().poll(&mut noop()).is_pending());
+                let other = { let c = c.clone(); parts.spawn("the other reader", move || c.readLine().unwrap().as_str().to_string()) };
+                std::thread::sleep(SECOND / 5);
+                drop(waiting);
+                drop(dropped);
+                server.write(s("lf\nthe second")).ok().unwrap();
+                assert_eq!(other.join().unwrap(), "the first half");
+                // a timeout in the middle of a line gives what there is, and the rest comes next
+                c.setTimeout(Some(NDuration::ofMillis(300)));
+                assert_eq!(c.readLine().unwrap().as_str(), "the second");
+                assert!(c.readLine().is_none() && c.read(10).is_empty() && c.readAll().as_str().is_empty());
+                server.write(s(" line\nxyz")).ok().unwrap();
+                c.setTimeout(None);
+                assert_eq!(c.readLine().unwrap().as_str(), " line");
+                assert_eq!((c.read(1), wait(c.read_async(1))), (b"x".to_vec(), b"y".to_vec()));
+                server.close();
+                assert_eq!(c.readAll().as_str(), "z");
+            }
+        });
+    }
+
+    #[test] fn a_long_line_is_searched_once() {
+        limited(|parts| {
+            for (tls, later) in [(false, false), (false, true), (true, false)] {
+                let (c, server) = pair(tls);
+                let n = 60_000_000;
+                let writer = parts.spawn("the writer", move || server.write(s("x".repeat(n) + "\nnext\n")).is_ok());
+                let start = Instant::now();
+                let line = if later { wait(c.readLine_async()) } else { c.readLine() }.unwrap();
+                // (about 0.1 s; with a search from the start after each block, about 50 s)
+                assert!(line.as_str().len() == n && start.elapsed() < 6 * SECOND, "tls: {tls}: {:?}", start.elapsed());
+                assert_eq!(c.readLine().unwrap().as_str(), "next");
+                assert!(writer.join().unwrap());
+            }
+        });
+    }
+
     // ------------------------------------------------ WebSockets
 
     /// The other side of a WebSocket, which reads and writes only when it's told to.
@@ -1590,6 +1749,7 @@ mod tests {
         fn read(&self, n: i64) -> Vec<u8> { match self { Peer::Plain(c) => c.read(n), Peer::Tls(c) => c.read(n) } }
         fn line(&self) -> String { match self { Peer::Plain(c) => c.readLine(), Peer::Tls(c) => c.readLine() }.unwrap().as_str().into() }
         fn write(&self, t: &str) { match self { Peer::Plain(c) => c.write(s(t)), Peer::Tls(c) => c.write(s(t)) }.ok().unwrap() }
+        fn bytes(&self, b: &[u8]) { match self { Peer::Plain(c) => c.writeBytes(&b.to_vec()), Peer::Tls(c) => c.writeBytes(&b.to_vec()) }.ok().unwrap() }
         /// Everything until the end of the connection.
         fn rest(&self) -> Vec<u8> {
             let mut all = Vec::new();
@@ -1707,6 +1867,85 @@ mod tests {
                 assert_eq!((&kinds[..], left), (&[(1, 2), (1, data.len()), (8, 5)][..], 0), "tls: {tls}, server: {server}");
                 assert!(got[1].1 == data.as_bytes() && got[2].1 == b"\x03\xe9bye");
             }
+        });
+    }
+
+    /// A send that goes out slowly isn't stuck: closing waits for it, but not for ever.
+    #[test] fn closing_a_websocket_waits_for_a_send_that_moves() {
+        limited(|parts| {
+            let all: Vec<_> = [false, true].into_iter().flat_map(|tls| [(tls, false), (tls, true)]).map(|(tls, trickle)| {
+                let name = format!("tls: {tls}, trickle: {trickle}");
+                parts.spawn(&name.clone(), { let parts = parts.clone(); move || {
+                    let (ws, peer) = websocket(tls);
+                    let data = s("x".repeat(if trickle { BIG } else { 30_000_000 }));
+                    let send = { let (ws, data) = (ws.clone(), data.clone()); parts.spawn(&format!("{name}: the send"), move || ws.send(data).is_ok()) };
+                    std::thread::sleep(SECOND / 5);
+                    let close = { let ws = ws.clone(); parts.spawn(&format!("{name}: the close"), move || {
+                        let start = Instant::now();
+                        ws.close(1000, s("bye"));
+                        start.elapsed()
+                    }) };
+                    let (mut all, start) = (Vec::new(), Instant::now());
+                    loop {                                               // 10 MB a second, or 10 KB
+                        let part = peer.read(if trickle { 1000 } else { 100_000 });
+                        if part.is_empty() || (trickle && close.is_finished()) { break; }
+                        all.extend(part);
+                        let due = start + SECOND.mul_f64(all.len() as f64 / if trickle { 1e4 } else { 1e7 });
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                    let (sent, took) = (send.join().unwrap(), close.join().unwrap());
+                    if trickle { assert!(!sent && took < 13 * SECOND, "{name}: {sent}, {took:?}"); return; }
+                    let (got, left) = frames(&all);
+                    let kinds: Vec<_> = got.iter().map(|(kind, data)| (*kind, data.len())).collect();
+                    assert!(sent && kinds == [(1, 30_000_000), (8, 5)] && left == 0, "{name}: {sent}, {kinds:?}, {left} left, after {took:?}");
+                } })
+            }).collect();
+            for one in all { one.join().unwrap(); }
+        });
+    }
+
+    /// A task that is cancelled while it waits in `receive` leaves the WebSocket as it was, also in
+    /// the middle of a frame or of a message in several frames.
+    #[test] fn a_cancelled_receive_loses_nothing() {
+        limited(|_| {
+            for tls in [false, true] {
+                let (ws, peer) = websocket(tls);
+                for (before, after) in [(&b""[..], &b"\x81\x05first"[..]), (b"\x81\x06sec", b"ond"), (b"\x81", b"\x05third"), (b"\x01\x03fou\x00", b"\x01r\x80\x02th")] {
+                    peer.bytes(before);
+                    let ws2 = ws.clone();
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::conc::task_scope(|| {
+                        crate::conc::Task::spawn_async(move || { ws2.receive(); });
+                        crate::conc::Task::spawn_async(|| { std::thread::sleep(SECOND / 5); panic!("enough"); });
+                    })));
+                    assert!(r.is_err());
+                    peer.bytes(after);
+                    let got = ws.receive().map(|m| m.text().as_str().to_string());
+                    assert!(["first", "second", "third", "fourth"].contains(&got.as_deref().unwrap_or("nothing")), "tls: {tls}: {got:?}");
+                }
+                assert!(ws.isOpen());
+            }
+        });
+    }
+
+    #[test] fn several_threads_receive_whole_messages() {
+        limited(|parts| {
+            let (ws, peer) = websocket(false);
+            let writer = parts.spawn("the writer", move || {
+                for i in 0..20_000 {                                     // each in two frames, with a ping between them
+                    let (a, b) = (format!("message "), format!("{i}"));
+                    peer.bytes(&[&[0x01, a.len() as u8], a.as_bytes(), &[0x89, 0], &[0x80, b.len() as u8], b.as_bytes()].concat());
+                }
+                peer.bytes(b"\x88\x00");
+                peer.rest()
+            });
+            let readers: Vec<_> = (0..4).map(|k| { let ws = ws.clone(); parts.spawn(&format!("receiver {k}"), move || {
+                std::iter::from_fn(|| ws.receiveText()).map(|t| t.as_str().strip_prefix("message ").unwrap().parse::<usize>().unwrap()).collect::<Vec<_>>()
+            }) }).collect();
+            let mut all: Vec<usize> = readers.into_iter().flat_map(|r| r.join().unwrap()).collect();
+            all.sort();
+            assert!(all.into_iter().eq(0..20_000));
+            let (pongs, _) = frames(&writer.join().unwrap());
+            assert_eq!(pongs.iter().filter(|(kind, _)| *kind == 10).count(), 20_000);
         });
     }
 }

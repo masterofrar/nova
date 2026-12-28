@@ -330,6 +330,22 @@ pub mod reactor {
         pub fn fired(p: &PollFd) -> bool { p.revents != 0 }
         pub fn wait(fds: &mut [PollFd], ms: i32) { unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, ms); } }
         pub fn raw_udp(s: &std::net::UdpSocket) -> Raw { use std::os::fd::AsRawFd; s.as_raw_fd() }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn unsent(fd: Raw) -> i32 {
+            #[cfg(target_os = "linux")] type Request = std::ffi::c_ulong;
+            #[cfg(target_os = "android")] type Request = std::ffi::c_int;
+            unsafe extern "C" { fn ioctl(fd: i32, request: Request, ...) -> i32; }
+            let mut n = 0i32;
+            unsafe { ioctl(fd, 0x5411, &mut n as *mut i32); }            // SIOCOUTQ
+            n
+        }
+        #[cfg(target_os = "macos")]
+        pub fn unsent(fd: Raw) -> i32 {
+            unsafe extern "C" { fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32; }
+            let (mut n, mut len) = (0i32, 4u32);
+            unsafe { getsockopt(fd, 0xffff, 0x1024, &mut n, &mut len); }  // SO_NWRITE
+            n
+        }
     }
     #[cfg(windows)]
     mod sys {
@@ -343,8 +359,11 @@ pub mod reactor {
         pub fn fired(p: &PollFd) -> bool { p.revents != 0 }
         pub fn wait(fds: &mut [PollFd], ms: i32) { unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, ms); } }
         pub fn raw_udp(s: &std::net::UdpSocket) -> Raw { use std::os::windows::io::AsRawSocket; s.as_raw_socket() as usize }
+        pub fn unsent(_: Raw) -> i32 { 0 }                                // Windows doesn't say
     }
     pub use sys::Raw;
+    /// How much of what was written to a TCP connection the other side hasn't taken yet.
+    pub fn unsent(fd: Raw) -> i32 { sys::unsent(fd) }
 
     /// Whether this side has closed a socket. Those who wait for the socket have to be told: Unix's
     /// `poll` notices a `shutdown`, but Windows' WSAPoll says nothing of it, neither to a call that

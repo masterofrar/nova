@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use crate::conc::reactor::{self, Raw};
@@ -85,10 +86,10 @@ pub enum ServerCert {
     Pkcs12 { data: Vec<u8>, password: String },
 }
 
-/// Whose turn it is to write on a connection. A write is many engine steps with waits between
+/// Whose turn it is to write on a connection (another one says who reads). A write is many engine steps with waits between
 /// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
 /// Writers stand in one line, threads and async code alike, and are served as they came.
-struct Turns { state: Mutex<TurnState>, says: &'static Says }
+pub(crate) struct Turns { state: Mutex<TurnState>, says: &'static Says }
 
 #[derive(Default)]
 struct TurnState {
@@ -111,7 +112,7 @@ static TCP: Says = Says {
 impl Says { fn late(&self) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::TimedOut, self.timed_out) } }
 
 /// One write's turn. Dropping it before `done` means that the write stopped part-way.
-struct Turn<'a> { turns: &'a Turns, started: bool }
+pub(crate) struct Turn<'a> { turns: &'a Turns, started: bool }
 
 /// A writer's place in the line. It leaves the line when this is dropped, for whatever reason: it
 /// got its turn, ran out of time, or was cancelled, even with the turn free and itself the next.
@@ -136,6 +137,15 @@ impl Turns {
         for w in wake { w.wake(); }
     }
 
+    /// The turn at once, if it's free and nobody waits for it.
+    fn take_free(&self) -> std::io::Result<Option<Turn<'_>>> {
+        let mut state = self.state();
+        if let Some(why) = state.ended { return Err(io_err(why.into())); }
+        if state.taken || !state.line.is_empty() { return Ok(None); }
+        state.taken = true;
+        Ok(Some(Turn { turns: self, started: false }))
+    }
+
     /// Joins the line, at its end.
     fn line_up(&self, waker: Waker) -> Place<'_> {
         let mut state = self.state();
@@ -146,24 +156,31 @@ impl Turns {
     }
 
     /// Waits for a turn, on this thread, for as long as `timeout` says.
-    fn take(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+    pub(crate) fn take(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+        let until = timeout.map(|t| Instant::now() + t);
+        // (it looks around once a second, to notice that the task was cancelled)
+        self.take_while(Duration::from_secs(1), || until.map(|t| t.saturating_duration_since(Instant::now())))
+    }
+
+    /// Waits for a turn for as long as `left` gives time (None: for ever), and asks it again after `every`.
+    fn take_while(&self, every: Duration, mut left: impl FnMut() -> Option<Duration>) -> std::io::Result<Turn<'_>> {
+        if let Some(turn) = self.take_free()? { return Ok(turn); }
         struct Unpark(std::thread::Thread);
         impl std::task::Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
-        let until = timeout.map(|t| Instant::now() + t);
         let place = self.line_up(Waker::from(Arc::new(Unpark(std::thread::current()))));
         loop {
             if let Some(turn) = place.take()? { return Ok(turn); }
-            let left = until.map(|t| t.saturating_duration_since(Instant::now()));
+            let left = left();
             if left.is_some_and(|l| l.is_zero()) { return Err(self.says.late()); }
-            // (at most a second at a time, to notice that the task was cancelled)
-            let wait = left.unwrap_or(Duration::MAX).min(Duration::from_secs(1));
+            let wait = left.unwrap_or(Duration::MAX).min(every);
             crate::conc::blocking(|| std::thread::park_timeout(wait));
             crate::conc::check_cancelled();
         }
     }
 
     /// The same in async code: waiting gives the thread back.
-    async fn take_async(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+    pub(crate) async fn take_async(&self, timeout: Option<Duration>) -> std::io::Result<Turn<'_>> {
+        if let Some(turn) = self.take_free()? { return Ok(turn); }
         let mut late = timeout.map(|t| crate::conc::delay_async(t.as_millis().min(i64::MAX as u128) as i64));
         let mut place = None;
         std::future::poll_fn(|cx| {
@@ -232,7 +249,8 @@ impl Plain {
 impl Engine for Plain {
     fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String> { Self::step(|| self.0.read(buf), Io::WantRead) }
     fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
-        let part = &buf[..buf.len().min(1 << 18)];                       // (Windows would take all of it into memory)
+        let most = if cfg!(windows) { 1 << 16 } else { 1 << 18 };          // (Windows would take all of it into memory)
+        let part = &buf[..buf.len().min(most)];
         Self::step(|| self.0.write(part), Io::WantWrite)
     }
     fn alpn(&self) -> Option<String> { None }
@@ -244,6 +262,9 @@ impl Engine for Plain {
 pub struct TlsStream {
     engine: Mutex<Box<dyn Engine>>,
     turns: Turns,
+    /// Who reads: one at a time, for whoever keeps what was read and not asked for yet.
+    pub(crate) readers: Turns,
+    written: AtomicU64,
     closed: reactor::Closed,
     sock: TcpStream,
     raw: Raw,
@@ -274,7 +295,7 @@ impl TlsStream {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let alpn = engine.alpn();
-        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
+        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says), readers: Turns::new(says), written: AtomicU64::new(0), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
     }
 
     /// Run the client handshake on a connected socket. `host` is checked against the certificate.
@@ -322,10 +343,11 @@ impl TlsStream {
         if std::ptr::eq(self.says, &TCP) && t.is_some_and(|t| t.is_zero()) { return; }       // a socket takes no such timeout, and keeps its own
         *self.timeout.lock().unwrap() = t;
     }
+    pub(crate) fn timeout(&self) -> Option<Duration> { *self.timeout.lock().unwrap() }
     pub fn raw(&self) -> Raw { self.raw }
 
     /// Runs a step until it's done; each wait for the socket may take as long as `timeout` says.
-    fn drive<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
+    pub(crate) fn drive<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
             match self.step(&mut step)? {
                 Ok(v) => return Ok(v),
@@ -343,12 +365,12 @@ impl TlsStream {
             Io::WantRead => reactor::READ,
             Io::WantWrite => reactor::WRITE,
         };
-        if closed { return Err(io_err(self.says.closed.into())); }                 // nothing will ever make it ready
+        if closed { return Err(io_err(self.says.closed.into())); }       // nothing will ever make it ready
         Ok(Err(ev))
     }
 
     /// `drive` for async code: waiting for the socket gives the thread back.
-    async fn drive_async<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
+    pub(crate) async fn drive_async<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
             match self.step(&mut step)? {
                 Ok(v) => return Ok(v),
@@ -365,19 +387,42 @@ impl TlsStream {
     /// Writes all of `buf`, after any write that another thread has begun, with the timeout that is
     /// set now, whatever is set while it runs. If this stops part-way (a timeout), nothing more can
     /// be written on a TLS connection; reading goes on.
-    pub fn write_all_bytes(&self, buf: &[u8]) -> std::io::Result<()> {
+    pub fn write_all_bytes(&self, mut buf: &[u8]) -> std::io::Result<()> {
         let timeout = *self.timeout.lock().unwrap();
-        self.write_within(buf, timeout)
-    }
-
-    /// The same with a timeout of its own, for its turn and then for each wait.
-    pub fn write_within(&self, mut buf: &[u8], timeout: Option<Duration>) -> std::io::Result<()> {
         let mut turn = self.turns.take(timeout)?;
         while !buf.is_empty() {
             turn.started = true;
             match self.drive(timeout, |e| self.write_step(e, buf)) {
                 Ok(n) => buf = &buf[n..],
                 Err(e) => { self.stopped(turn, &e); return Err(e); }
+            }
+        }
+        turn.done();
+        Ok(())
+    }
+
+    /// Writes something last, before `close`, behind the writes that are under way. It gives up when
+    /// nothing has moved for a second, as the other side may have stopped reading, and after ten in all.
+    pub fn write_last(&self, mut buf: &[u8]) -> std::io::Result<()> {
+        const LOOK: Duration = Duration::from_millis(100);
+        let moved = || (self.written.load(Ordering::Relaxed), reactor::unsent(self.raw));
+        let start = Instant::now();
+        let mut last = (moved(), start);
+        let mut left = || {
+            let (now, m) = (Instant::now(), moved());
+            if m != last.0 { last = (m, now); }
+            (last.1 + Duration::from_secs(1)).min(start + Duration::from_secs(10)).saturating_duration_since(now)
+        };
+        let mut turn = self.turns.take_while(LOOK, || Some(left()))?;
+        while !buf.is_empty() {
+            turn.started = true;
+            match self.step(&mut |e: &mut dyn Engine| self.write_step(e, buf))? {
+                Ok(n) => buf = &buf[n..],
+                Err(ev) => {
+                    let left = left();
+                    if left.is_zero() { return Err(self.says.late()); }
+                    reactor::wait_ready(self.raw, ev, Some(left.min(LOOK)), &self.closed);
+                }
             }
         }
         turn.done();
@@ -393,7 +438,9 @@ impl TlsStream {
     /// One step of a write; `close` may have come between two of them.
     fn write_step(&self, e: &mut dyn Engine, buf: &[u8]) -> Result<Io<usize>, String> {
         self.turns.check().map_err(|e| e.to_string())?;
-        e.write(buf)
+        let r = e.write(buf)?;
+        if let Io::Done(n) = r { self.written.fetch_add(n as u64, Ordering::Relaxed); }
+        Ok(r)
     }
 
     /// The same, for async code: waiting for the socket gives the thread back.
