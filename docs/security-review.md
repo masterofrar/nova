@@ -124,7 +124,8 @@ write held one too. On Windows, closing also didn't end what others were waiting
 timeout: reads and writes on TLS connections, and reads on plain TCP ones. This affected every
 system, up to 1.3, and any server that uses these and that a hostile client could reach. `close()` now ends every read
 and write on the connection, blocking and async, and waits for none of them. A WebSocket sends its
-close frame first, but waits at most a second for sends under way and a second for the network.
+close frame first, behind sends that are under way, but gives up when nothing has moved for a
+second, and after ten seconds in all.
 
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server

@@ -27,12 +27,13 @@
   timed out, could lose or mix data. Writers now take turns, in the order in which they came, and
   after a write that stopped part-way the connection takes no more. Affected: all systems, up to
   1.3.
-- `close()` on a TCP connection waited for a write that was under way, and `close()` on a WebSocket
-  for a `send`. The other side could hold up both for ever by not reading. On Windows, closing also
-  didn't end what others were waiting for: reads and writes on TLS connections, and reads on plain
-  TCP ones. `close()` now ends every read and write on the connection, blocking and async, on every
-  system. A WebSocket still sends its close frame first, if sends under way and the network let it
-  within a second each. Affected: all systems, up to 1.3.
+- `close()` on a TCP connection waited for a write that was under way, and `close()` on a
+  WebSocket for a `send`. The other side could hold up both for ever by not reading. On Windows,
+  closing also didn't end what others were waiting for: reads and writes on TLS connections, and
+  reads on plain TCP ones. `close()` now ends every read and write on the connection, blocking and
+  async, on every system. A WebSocket still sends its close frame first, behind sends that are
+  under way, but gives up when nothing has moved for a second, and after ten seconds in all.
+  Affected: all systems, up to 1.3.
 
 **Android**
 
@@ -55,6 +56,8 @@
   `setTimeout` counts for async writes on TLS connections too.
 - On Windows, `setTimeout` on a TCP connection now counts for reads.
 - A blocking read on a TCP connection after an async one no longer loses what had arrived already.
+- Threads that read lines from the same TLS connection no longer get them mixed up, and a cancelled
+  `receive()` leaves a WebSocket usable.
 - An error in a `deinit` that runs because of another error no longer aborts the program: the
   first error is the one that is reported.
 
