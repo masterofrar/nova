@@ -256,8 +256,7 @@ impl Plain {
 impl Engine for Plain {
     fn read(&mut self, buf: &mut [u8]) -> Result<Io<usize>, String> { Self::step(|| self.0.read(buf), Io::WantRead) }
     fn write(&mut self, buf: &[u8]) -> Result<Io<usize>, String> {
-        let most = if cfg!(windows) { 1 << 16 } else { 1 << 18 };          // (Windows would take all of it into memory)
-        let part = &buf[..buf.len().min(most)];
+        let part = if cfg!(windows) { &buf[..buf.len().min(1 << 16)] } else { buf };       // (it would take all of it into memory)
         Self::step(|| self.0.write(part), Io::WantWrite)
     }
     fn alpn(&self) -> Option<String> { None }
@@ -376,9 +375,11 @@ impl TlsStream {
         Ok(Err(ev))
     }
 
-    /// `drive` for async code: waiting for the socket gives the thread back.
+    /// `drive` for async code: waiting for the socket gives the thread back, and so do many steps
+    /// without a wait.
     pub(crate) async fn drive_async<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
         loop {
+            std::future::poll_fn(|cx| crate::conc::poll_turn(cx, crate::conc::BLOCK_COST)).await;
             match self.step(&mut step)? {
                 Ok(v) => return Ok(v),
                 Err(ev) => if !reactor::ready_within(self.raw, ev, timeout, &self.closed).await { return Err(self.says.late()); },
@@ -410,7 +411,9 @@ impl TlsStream {
 
     /// Writes something last, before `close`, behind the writes that are under way. It gives up when
     /// nothing has moved for a second, as the other side may have stopped reading, and after ten in all.
-    pub fn write_last(&self, mut buf: &[u8]) -> std::io::Result<()> {
+    /// A cancelled task says goodbye too.
+    pub fn write_last(&self, buf: &[u8]) -> std::io::Result<()> { crate::conc::uncancelled(|| self.write_to_end(buf)) }
+    fn write_to_end(&self, mut buf: &[u8]) -> std::io::Result<()> {
         const LOOK: Duration = Duration::from_millis(100);
         let moved = || (self.written.load(Ordering::Relaxed), reactor::unsent(self.raw));
         let start = Instant::now();
@@ -442,10 +445,11 @@ impl TlsStream {
         if std::ptr::eq(self.says, &TCP) && why.kind() == std::io::ErrorKind::TimedOut { turn.done(); }
     }
 
-    /// One step of a write; `close` may have come between two of them.
+    /// One step of a write; `close` may have come between two of them. It takes a block at most: the
+    /// system may have room for ever more, as the other side reads.
     fn write_step(&self, e: &mut dyn Engine, buf: &[u8]) -> Result<Io<usize>, String> {
         self.turns.check().map_err(|e| e.to_string())?;
-        let r = e.write(buf)?;
+        let r = e.write(&buf[..buf.len().min(1 << 18)])?;
         if let Io::Done(n) = r { self.written.fetch_add(n as u64, Ordering::Relaxed); }
         Ok(r)
     }
@@ -471,7 +475,7 @@ impl TlsStream {
     /// and a read ends.
     pub fn close(&self) {
         self.turns.change(|s| s.ended = Some(self.says.closed));
-        self.engine.lock().unwrap().close();
+        self.engine.lock().unwrap_or_else(|e| e.into_inner()).close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
         self.closed.set(self.raw);
     }

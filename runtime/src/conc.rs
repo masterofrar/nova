@@ -56,6 +56,15 @@ pub fn check_cancelled() {
     }
 }
 
+/// Runs `f` as if nothing had been cancelled: for what has to happen at the end in any case, such as
+/// closing a connection. It mustn't wait for long.
+pub(crate) fn uncancelled<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(Vec<Arc<ScopeInner>>);
+    impl Drop for Back { fn drop(&mut self) { SCOPES.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0)); } }
+    let _back = Back(SCOPES.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    f()
+}
+
 /// Run `body`; every task started inside (directly or by its tasks) must finish before this returns.
 /// If any task fails, the others are cancelled and the first error is raised here.
 pub fn task_scope<T>(body: impl FnOnce() -> T) -> T {
@@ -90,7 +99,11 @@ struct Pool {
     target: i64,            // workers kept when idle (one per CPU)
 }
 
-thread_local! { static IS_WORKER: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread only helps out: it waits for something itself, and has to look for it after each job.
+    static HELPS: Cell<bool> = const { Cell::new(false) };
+}
 
 fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
@@ -134,7 +147,11 @@ fn submit(job: Job) {
 /// Run one queued task on this thread, if there is one (used while waiting).
 fn help_one() -> bool {
     let job = lock(&pool().queue).pop_front();
-    match job { Some(j) => { j(); true } None => false }
+    let Some(job) = job else { return false };
+    let helped = HELPS.with(|h| h.replace(true));
+    job();                                    // (never panics: each job catches what its task throws)
+    HELPS.with(|h| h.set(helped));
+    true
 }
 
 /// Mark a blocking wait (sleep, channel, join): the pool may add a worker meanwhile.
@@ -159,7 +176,7 @@ pub fn pool_threads() -> i64 { pool().workers.load(Ordering::SeqCst) }
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU8;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{ready, Context, Poll, Wake, Waker};
 
 thread_local! { static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
@@ -199,8 +216,38 @@ fn schedule(t: Arc<FutTask>) {
     }
 }
 
+/// What an async task may do before it lets others have its thread: so many small things, or
+/// `BLOCK_COST` for a block that goes through a socket.
+const TURN: u32 = 128;
+pub(crate) const BLOCK_COST: u32 = TURN / 2;
+thread_local! { static TURN_LEFT: Cell<u32> = const { Cell::new(TURN) }; }
+
+/// Every async operation goes through here before it does something, also when it needn't wait. It
+/// notices a cancelled task, and ends the task's turn when that has done enough. Without it, a task
+/// that always finds something to do would keep its thread for ever. Nothing gets lost: a task whose
+/// turn ends is woken at once, to go on where it is with a new turn.
+pub(crate) fn poll_turn(cx: &mut Context<'_>, cost: u32) -> Poll<()> {
+    check_cancelled();
+    let left = TURN_LEFT.with(|t| t.get());
+    TURN_LEFT.with(|t| t.set(if left < cost { TURN } else { left - cost }));
+    if left >= cost { return Poll::Ready(()); }
+    cx.waker().wake_by_ref();
+    Poll::Pending
+}
+
 fn run_fut(t: Arc<FutTask>) {
+    while run_turn(&t) {
+        // It goes on at once, but behind all that waits for a thread.
+        if !IS_WORKER.with(|w| w.get()) || HELPS.with(|h| h.get()) || !lock(&pool().queue).is_empty() {
+            return submit(Box::new(move || run_fut(t)));
+        }
+    }
+}
+
+/// One turn of a task. -> does it want to go on already?
+fn run_turn(t: &Arc<FutTask>) -> bool {
     t.state.store(RUNNING, Ordering::SeqCst);
+    TURN_LEFT.with(|left| left.set(TURN));
     let was_task = IN_TASK.with(|c| c.replace(true));
     let saved = SCOPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     if let Some(s) = &t.scope { SCOPES.with(|v| v.borrow_mut().push(s.clone())); }
@@ -231,12 +278,11 @@ fn run_fut(t: Arc<FutTask>) {
     IN_TASK.with(|c| c.set(was_task));
     if done {
         t.state.store(DONE, Ordering::SeqCst);
-    } else if t.state.compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        // woken while it ran: run it again
-        t.state.store(SCHEDULED, Ordering::SeqCst);
-        let t2 = t.clone();
-        submit(Box::new(move || run_fut(t2)));
+        return false;
     }
+    let woken = t.state.compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_err();
+    if woken { t.state.store(SCHEDULED, Ordering::SeqCst); }
+    woken
 }
 
 /// The future behind `.await` in async code.
@@ -244,7 +290,7 @@ pub struct TaskWait<T>(Arc<TaskState<T>>);
 impl<T: Clone> Future for TaskWait<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let st = &self.0;
         let take = |g: &(bool, Option<Result<T, String>>)| -> T {
             match g.1.as_ref().expect("task has no result") {
@@ -296,7 +342,7 @@ impl Future for Delay {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         check_cancelled();
-        if std::time::Instant::now() >= self.at { return Poll::Ready(()); }
+        if std::time::Instant::now() >= self.at { return poll_turn(cx, 1); }
         let t = timers();
         if self.id == 0 { self.id = t.next.fetch_add(1, Ordering::SeqCst) as u64; }
         lock(&t.wakers).insert(self.id, cx.waker().clone());
@@ -707,7 +753,7 @@ impl<T> Unpin for ChanSend<T> {}
 impl<T> Future for ChanSend<T> {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let ch = self.0.clone();
         let mut g = lock(&ch.0.st);
         if g.closed { drop(g); panic!("send on a closed channel"); }
@@ -726,7 +772,7 @@ pub struct ChanRecv<T>(Channel<T>);
 impl<T> Future for ChanRecv<T> {
     type Output = Option<T>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let mut g = lock(&self.0.0.st);
         if let Some(v) = g.queue.pop_front() { g.wake_tx(); self.0.0.not_full.notify_one(); return Poll::Ready(Some(v)); }
         if g.closed { return Poll::Ready(None); }

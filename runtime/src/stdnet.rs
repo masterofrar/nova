@@ -1065,10 +1065,7 @@ impl Held {
     fn bytes(&self) -> &[u8] { &self.data[self.at..] }
     fn skip(&mut self, n: usize) {
         self.at += n;
-        if self.at < self.data.len() { return; }
-        self.data.clear();
-        if self.data.capacity() > 4 * BLOCK { self.data = Vec::new(); }
-        (self.at, self.searched) = (0, 0);
+        if self.at >= self.data.len() { *self = Held::default(); }       // (and its memory goes)
     }
     fn take(&mut self, n: usize) -> Vec<u8> {
         let n = n.min(self.bytes().len());
@@ -1090,7 +1087,8 @@ impl Held {
             None => { self.searched = self.data.len(); None }
         }
     }
-    /// One step of reading, straight into here: bytes that have left the socket can't get lost.
+    /// One step of reading, straight into here: bytes that have left the socket can't get lost. The
+    /// memory for what didn't come goes again: many connections may be waiting.
     fn fill(&mut self, e: &mut dyn Engine, block: usize) -> Result<Io<usize>, String> {
         if self.at > self.data.len() / 2 {
             self.data.drain(..self.at);
@@ -1099,9 +1097,10 @@ impl Held {
         }
         let old = self.data.len();
         // (a new large block costs nothing until it's filled; writing zeros to an old one does)
-        if old == 0 && (block > 4 * BLOCK || self.data.capacity() < block) { self.data = vec![0; block]; } else { self.data.resize(old + block, 0); }
+        if old == 0 { self.data = vec![0; block]; } else { self.data.resize(old + block, 0); }
         let r = e.read(&mut self.data[old..]);
         self.data.truncate(old + if let Ok(Io::Done(n)) = r { n } else { 0 });
+        if self.data.len() < BLOCK / 2 { self.data.shrink_to_fit(); }    // (more isn't copied each time)
         r
     }
 }
@@ -1130,6 +1129,7 @@ impl TlsConn {
     }
     /// The same in async code: waiting gives the thread back.
     async fn get_async<T>(&self, block: usize, mut want: impl FnMut(&mut Held, bool) -> Option<T>) -> Option<T> {
+        std::future::poll_fn(|cx| crate::conc::poll_turn(cx, 1)).await;      // what is held already is there at once
         let _turn = self.st.readers.take_async(None).await.ok()?;
         loop {
             if let Some(found) = want(&mut self.held(), false) { return Some(found); }
@@ -1424,10 +1424,13 @@ impl NWebSocket {
 
     pub fn close(&self, code: i64, reason: Str) {
         if self.0.closed.swap(true, Ordering::Relaxed) { return; }
+        // whatever goes wrong with the goodbye: every later `close` leaves it to this one
+        struct End<'a>(&'a TlsStream);
+        impl Drop for End<'_> { fn drop(&mut self) { self.0.close(); } }
+        let _end = End(&self.0.conn.st);
         let mut p = (code.clamp(1000, 4999) as u16).to_be_bytes().to_vec();
         p.extend_from_slice(&reason.as_str().as_bytes()[..reason.as_str().len().min(123)]);
         self.goodbye(&p);
-        self.0.conn.st.close();
     }
 }
 
@@ -1756,6 +1759,132 @@ mod tests {
         });
     }
 
+    // ------------------------------------------------ async code on busy connections
+
+    /// Endless async calls that never have to wait, one kind at a time: (its name, starts one, stops it).
+    fn busy(name: &str, parts: &Parts) -> (std::pin::Pin<Box<dyn Future<Output = ()> + Send>>, Box<dyn Fn() + Send>) {
+        let tls = name.starts_with("TLS");
+        match name.trim_start_matches("TLS ") {
+            "readLine" | "read" | "small read" | "mixed" => {
+                let ((c, server), what) = (pair(tls), name.trim_start_matches("TLS ").to_string());
+                let block = s("a short line\n".repeat(100_000));
+                { let server = server.clone(); parts.spawn(&format!("{name}: the other side"), move || while server.write(block.clone()).is_ok() {}); }
+                let c2 = c.clone();
+                (Box::pin(async move { loop {
+                    let ended = match what.as_str() {
+                        "readLine" => c2.readLine_async().await.is_none(),
+                        "read" => c2.read_async(1 << 16).await.is_empty(),
+                        "small read" => c2.read_async(3).await.is_empty(),
+                        _ => c2.readLine_async().await.is_none() || c2.read_async(5).await.is_empty(),
+                    };
+                    if ended { return; }
+                } }), Box::new(move || { c.close(); server.close(); }))
+            }
+            what @ ("write" | "long write") => {
+                let (c, server) = pair(tls);
+                { let server = server.clone(); parts.spawn(&format!("{name}: the other side"), move || while !server.read(1 << 20).is_empty() {}); }
+                let (c2, data) = (c.clone(), s("x".repeat(if what == "write" { 1000 } else { BIG })));
+                (Box::pin(async move { while c2.write_async(data.clone()).await.is_ok() {} }), Box::new(move || { c.close(); server.close(); }))
+            }
+            what @ ("channel" | "delay(0)" | "await") => {
+                let (stop, what) = (Arc::new(AtomicBool::new(false)), what.to_string());
+                let stop2 = stop.clone();
+                (Box::pin(async move {
+                    let (ch, done) = (crate::conc::Channel::new(0), crate::conc::Task::spawn_future(async { 1 }));
+                    while !stop2.load(Ordering::SeqCst) {
+                        match what.as_str() {
+                            "channel" => { ch.send_async(1).await; ch.recv_async().await; }
+                            "delay(0)" => crate::conc::delay_async(0).await,
+                            _ => { done.wait().await; }
+                        }
+                    }
+                }), Box::new(move || stop.store(true, Ordering::SeqCst)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    const BUSY: [&str; 15] = ["readLine", "read", "small read", "mixed", "write", "long write", "channel", "delay(0)", "await",
+                              "TLS readLine", "TLS read", "TLS small read", "TLS mixed", "TLS write", "TLS long write"];
+
+    /// Async code on connections where there's always something to do leaves the pool's threads to others.
+    #[test] fn busy_connections_let_other_tasks_run() {
+        limited(|parts| {
+            let mut faults = Vec::new();
+            for name in BUSY {
+                let stops: Vec<_> = (0..crate::conc::cpu_count().max(2) + 2).map(|_| {
+                    let (work, stop) = busy(name, parts);
+                    crate::conc::Task::spawn_future(work);
+                    stop
+                }).collect();
+                std::thread::sleep(SECOND / 10);
+                let (tell, told) = channel();
+                crate::conc::Task::spawn_future(async move {
+                    let mut longest = Duration::ZERO;
+                    for _ in 0..10 {
+                        let start = Instant::now();
+                        crate::conc::delay_async(5).await;
+                        longest = longest.max(start.elapsed());
+                    }
+                    let _ = tell.send(longest);
+                });
+                let longest = told.recv_timeout(2 * SECOND);
+                if !longest.is_ok_and(|l| l < SECOND) { faults.push(format!("{name}: {longest:?}")); }
+                for stop in stops { stop(); }
+            }
+            assert!(faults.is_empty(), "delay(5) beside them took: {faults:?}");
+        });
+    }
+
+    /// The same calls notice that their `taskScope` has failed.
+    #[test] fn busy_connections_notice_a_cancelled_scope() {
+        limited(|parts| {
+            let mut faults = Vec::new();
+            for name in BUSY {
+                let (work, stop) = busy(name, parts);
+                let (tell, told) = channel();
+                parts.spawn(&format!("{name}: the scope"), move || {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::conc::task_scope(|| {
+                        crate::conc::Task::spawn_future(work);
+                        crate::conc::Task::spawn_future(async { crate::conc::delay_async(100).await; if true { panic!("enough"); } });
+                    })));
+                    let _ = tell.send(r.is_err());
+                });
+                let ended = told.recv_timeout(2 * SECOND);
+                if ended != Ok(true) { faults.push(format!("{name}: {ended:?}")); }
+                stop();
+            }
+            assert!(faults.is_empty(), "the scope didn't end: {faults:?}");
+        });
+    }
+
+    /// While a connection waits, it keeps no block for what may come.
+    #[test] fn an_idle_connection_keeps_no_memory() {
+        limited(|_| {
+            for tls in [false, true] {
+                // (twice: its turn may end before it reads)
+                fn waits<T>(f: &mut std::pin::Pin<Box<impl Future<Output = T>>>) -> bool {
+                    (0..2).all(|_| f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending())
+                }
+                let (c, server) = pair(tls);
+                let kept = || c.0.held().data.capacity();
+                for (message, rest) in [("hi\n", 0), ("hi\nha", 2)] {
+                    server.write(s(message)).ok().unwrap();
+                    assert_eq!(wait(c.readLine_async()).unwrap().as_str(), "hi");
+                    assert!(rest > 0 || kept() == 0, "tls: {tls}: {} bytes after a line", kept());
+                    let mut line = Box::pin(c.readLine_async());
+                    assert!(waits(&mut line));
+                    assert!(kept() < 100, "tls: {tls}: {} bytes while readLine waits with {rest}", kept());
+                    drop(line);
+                }
+                assert_eq!(c.read(10), b"ha");
+                let mut read = Box::pin(c.read_async(1 << 20));
+                assert!(waits(&mut read));
+                assert!(kept() == 0, "tls: {tls}: {} bytes while read waits", kept());
+            }
+        });
+    }
+
     // ------------------------------------------------ WebSockets
 
     /// The other side of a WebSocket, which reads and writes only when it's told to.
@@ -1883,6 +2012,67 @@ mod tests {
                 assert_eq!((&kinds[..], left), (&[(1, 2), (1, data.len()), (8, 5)][..], 0), "tls: {tls}, server: {server}");
                 assert!(got[1].1 == data.as_bytes() && got[2].1 == b"\x03\xe9bye");
             }
+        });
+    }
+
+    /// `close` ends the connection whatever state the calling task is in, with a send stuck and another
+    /// thread in `receive`: every call on it returns.
+    #[test] fn closing_works_in_every_state() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use crate::conc::{task_scope, Task};
+        type Close = Arc<dyn Fn() + Send + Sync>;
+        fn quietly(f: impl FnOnce()) { let _ = catch_unwind(AssertUnwindSafe(f)); }
+        fn cancelled() { while catch_unwind(crate::conc::check_cancelled).is_ok() { std::thread::sleep(SECOND / 100); } }
+        struct Deinit(Close);
+        impl Drop for Deinit { fn drop(&mut self) { crate::run_deinit(|| (self.0)()) } }
+        fn failing_scope(task: impl FnOnce() + Send + 'static, after: Duration) {
+            quietly(|| task_scope(|| { Task::spawn_async(task); Task::spawn_async(move || { std::thread::sleep(after); panic!("enough"); }); }));
+        }
+        let states: [(&str, fn(Close)); 8] = [
+            ("an ordinary thread", |close| close()),
+            ("cancelled before", |close| failing_scope(move || { cancelled(); close() }, Duration::ZERO)),
+            ("cancelled during it", |close| failing_scope(move || close(), SECOND / 3)),
+            ("a deinit while an error is under way", |close| quietly(|| { let _d = Deinit(close); panic!("an error"); })),
+            ("a deinit in a cancelled task", |close| failing_scope(move || { let _d = Deinit(close); cancelled(); crate::conc::check_cancelled(); }, Duration::ZERO)),
+            ("a deinit in cancelled async code", |close| quietly(|| task_scope(|| {
+                Task::spawn_future(async move { let _d = Deinit(close); loop { crate::conc::delay_async(5).await; } });
+                Task::spawn_future(async { crate::conc::delay_async(20).await; if true { panic!("enough"); } });
+            }))),
+            ("cancelled async code", |close| quietly(|| task_scope(|| {
+                Task::spawn_future(async move { crate::conc::delay_async(50).await; close() });
+                Task::spawn_future(async { crate::conc::delay_async(200).await; if true { panic!("enough"); } });
+            }))),
+            ("a flow that stops", |close| { crate::NFlow::new(move |emit| { let _d = Deinit(close.clone()); loop { emit(1); } }).take(2).toList(); }),
+        ];
+        limited(move |parts| for some in states.chunks(2) {
+            let all: Vec<_> = some.iter().flat_map(|x| ["ws", "wss", "server ws", "server wss", "tcp", "tls"].map(|kind| (*x, kind))).map(|((state, run), kind)| {
+                let name = format!("{kind}, {state}");
+                parts.spawn(&name.clone(), { let parts = parts.clone(); move || {
+                    let tls = kind.ends_with("wss") || kind == "tls";
+                    let big = s("x".repeat(BIG / 2));
+                    type Call = Box<dyn FnOnce() -> bool + Send>;
+                    let (calls, close, _others): ([Call; 2], Close, Box<dyn std::any::Any>) = if kind.ends_with('s') && kind != "tls" {
+                        let (server, ws, peer) = if kind.starts_with("server") { let (s, w, p) = server_websocket(tls); (Some(s), w, p) } else { let (w, p) = websocket(tls); (None, w, p) };
+                        let (a, b) = (ws.clone(), ws.clone());
+                        ([Box::new(move || a.send(big).is_ok()), Box::new(move || b.receive().is_some())], Arc::new(move || ws.close(1000, s("bye"))), Box::new((server, peer)))
+                    } else {
+                        let (c, server) = pair(tls);
+                        let (a, b) = (c.clone(), c.clone());
+                        ([Box::new(move || a.write(big).is_ok()), Box::new(move || b.readLine().is_some())], Arc::new(move || c.close()), Box::new(server))
+                    };
+                    let [send, receive] = calls;
+                    let calls = [parts.spawn(&format!("{name}: send"), send), parts.spawn(&format!("{name}: receive"), receive)];
+                    std::thread::sleep(SECOND);
+                    assert!(calls.iter().all(|c| !c.is_finished()), "{name}");
+                    let start = Instant::now();
+                    { let close = close.clone(); parts.spawn(&format!("{name}: close"), move || run(close)) }.join().unwrap();
+                    while calls.iter().any(|c| !c.is_finished()) && start.elapsed() < 6 * SECOND { std::thread::sleep(SECOND / 100); }
+                    let left: Vec<_> = calls.iter().zip(["send", "receive"]).filter(|(c, _)| !c.is_finished()).map(|(_, what)| what).collect();
+                    if left.is_empty() { None } else { Some(format!("{name}: {left:?}")) }
+                } })
+            }).collect();
+            let faults: Vec<_> = all.into_iter().filter_map(|one| one.join().unwrap()).collect();
+            assert!(faults.is_empty(), "still going on 6 s after close(): {faults:#?}");
         });
     }
 
