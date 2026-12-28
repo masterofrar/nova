@@ -216,10 +216,10 @@ fn schedule(t: Arc<FutTask>) {
     }
 }
 
-/// What an async task may do before it lets others have its thread: so many small things, or
-/// `BLOCK_COST` for a block that goes through a socket.
+/// What an async task may do before it lets others have its thread: so many small things. A call to
+/// the system for a socket counts as several, and the bytes that it moves count too (`moved`).
 const TURN: u32 = 128;
-pub(crate) const BLOCK_COST: u32 = TURN / 2;
+pub(crate) const SOCKET_CALL: u32 = TURN / 8;
 thread_local! { static TURN_LEFT: Cell<u32> = const { Cell::new(TURN) }; }
 
 /// Every async operation goes through here before it does something, also when it needn't wait. It
@@ -234,6 +234,9 @@ pub(crate) fn poll_turn(cx: &mut Context<'_>, cost: u32) -> Poll<()> {
     cx.waker().wake_by_ref();
     Poll::Pending
 }
+
+/// So many bytes went through a socket: half a megabyte is a turn.
+pub(crate) fn moved(bytes: usize) { TURN_LEFT.with(|t| t.set(t.get().saturating_sub((bytes >> 12).min(TURN as usize) as u32))); }
 
 fn run_fut(t: Arc<FutTask>) {
     while run_turn(&t) {

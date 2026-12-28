@@ -377,11 +377,11 @@ impl TlsStream {
 
     /// `drive` for async code: waiting for the socket gives the thread back, and so do many steps
     /// without a wait.
-    pub(crate) async fn drive_async<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
+    pub(crate) async fn drive_async(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<usize>, String>) -> std::io::Result<usize> {
         loop {
-            std::future::poll_fn(|cx| crate::conc::poll_turn(cx, crate::conc::BLOCK_COST)).await;
+            std::future::poll_fn(|cx| crate::conc::poll_turn(cx, crate::conc::SOCKET_CALL)).await;
             match self.step(&mut step)? {
-                Ok(v) => return Ok(v),
+                Ok(n) => { crate::conc::moved(n); return Ok(n); }
                 Err(ev) => if !reactor::ready_within(self.raw, ev, timeout, &self.closed).await { return Err(self.says.late()); },
             }
         }

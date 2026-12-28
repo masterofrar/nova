@@ -32,8 +32,8 @@
   closing also didn't end what others were waiting for: reads and writes on TLS connections, and
   reads on plain TCP ones. `close()` now ends every read and write on the connection, blocking and
   async, on every system. A WebSocket still sends its close frame first, behind sends that are
-  under way, but gives up when nothing has moved for a second, and after ten seconds in all.
-  Affected: all systems, up to 1.3.
+  under way, but gives up when nothing has moved for a second, and after ten seconds in all. A
+  cancelled task closes a WebSocket too. Affected: all systems, up to 1.3.
 
 **Android**
 
@@ -54,6 +54,8 @@
 
 - An async write of a large block on a TCP connection gives its thread back while it waits, and
   `setTimeout` counts for async writes on TLS connections too.
+- An async task that never has to wait, say on a channel that always has something in it, now lets
+  other tasks have its thread from time to time.
 - On Windows, `setTimeout` on a TCP connection now counts for reads.
 - A blocking read on a TCP connection after an async one no longer loses what had arrived already.
 - Threads that read lines from the same TLS connection no longer get them mixed up, and a cancelled

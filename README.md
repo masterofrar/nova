@@ -1009,7 +1009,8 @@ If a task inside `taskScope` fails, its sibling tasks are cancelled at their nex
 Async code gives its thread back whenever it waits. Inside an `async fun` or `async { }` block,
 `.await`, `sleep`/`delay`, channel `send`/`receive`, `for (x in channel)` and the TCP calls
 (`connect`, `accept`, `readLine`, `read`, `write`, `writeLine`, `writeBytes`) suspend the task
-and free its thread. A timer thread and an I/O watcher (`poll` on Linux and macOS, `WSAPoll` on
+and free its thread. A task that never has to wait, because more data is always there, lets the
+others go on from time to time. A timer thread and an I/O watcher (`poll` on Linux and macOS, `WSAPoll` on
 Windows) resume the task when it can continue. So 10,000 sleeping tasks, or hundreds of open
 connections, run on the few pool threads:
 

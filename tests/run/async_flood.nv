@@ -1,0 +1,82 @@
+// The README's async echo server, with clients that never stop sending beside an ordinary one: the
+// ordinary client gets its answers, and other tasks go on.
+
+import std.net
+
+async fun handle(conn: TcpConnection): Int {
+    var n = 0
+    while (true) {
+        val line = conn.readLine() ?: break
+        conn.writeLine("echo: $line")!!
+        n += 1
+    }
+    return n
+}
+
+async fun server(l: TcpListener) {
+    while (true) { handle(l.accept()!!) }
+}
+
+/// Counts lines for as long as they come.
+async fun count(conn: TcpConnection): Int {
+    var n = 0
+    while (true) {
+        conn.readLine() ?: break
+        n += 1
+    }
+    return n
+}
+
+/// Writes to a connection until it's closed.
+fun fill(c: TcpConnection) {
+    val block = "a line of a client that never stops\n".repeat(2000)
+    spawn {
+        while (c.write(block).isOk()) {}
+    }
+}
+
+fun main() {
+    val l = TcpListener.bind("127.0.0.1", 0)!!
+    server(l)
+    val floods = List<TcpConnection>()
+    for (i in 0 until cpuCount() + 2) {
+        val c = TcpConnection.connect("127.0.0.1", l.localPort)!!
+        floods.add(c)
+        fill(c)
+        spawn { while (c.read(65536).size > 0) {} }
+    }
+    sleep(200)
+
+    val c = TcpConnection.connect("127.0.0.1", l.localPort)!!
+    c.setTimeout(10.sec)
+    var answers = 0
+    for (i in 0 until 20) {
+        c.writeLine("hello $i")!!
+        if (c.readLine() != "echo: hello $i") { break }
+        answers += 1
+    }
+    println("answers = $answers")
+    for (f in floods) { f.close() }
+
+    // a scope whose task always has something to read ends when another one fails
+    val l2 = TcpListener.bind("127.0.0.1", 0)!!
+    val a = TcpConnection.connect("127.0.0.1", l2.localPort)!!
+    val b = l2.accept()!!
+    fill(b)
+    val late = AtomicBool(false)
+    spawn {
+        sleep(10.sec)
+        late.set(true)
+        b.close()
+    }
+    val r = catchPanic {
+        taskScope {
+            count(a)
+            async {
+                delay(20)
+                panic("enough")
+            }
+        }
+    }
+    println("$r, late = ${late.get()}")
+}
