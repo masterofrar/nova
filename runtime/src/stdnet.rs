@@ -674,10 +674,11 @@ impl NHttpServer {
                 t.set_timeout(Some(std::time::Duration::from_secs(15)));
                 let t = Arc::new(t);
                 if t.alpn().as_deref() == Some("h2") { return self.serve_h2(t, remote); }
-                let t2 = t.clone();
-                let upgrade: Upgrade = Box::new(move || { t2.set_timeout(None); Some(t2) });
+                let (t2, taken) = (t.clone(), Arc::new(AtomicBool::new(false)));
+                let upgrade: Upgrade = { let taken = taken.clone(); Box::new(move || { taken.store(true, Ordering::Relaxed); t2.set_timeout(None); Some(t2) }) };
                 self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade, false);
-                t.close();
+                // a WebSocket closes it itself, maybe on another thread, after its last frame
+                if !taken.load(Ordering::Relaxed) { t.close(); }
             }
         }
     }
@@ -1589,10 +1590,10 @@ mod tests {
         fn read(&self, n: i64) -> Vec<u8> { match self { Peer::Plain(c) => c.read(n), Peer::Tls(c) => c.read(n) } }
         fn line(&self) -> String { match self { Peer::Plain(c) => c.readLine(), Peer::Tls(c) => c.readLine() }.unwrap().as_str().into() }
         fn write(&self, t: &str) { match self { Peer::Plain(c) => c.write(s(t)), Peer::Tls(c) => c.write(s(t)) }.ok().unwrap() }
-        /// Everything until the end of the connection, slowly.
+        /// Everything until the end of the connection.
         fn rest(&self) -> Vec<u8> {
             let mut all = Vec::new();
-            loop { let part = self.read(100_000); if part.is_empty() { return all; } all.extend(part); std::thread::sleep(SECOND / 1000); }
+            loop { let part = self.read(100_000); if part.is_empty() { return all; } all.extend(part); }
         }
     }
 
@@ -1693,10 +1694,11 @@ mod tests {
         limited(|parts| {
             for (tls, server) in [(false, false), (true, false), (false, true), (true, true)] {
                 let (_server, ws, peer) = if server { let (s, w, p) = server_websocket(tls); (Some(s), w, p) } else { let (w, p) = websocket(tls); (None, w, p) };
-                let data = text(3_000_000);                              // it takes a moment, but it goes on
+                let data = text(8_000_000);                              // more than fits on the way: the other side has to read
                 let big = { let (ws, data) = (ws.clone(), data.clone()); parts.spawn("the send", move || { ws.send(s("hi")).and_then(|_| ws.send(s(data))) }) };
                 std::thread::sleep(SECOND / 10);
                 let close = parts.spawn("the close", move || ws.close(1001, s("bye")));
+                std::thread::sleep(SECOND / 5);                          // (by now the server's handler has returned)
                 let all = peer.rest();
                 if let Err(e) = big.join().unwrap() { panic!("tls: {tls}, server: {server}: {}", e.as_str()); }
                 close.join().unwrap();
