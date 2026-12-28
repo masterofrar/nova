@@ -1098,7 +1098,8 @@ impl Held {
             self.at = 0;
         }
         let old = self.data.len();
-        if old == 0 && self.data.capacity() < block { self.data = vec![0; block]; } else { self.data.resize(old + block, 0); }
+        // (a new large block costs nothing until it's filled; writing zeros to an old one does)
+        if old == 0 && (block > 4 * BLOCK || self.data.capacity() < block) { self.data = vec![0; block]; } else { self.data.resize(old + block, 0); }
         let r = e.read(&mut self.data[old..]);
         self.data.truncate(old + if let Ok(Io::Done(n)) = r { n } else { 0 });
         r
@@ -1143,7 +1144,7 @@ fn a_line(h: &mut Held, ended: bool) -> Option<Str> {
 }
 fn some(n: usize) -> impl FnMut(&mut Held, bool) -> Option<Vec<u8>> { move |h, _| (!h.bytes().is_empty()).then(|| h.take(n)) }
 /// How many bytes `read` may give at once, and how many to read for them.
-fn sizes(max: i64) -> (usize, usize) { let n = max.clamp(1, 1 << 24) as usize; (n, n.clamp(BLOCK, 1 << 20)) }
+fn sizes(max: i64) -> (usize, usize) { let n = max.clamp(1, 1 << 24) as usize; (n, n.max(BLOCK)) }
 
 /// A TLS connection (client or server side).
 #[derive(Clone)]
@@ -1690,6 +1691,20 @@ mod tests {
                     assert!(last == 1 && seen.iter().all(|x| *x), "tls: {tls}: a line is missing");
                 }
             }
+        });
+    }
+
+    /// Lines that lie ready go to whoever asks, without a change of threads for each (which took 12 s
+    /// here), and none of the readers is left out.
+    #[test] fn several_readers_are_fast_and_fair() {
+        limited(|parts| {
+            let (c, server) = tcp_pair();
+            let writer = parts.spawn("the writer", move || { let ok = server.write(s("a short line\n".repeat(1_000_000))).is_ok(); server.close(); ok });
+            let start = Instant::now();
+            let readers: Vec<_> = (0..4).map(|k| { let c = c.clone(); parts.spawn(&format!("reader {k}"), move || std::iter::from_fn(|| c.readLine()).count()) }).collect();
+            let counts: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            assert!(writer.join().unwrap() && counts.iter().sum::<usize>() == 1_000_000);
+            assert!(start.elapsed() < 6 * SECOND && counts.iter().all(|n| *n > 10_000), "{:?}, {counts:?}", start.elapsed());
         });
     }
 

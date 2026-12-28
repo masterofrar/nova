@@ -89,7 +89,7 @@ pub enum ServerCert {
 /// Whose turn it is to write on a connection (another one says who reads). A write is many engine steps with waits between
 /// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
 /// Writers stand in one line, threads and async code alike, and are served as they came.
-pub(crate) struct Turns { state: Mutex<TurnState>, says: &'static Says }
+pub(crate) struct Turns { state: Mutex<TurnState>, says: &'static Says, pass: Duration }
 
 #[derive(Default)]
 struct TurnState {
@@ -97,7 +97,12 @@ struct TurnState {
     ended: Option<&'static str>,             // why nothing more can be written
     line: VecDeque<(u64, Waker)>,            // who waits, the next one first
     places: u64,                             // places given out so far
+    passed: Option<Instant>,                 // when a turn was first taken past the one that is now first in line
 }
+
+/// For how long readers may go past a waiting one. Lines often lie ready, and handing each over to
+/// the thread that waits longest takes far more time than reading it.
+const READERS_PASS: Duration = Duration::from_millis(1);
 
 /// What a connection says when something ends it.
 struct Says { cut_off: &'static str, closed: &'static str, timed_out: &'static str }
@@ -119,7 +124,7 @@ pub(crate) struct Turn<'a> { turns: &'a Turns, started: bool }
 struct Place<'a> { turns: &'a Turns, number: u64 }
 
 impl Turns {
-    fn new(says: &'static Says) -> Turns { Turns { state: Default::default(), says } }
+    fn new(says: &'static Says, pass: Duration) -> Turns { Turns { state: Default::default(), says, pass } }
     fn state(&self) -> std::sync::MutexGuard<'_, TurnState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Has writing ended for good?
@@ -137,11 +142,12 @@ impl Turns {
         for w in wake { w.wake(); }
     }
 
-    /// The turn at once, if it's free and nobody waits for it.
+    /// The turn at once, if it's free and nobody waits for it, or not yet for long.
     fn take_free(&self) -> std::io::Result<Option<Turn<'_>>> {
         let mut state = self.state();
         if let Some(why) = state.ended { return Err(io_err(why.into())); }
-        if state.taken || !state.line.is_empty() { return Ok(None); }
+        if state.taken { return Ok(None); }
+        if !state.line.is_empty() && (self.pass.is_zero() || state.passed.get_or_insert_with(Instant::now).elapsed() > self.pass) { return Ok(None); }
         state.taken = true;
         Ok(Some(Turn { turns: self, started: false }))
     }
@@ -203,6 +209,7 @@ impl<'a> Place<'a> {
         if let Some(why) = state.ended { return Err(io_err(why.into())); }
         if state.taken || state.line.front().is_none_or(|(n, _)| *n != self.number) { return Ok(None); }
         state.taken = true;
+        state.passed = None;
         state.line.pop_front();
         Ok(Some(Turn { turns: self.turns, started: false }))
     }
@@ -295,7 +302,7 @@ impl TlsStream {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let alpn = engine.alpn();
-        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says), readers: Turns::new(says), written: AtomicU64::new(0), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
+        Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says, Duration::ZERO), readers: Turns::new(says, READERS_PASS), written: AtomicU64::new(0), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
     }
 
     /// Run the client handshake on a connected socket. `host` is checked against the certificate.
