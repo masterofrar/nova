@@ -48,8 +48,10 @@ class Androidlib {
 
 /** Stands in for android.content.Context. */
 class StandInContext {
-    public File getCacheDir() { return new File("/data/user/0/app/cache"); }
-    public File getFilesDir() { return new File("/data/user/0/app/files"); }
+    private final String folder;
+    StandInContext(String folder) { this.folder = folder; }
+    public File getCacheDir() { return new File(folder, "cache"); }
+    public File getFilesDir() { return new File(folder, "files"); }
 
     static volatile boolean internet = true;
 
@@ -162,13 +164,14 @@ public class NovaJvmTest {
             }
         });
         check("tempDirAfterInit", () -> {
-            nova.n_init(new StandInContext());
+            nova.n_init(new StandInContext("/data/user/0/app"));
             same("/data/user/0/app/cache", nova.n_tempDir());
             same("/data/user/0/app/files", nova.n_homeDir());
             same("/data/user/0/app/cache", nova.n_globalVal());
             same("/data/user/0/app/files", nova.n_globalVar());
-            nova.n_init(new StandInContext());                    // a second time changes nothing
+            nova.n_init(new StandInContext("/data/user/0/other"));      // a second time changes nothing
             same("/data/user/0/app/cache", nova.n_tempDir());
+            same("/data/user/0/app/files", nova.n_homeDir());
         });
         check("manyThreads", () -> {
             AtomicReference<Throwable> failed = new AtomicReference<>();

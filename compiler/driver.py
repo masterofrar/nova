@@ -20,7 +20,7 @@ from .sqlitelib import ensure_sqlite
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
-BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
+BUILD_ROOT = os.path.abspath(os.environ.get("NOVA_BUILD_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "nova"))
 VERSION = "1.3.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
@@ -41,7 +41,7 @@ usage:
   nova debug <file.nv> [args...]   build with debug information and start gdb or lldb on it:
                                    breakpoints, stepping and variables on the Nova source
                                    (`-g` with run, build or test: a debug build without the debugger)
-  nova check <file.nv> [--json] [--stdin]
+  nova check <file.nv> [--lib] [--target NAME] [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova expand <file.nv>            print the code that @macro functions generated
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
@@ -98,7 +98,7 @@ def take_target(cmd, argv):
         target_error(T.TargetError("--target needs a name", hint="see `nova targets`"))
     name = argv[i + 1]
     del argv[i:i + 2]
-    if name == T.UNIVERSAL or (name == T.ANDROID and cmd == "build" and "--lib" in argv):
+    if name == T.UNIVERSAL or (name == T.ANDROID and (cmd == "check" or cmd == "build" and "--lib" in argv)):
         return name, True
     try:
         return T.resolve(name), True
@@ -635,15 +635,30 @@ def elf_page_alignment(path):
     """The smallest memory page that a 64-bit ELF file is laid out for: its loaded parts' least alignment."""
     with open(path, "rb") as f:
         data = f.read()
-    (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
-    parts = [struct.unpack_from("<I44xQ", data, start + i * size) for i in range(count)]
-    return min(align for kind, align in parts if kind == 1)        # 1: PT_LOAD
+    loaded = []
+    if data[:6] == b"\x7fELF\2\1":                                   # 64-bit, little-endian
+        try:
+            (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
+            parts = [struct.unpack_from("<I44xQ", data, start + i * size) for i in range(count)]
+            loaded = [align for kind, align in parts if kind == 1]     # 1: PT_LOAD
+        except struct.error:                                           # it ends too early
+            pass
+    if not loaded:
+        raise T.TargetError(f"the linker made something that isn't a whole library for 64-bit phones: {path}",
+                            hint="take linker options out of RUSTFLAGS and CARGO_TARGET_..., delete the file and build again")
+    return min(loaded)
 
 
 def check_page_size(lib, tgt):
     """Stop when a library for 64-bit phones can't be loaded on one with 16 KB pages (32-bit ones all have 4 KB)."""
-    if tgt.os == "android" and tgt.arch != "arm" and elf_page_alignment(lib) < 16384:
-        target_error(T.TargetError(f"the {tgt.name} library is laid out for memory pages of {elf_page_alignment(lib) // 1024} KB, "
+    if tgt.os != "android" or tgt.arch == "arm":
+        return
+    try:
+        alignment = elf_page_alignment(lib)
+    except T.TargetError as ex:
+        target_error(ex)
+    if alignment < 16384:
+        target_error(T.TargetError(f"the {tgt.name} library is laid out for memory pages of {alignment // 1024} KB, "
                                    "but some newer phones have pages of 16 KB, and Google Play asks for that",
                                    hint="update the Android NDK (Android Studio: SDK Manager > SDK Tools > NDK), take any "
                                         "linker options for the page size out of RUSTFLAGS, and build again"))
@@ -849,9 +864,10 @@ def main(argv=None):
                 result = {"diagnostics": d, "symbols": [], "outline": []} if want else d
             print(json.dumps(result))
             return 0
-        front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt,
-                  mode="module" if imported_elsewhere(path) else None)
-        print("ok: no errors" + (f" for {tgt if tgt == T.UNIVERSAL else tgt.name}" if explicit_target else ""))
+        one = {T.UNIVERSAL: "macos-arm64", T.ANDROID: "android-arm64"}.get(tgt)
+        front_end(path, lib="--lib" in argv, target=T.resolve(one) if one else tgt,
+                  mode="module" if imported_elsewhere(path) else "check")
+        print("ok: no errors" + (f" for {tgt if one else tgt.name}" if explicit_target else ""))
         return 0
     if cmd == "expand":
         checker, _ = front_end(path, target=tgt, mode="module")

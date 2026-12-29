@@ -109,7 +109,7 @@ fun سعر(): Int = 2
     kt, rs = generated(tmp, "when.nv", one)
     expect(kt, "package nova.`when`\n", "object When {")
     expect(rs, "fn Java_nova_when_When_n_1one(")
-    for name in ("system", "context", "string", "nova_exception"):      # names the Kotlin file itself uses
+    for name in ("system", "context", "string", "any", "nova_exception"):      # names the Kotlin file itself uses
         kt, _ = generated(tmp, name + ".nv", one)
         expect(kt, f"object {androidgen.object_name(name)} {{")
         assert androidgen.object_name(name).endswith("Lib"), kt

@@ -1557,7 +1557,7 @@ def _load_prelude():
     for mod in ("lexer.py", "parser.py", "ast.py"):
         with open(os.path.join(here, mod), "rb") as fh:
             h.update(fh.read())
-    root = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
+    root = os.environ.get("NOVA_BUILD_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "nova")
     cache = os.path.join(root, "prelude", h.hexdigest()[:24] + ".pickle")
     try:
         with open(cache, "rb") as fh:

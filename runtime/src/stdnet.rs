@@ -1804,8 +1804,12 @@ mod tests {
     /// A handler that sends rows, and whose scope fails, can still tell its client.
     #[test] fn after_a_failed_scope_the_connection_goes_on() {
         limited_alone(|parts| {
+            /// Ends the four tasks below, also when the test fails: they would keep every core busy.
+            struct Stop(Arc<AtomicBool>);
+            impl Drop for Stop { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
             for tls in [false, true] {
                 let stop = Arc::new(AtomicBool::new(false));
+                let _stop = Stop(stop.clone());
                 for _ in 0..4 { let stop = stop.clone(); crate::conc::Task::spawn_future(async move { while !stop.load(Ordering::SeqCst) { crate::conc::delay_async(0).await; } }); }
                 let mut lost = Vec::new();
                 for round in 0..40 {
@@ -1821,7 +1825,6 @@ mod tests {
                     let last = reader.join().unwrap();
                     assert!(!lost.is_empty() || last.unwrap().as_str() == "ERROR the end");
                 }
-                stop.store(true, Ordering::SeqCst);
                 assert!(lost.is_empty(), "tls: {tls}: the last line was refused in {} of 40 rounds: {:?}", lost.len(), lost[0]);
             }
         });

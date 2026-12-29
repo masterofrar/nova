@@ -291,7 +291,10 @@ class Checker:
                 self.err(f"a library needs at least one `@export fun` for {self.exports_to or 'C'} to call",
                          self.prog.loc)
         elif "main" not in self.funs and mode != "module":
-            self.err("the program has no `fun main()`", self.prog.loc)
+            library = any(getattr(f, "is_export", False) for f in self.funs.values())
+            if not (library and (mode == "check" or getattr(self, "editor", False))):       # looked at, not built
+                self.err("the program has no `fun main()`", self.prog.loc,
+                         hint="it has `@export` functions: build it as a library, with --lib" if library else None)
         elif "main" in self.funs and mode != "module":
             mf = self.funs["main"]
             if mf.ret not in (UNIT, INT) and not "async" in getattr(mf.decl, "modifiers", []):
@@ -5024,6 +5027,7 @@ class Checker:
                      f"wrap it in a lambda", e.loc)
             return ERROR
         e.fun = f
+        self.note_use(e, f)
         return FnTy([p.ty for p in f.params], self.fun_ret(f, e.loc))
 
     def check_local_fun(self, s):
@@ -5961,6 +5965,7 @@ class Checker:
         if m.is_mut and implicit and not self.ctx.mut_this and self.ctx.fun is not None:
             self.err(f"'{m.name}' changes the object; declare '{self.ctx.fun.name}' as `mut fun`", e.loc)
         e.fun = m
+        self.note_use(e, m)
         subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
@@ -5996,8 +6001,7 @@ class Checker:
             if not self.errors or True:
                 self.fold_const_call(e, f)
             return t
-        by_std = e.loc is not None and str(e.loc.file).startswith("<std/")
-        self.calls.setdefault(self.in_fun if by_std else None, set()).add(f)
+        self.note_use(e, f)
         if getattr(f, "native", None) is not None:
             saved = getattr(self, "_native_call", False)
             self._native_call = True
@@ -6006,6 +6010,11 @@ class Checker:
             finally:
                 self._native_call = saved
         return self.call_fun_inner(e, f, expected)
+
+    def note_use(self, e, f):
+        """The function that is checked now calls f, or passes it on."""
+        by_std = e.loc is not None and str(e.loc.file).startswith("<std/")
+        self.calls.setdefault(self.in_fun if by_std else None, set()).add(f)
 
     def note_features(self):
         """Optional features of the runtime (@feature on a native class) that the program needs: those of

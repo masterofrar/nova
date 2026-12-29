@@ -234,7 +234,9 @@ def android_env(t):
     """Environment for building t with the NDK: the linker and its options for cargo, CC and AR for C code."""
     tools = ndk_bin(find_ndk())
     clang = os.path.join(tools, f"{clang_target(t)}-clang" + (".cmd" if os.name == "nt" else ""))
-    env = {env_key(t, "LINKER"): clang, "CC": clang, "AR": os.path.join(tools, "llvm-ar" + (".exe" if os.name == "nt" else ""))}
+    env = {"CC": clang, "AR": os.path.join(tools, "llvm-ar" + (".exe" if os.name == "nt" else ""))}
+    if not os.environ.get(env_key(t, "LINKER")):           # the user's own choice stays
+        env[env_key(t, "LINKER")] = clang
     page_size = "-Clink-arg=-Wl,-z,max-page-size=16384"    # Android 15 phones may use 16 KB memory pages
     flags = env_key(t, "RUSTFLAGS")
     env[flags] = f"{os.environ.get(flags, '')} {page_size}".strip()

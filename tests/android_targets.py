@@ -9,6 +9,7 @@ import hashlib
 import http.server
 import io
 import os
+import pickle
 import shutil
 import socket
 import ssl
@@ -18,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.request
 import zipfile
 from unittest import mock
 
@@ -119,6 +123,45 @@ def test_env(tmp):
             assert e["CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS"] == f"-Cdebuginfo=0 -Clink-arg={FLAG}", e
 
 
+def test_own_linker_stays(tmp):
+    with environ(ANDROID_NDK_HOME=make_ndk(os.path.join(tmp, "ndk")), CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="my-linker",
+                 CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=None):
+        e = T.android_env(T.TARGETS["android-arm64"])
+        assert e.get("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "my-linker") == "my-linker", e
+        assert FLAG in e["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"] and e["CC"].endswith("24-clang" + CMD)
+        e = T.android_env(T.TARGETS["android-x64"])
+        assert e["CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"].endswith("clang" + CMD)
+
+
+def test_relative_build_folder(tmp):
+    """The compiler runs in other folders than `nova` does."""
+    p = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from compiler import driver, sqlitelib; "
+                        "print(driver.BUILD_ROOT); print(sqlitelib.CACHE)", ROOT],
+                       cwd=tmp, env=dict(os.environ, NOVA_BUILD_DIR="my build"), capture_output=True, text=True, check=True)
+    root = os.path.join(tmp, "my build")
+    assert [os.path.realpath(x) for x in p.stdout.splitlines()] == [root, os.path.join(root, "sqlite")], p.stdout
+
+
+def test_check_a_library(tmp):
+    """A file of @export functions is a library, whether or not `nova check` is told so."""
+    shop = os.path.join(ROOT, "examples", "android", "shop.nv")
+    for args in ([shop], [shop, "--lib", "--target", "android"], ["--lib", shop, "--target", "android"], [shop, "--target", "android"],
+                 [shop, "--target", "android-arm64"], [os.path.join(ROOT, "examples", "hello.nv"), "--target", "android"]):
+        p = nova("check", *args)
+        assert p.returncode == 0 and p.stdout.startswith("ok: no errors"), (args, p.stdout, p.stderr)
+    with open(shop, encoding="utf-8") as f:
+        assert driver.diagnose(f.read(), shop) == []                        # what editors show
+    empty = os.path.join(tmp, "empty.nv")
+    with open(empty, "w") as f:
+        f.write("fun one(): Int = 1\n")
+    for args, want in (([empty], "no `fun main()`"), ([empty, "--lib"], "at least one `@export fun` for C"),
+                       ([empty, "--lib", "--target", "android"], "at least one `@export fun` for Kotlin")):
+        p = nova("check", *args)
+        assert p.returncode != 0 and want in p.stderr, (args, p.stderr)
+    p = nova("build", shop)                                                 # a program needs main
+    assert p.returncode != 0 and "no `fun main()`" in p.stderr and "--lib" in p.stderr, p.stderr
+
+
 def test_names(tmp):
     assert [t for t in T.TARGETS if t.startswith("android")] == ["android-arm64", "android-x64", "android-armv7"]
     assert {T.ANDROID_ABI[t.arch] for t in T.TARGETS.values() if t.os == "android"} == {"arm64-v8a", "x86_64", "armeabi-v7a"}
@@ -138,10 +181,11 @@ def test_program_for_all_targets_refused(tmp):
     for cmd in ("build", "run"):
         p = nova(cmd, app, "--target", "android")
         assert p.returncode == 2 and "needs --lib" in p.stderr, p.stderr
-    # a library is built for each target in turn (here it stops at the first when Rust can't build for Android)
+    # a library is built for each target in turn (here it stops at the first when Rust can't build for Android,
+    # or when there is no NDK)
     p = subprocess.run([sys.executable, NOVA, "build", os.path.join(HERE, "android", "androidlib.nv"), "--lib",
                         "--target", "android"], cwd=tmp, capture_output=True, text=True)
-    assert p.returncode == 0 or "android-arm64" in p.stderr, p.stderr
+    assert p.returncode == 0 or "android-arm64" in p.stderr or "Android NDK" in p.stderr, p.stderr
 
 
 def test_platform_code(tmp):
@@ -291,7 +335,7 @@ def zip_of(code="int sqlite3_open;"):
 
 
 @contextlib.contextmanager
-def sqlite_from(tmp, served, wanted=None, tls=None):
+def sqlite_from(tmp, served, wanted=None, tls=None, answer=None):
     """Downloads of SQLite get `served` from a server on this machine, and must be like `wanted`; the
     cache is a folder in tmp. -> the paths that were asked for"""
     asked = []
@@ -299,6 +343,8 @@ def sqlite_from(tmp, served, wanted=None, tls=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             asked.append(self.path)
+            if answer:
+                return answer(self)
             self.send_response(200)
             self.send_header("Content-Length", str(len(served)))
             self.end_headers()
@@ -338,7 +384,44 @@ def test_bad_download(tmp):
     with sqlite_from(tmp, zip_of("int changed;"), wanted=zip_of()) as asked:
         err = error_of(S.ensure_sqlite, arm64, env)
         assert "the SQLite download doesn't match its fingerprint" in err.msg, err.msg
+        assert "put the zip in " + S.zip_folder() in err.hint, err.hint
         assert asked and not files_in(S.CACHE), files_in(S.CACHE)
+
+
+def test_downloads_that_dont_end_well(tmp):
+    arm64 = T.TARGETS["android-arm64"]
+
+    def slow(handler):
+        with contextlib.suppress(OSError):
+            for byte in b"HTTP/1.1 200 OK\r\nX: " + b"a" * 1000:
+                handler.wfile.write(bytes([byte]))
+                time.sleep(0.05)
+
+    def short(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+        handler.wfile.write(b"PK")
+
+    with mock.patch.object(S, "LARGEST", 1_000_000), mock.patch.object(S, "PATIENCE", 1):
+        for served, answer, why in ((b"x" * 1_000_001, None, "larger than 1 MB"), (b"", slow, "wasn't there after 1 seconds"),
+                                    (b"", short, "failed")):
+            with sqlite_from(tmp, served, answer=answer) as asked:
+                start = time.monotonic()
+                err = error_of(S.ensure_sqlite, arm64, {})
+                assert why in err.msg and S.zip_folder() in err.hint, (err.msg, err.hint)
+                assert asked and time.monotonic() - start < 10 and not files_in(S.CACHE), files_in(S.CACHE)
+
+
+def test_download_stays_encrypted(tmp):
+    follow = S.OnlyEncrypted().redirect_request
+    for start, to, ok in (("https://a/x", "https://b/y", True), ("http://a/x", "http://b/y", True), ("http://a/x", "https://a/x", True),
+                          ("https://a/x", "http://a/x", False), ("https://a/x", "HTTP://b/y", False), ("https://a/x", "ftp://b/y", False)):
+        try:
+            new = follow(urllib.request.Request(start), None, 302, "Found", {}, to)
+            assert ok and new.full_url == to, (start, to)
+        except urllib.error.URLError as ex:
+            assert not ok and to in str(ex.reason), (start, to, ex)
 
 
 def test_untrusted_server(tmp):
@@ -480,6 +563,32 @@ def test_only_when_used(tmp):
     assert "sqlite" not in program("println(1)", "fun count(db: Database): Int = db.lastInsertId()")
 
 
+def test_features_through_the_library(tmp):
+    """The standard library's functions reach a feature by calling methods and by passing functions on."""
+    from compiler import parser
+    extra = '''
+class Keeper { fun version(): String = Sqlite.version() }
+fun versionByMethod(): String = Keeper().version()
+fun versionOf(n: Int): String = Sqlite.version()
+fun versionByReference(): List<String> = [1].map(::versionOf)
+fun nothingOfIt(): Int = 1
+'''
+    path = os.path.join(tmp, "app.nv")
+
+    def program(call):
+        with open(path, "w") as f:
+            f.write(f"fun main() {{ println({call}) }}\n")
+        checker, _ = driver.front_end(path, target=T.TARGETS["android-arm64"])
+        return checker.used_features
+
+    program("1")                                                            # reads the real library
+    more = parser.Parser(parser.tokenize(extra, "<std/extra.nv>")).parse_program().decls
+    with mock.patch.object(parser, "_prelude_blob", pickle.dumps(pickle.loads(parser._prelude_blob) + more)):
+        assert "sqlite" in program("versionByMethod()")
+        assert "sqlite" in program("versionByReference()")
+        assert "sqlite" not in program("nothingOfIt()")
+
+
 def test_sqlite_only_for_android(tmp):
     """What cargo is told: only a build for Android compiles SQLite into the program."""
     std_db = os.path.join(HERE, "run", "std_db.nv")
@@ -533,6 +642,17 @@ def test_page_alignment(tmp):
     assert driver.elf_page_alignment(elf64(path, (load, 0x1000))) == 4096
     assert driver.elf_page_alignment(elf64(path, (load, 0x4000), (stack, 16))) == 16384         # only what is loaded counts
     assert driver.elf_page_alignment(elf64(path, (load, 0x4000), (load, 0x1000), (load, 0x10000))) == 4096
+    with open(elf64(path, (load, 0x4000)), "rb") as f:
+        whole = f.read()
+    broken = [whole[:n] for n in range(len(whole))]
+    broken += [whole[:4] + b"\1" + whole[5:], whole[:5] + b"\2" + whole[6:], b"!<arch>\n" + whole]        # 32-bit, big-endian, .a
+    with open(elf64(path, (stack, 16)), "rb") as f:
+        broken.append(f.read())
+    for data in broken:
+        with open(path, "wb") as f:
+            f.write(data)
+        err = error_of(driver.elf_page_alignment, path)
+        assert "isn't a whole library for 64-bit phones" in err.msg and path in err.msg, err.msg
 
 
 def test_small_pages_refused(tmp):

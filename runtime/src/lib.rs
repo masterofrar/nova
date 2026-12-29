@@ -845,9 +845,7 @@ pub struct NDeferGuard<F: FnMut()>(pub Option<F>);
 impl<F: FnMut()> Drop for NDeferGuard<F> {
     fn drop(&mut self) {
         if std::thread::panicking() || DROPPING_FAILED.with(|c| c.get()) {
-            if let Some(mut f) = self.0.take() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f()));
-            }
+            if let Some(f) = self.0.take() { run_deinit(f); }       // its own error doesn't replace the first one
         }
     }
 }

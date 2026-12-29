@@ -19,4 +19,12 @@ deinit of i fails
 Err(index 11 out of bounds for list of size 3)
 deinit of p fails
 Err(number overflow: the result of this addition doesn't fit in its type)
+Err(the first error)
+inside fails
+defer: Err(index 6 out of bounds for list of size 3)
+deinit of k fails
+defer fails
+Err(the first error)
+async defer fails
+Err(the first error)
 still running

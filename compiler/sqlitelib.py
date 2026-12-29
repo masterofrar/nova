@@ -9,7 +9,9 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -20,7 +22,9 @@ SQLITE_URL = f"https://sqlite.org/2026/sqlite-amalgamation-{VERSION}.zip"
 SQLITE_SHA3 = "7b670a62fdfbd672b75fef004cb703c8a3e87d3a5cc7d675b4a08337004a2d93"        # SHA3-256, as sqlite.org gives it
 # TEMP_STORE=3: large sorts and VACUUM use memory instead of temporary files, which Android has no folder for
 FLAGS = ["-O2", "-fPIC", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3"]
-CACHE = os.path.join(os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova")), "sqlite")
+CACHE = os.path.join(os.path.abspath(os.environ.get("NOVA_BUILD_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "nova")), "sqlite")
+LARGEST = 20_000_000        # bytes of a download; the zip has about 3 million
+PATIENCE = 300              # seconds for all of it
 
 
 def zip_folder():
@@ -61,6 +65,41 @@ def put(data, path):
             os.remove(tmp)
 
 
+class OnlyEncrypted(urllib.request.HTTPRedirectHandler):
+    """Follows redirects, but none that leads from https to anything else."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.lower().startswith("https:") and not newurl.lower().startswith("https:"):
+            raise urllib.error.URLError(f"it leads to {newurl}, which isn't encrypted")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url):
+    """The bytes at url; OSError or HTTPException when that takes too long, is too much, or fails."""
+    result = []
+
+    def fetch():
+        try:
+            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()), OnlyEncrypted)
+            with opener.open(url, timeout=60) as r:
+                data = r.read(LARGEST + 1)
+                if len(data) > LARGEST:
+                    raise urllib.error.URLError(f"it is larger than {LARGEST // 1_000_000} MB, so it isn't SQLite's source")
+                if r.length:                       # (read(n) says nothing about an end that came too early)
+                    raise http.client.IncompleteRead(data, r.length)
+                result.append(data)
+        except Exception as ex:
+            result.append(ex)
+    # on a thread, so that a server that sends a byte now and then can't hold up the build for ever
+    thread = threading.Thread(target=fetch, daemon=True)
+    thread.start()
+    thread.join(PATIENCE)
+    if not result:
+        raise urllib.error.URLError(f"it wasn't there after {PATIENCE} seconds")
+    if isinstance(result[0], Exception):
+        raise result[0]
+    return result[0]
+
+
 def source_zip():
     """The checked bytes of SQLite's source: from the cache, or downloaded."""
     path = os.path.join(zip_folder(), SQLITE_URL.rsplit("/", 1)[1])
@@ -70,8 +109,7 @@ def source_zip():
     os.makedirs(zip_folder(), exist_ok=True)
     print("nova: downloading SQLite's source from sqlite.org (once)", file=sys.stderr, flush=True)
     try:
-        with urllib.request.urlopen(SQLITE_URL, timeout=60, context=ssl.create_default_context()) as r:
-            new = r.read()
+        new = download(SQLITE_URL)
     except (OSError, http.client.HTTPException) as ex:
         bad = f"{path} doesn't match its fingerprint, and " if data is not None else "a program that uses a database needs SQLite, and "
         raise T.TargetError(f"{bad}downloading it failed: {getattr(ex, 'reason', None) or ex}",
@@ -79,7 +117,8 @@ def source_zip():
                                  f"and put the zip in {zip_folder()}") from None
     if sha3(new) != SQLITE_SHA3:
         raise T.TargetError("the SQLite download doesn't match its fingerprint, so it wasn't used",
-                            hint=f"something between here and {SQLITE_URL} may have changed it; try another network")
+                            hint=f"something between here and {SQLITE_URL} may have changed it; try another network, "
+                                 f"or download it in another way and put the zip in {zip_folder()}")
     put(new, path)
     return new
 

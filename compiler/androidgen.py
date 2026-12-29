@@ -15,7 +15,7 @@ KEYWORDS = {"as", "break", "class", "continue", "do", "else", "false", "for", "f
             "null", "object", "package", "return", "super", "this", "throw", "true", "try", "typealias", "typeof",
             "val", "var", "when", "while"}
 # names the Kotlin file uses, so the library's object can't have them
-USED_TYPES = {"Boolean", "ByteArray", "Context", "Double", "Int", "Long", "NovaException", "RuntimeException",
+USED_TYPES = {"Any", "Boolean", "ByteArray", "Context", "Double", "Int", "Long", "NovaException", "RuntimeException",
               "String", "System"}
 # functions the object already has: `init`, and what every Java object comes with
 TAKEN = {"init", "clone", "finalize", "getClass", "hashCode", "notify", "notifyAll", "toString", "wait"}
