@@ -4,8 +4,8 @@ would, and fails unless every line on the screen says PASS. Used by CI:
 
     python3 tests/android/run_sample.py nova-sample-debug.apk screens
 
-It also turns the phone and takes the internet away during a run, ends the app in the middle of one, and
-puts pictures of the screen in the folder. Needs ANDROID_HOME.
+It also turns the phone, takes the internet away and leaves the screen with Back during a run, changes the
+time zone, ends the app in the middle of a run, and puts pictures of the screen in the folder. Needs ANDROID_HOME.
 """
 import os
 import re
@@ -68,12 +68,17 @@ def open_app():
     shell(f"am start -W -n {APP}/.MainActivity")
 
 
+def button():
+    """The command that taps the button."""
+    view = wait_for("the button", lambda: on_screen("start"), 60)
+    left, top, right, bottom = map(int, re.findall(r"\d+", view["bounds"]))
+    return f"input tap {(left + right) // 2} {(top + bottom) // 2}"
+
+
 def press():
     """Presses the button. -> how many runs there are then"""
     before = len(runs())
-    button = wait_for("the button", lambda: on_screen("start"), 60)
-    left, top, right, bottom = map(int, re.findall(r"\d+", button["bounds"]))
-    shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+    shell(button())
     wait_for("the start of the checks", lambda: len(runs()) > before, 30)
     return before + 1
 
@@ -141,6 +146,13 @@ def main():
     picture("small-phone-large-text")
     shell("wm size reset; wm density reset; settings put system font_scale 1.0")
 
+    if api >= 29:                        # nothing sets the zone from outside on older ones
+        print("After a flight:", flush=True)
+        shell("cmd alarm set-timezone Asia/Tokyo")
+        if not any(line.startswith("PASS Time zone") and "Asia/Tokyo" in line for line in finish(press(), CHECKS)):
+            raise SystemExit("Nova should have the new time zone")
+        shell("cmd alarm set-timezone Asia/Baghdad")
+
     print("Without internet, and turned during the run:", flush=True)
     internet(False)
     process = shell(f"pidof {APP}")
@@ -156,6 +168,17 @@ def main():
         raise SystemExit("the app ended")
     picture("no-internet-turned")
     picture("no-internet")
+
+    print("Left with Back during the run:", flush=True)
+    tap = button()
+    shell(tap)                           # (without internet a run takes at least eight seconds)
+    wait_for("the start of the checks", lambda: len(runs()) > run, 30)
+    shell("input keyevent BACK")
+    open_app()
+    shell(tap)                           # a run goes on, so this mustn't start another one
+    if "ended during" in wait_for("the screen", lambda: on_screen("summary"), 30)["text"]:
+        raise SystemExit("the app hasn't ended")
+    finish(run + 1, CHECKS - 2)
 
     print("Ended during a run:", flush=True)
     press()

@@ -61,7 +61,7 @@ Without Android Studio, with Gradle 8.14 and `ANDROID_HOME` set, `gradle assembl
 | `shop.nv` | the Nova library |
 | `shop-android/` | what `nova build` makes of it (not in Git) |
 | `app/build.gradle.kts` | the two lines that find the library |
-| `SampleApp.kt` | starts Nova once |
+| `SampleApp.kt` | starts Nova once, and keeps what outlives a screen |
 | `Checks.kt` | the calls to Nova |
-| `CheckModel.kt` | runs them off the main thread, also while the phone is being turned |
+| `CheckRun.kt` | runs them off the main thread, also while the phone is being turned and after Back |
 | `MainActivity.kt` | the screen |

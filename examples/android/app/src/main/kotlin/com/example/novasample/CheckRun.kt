@@ -4,9 +4,9 @@ import android.app.Application
 import android.content.Context
 import android.util.Log
 import androidx.core.content.edit
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -17,8 +17,12 @@ class Line(val name: String, val passed: Boolean, val text: String)
 /** What the screen shows: the check that runs now, the ones that are done, and where the last run ended the app. */
 data class State(val running: String? = null, val lines: List<Line> = emptyList(), val endedIn: String? = null)
 
-/** Runs the checks. It stays when the phone is turned and Android makes the screen again, so a run goes on. */
-class CheckModel(app: Application) : AndroidViewModel(app) {
+/**
+ * Runs the checks. There is one for the whole app (SampleApp has it), so a run goes on, and can't start twice, when
+ * Android makes the screen again: because the phone was turned, or after Back, which ends the screen up to Android 11.
+ */
+class CheckRun(app: Application) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val checks = checks(app.filesDir)
     private val notes = app.getSharedPreferences("checks", Context.MODE_PRIVATE)
     private val current = MutableStateFlow(State())
@@ -27,7 +31,7 @@ class CheckModel(app: Application) : AndroidViewModel(app) {
 
     init {
         // A crash in native code ends the app at once, so the next start has to tell about it.
-        viewModelScope.launch {
+        scope.launch {
             val endedIn = withContext(Dispatchers.IO) { notes.getString("running", null) }
             if (current.value == State()) current.value = State(endedIn = endedIn)
         }
@@ -36,7 +40,7 @@ class CheckModel(app: Application) : AndroidViewModel(app) {
     fun start() {
         if (current.value.running != null) return
         Log.i(TAG, "started")
-        viewModelScope.launch {
+        scope.launch {
             val lines = mutableListOf<Line>()
             for (check in checks) {
                 current.value = State(check.name, lines.toList())

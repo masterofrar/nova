@@ -9,7 +9,6 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
@@ -18,7 +17,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val model: CheckModel by viewModels()
+    private val checkRun by lazy { (application as SampleApp).checkRun }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,9 +33,9 @@ class MainActivity : ComponentActivity() {
             R.string.phone, "${Build.MANUFACTURER} ${Build.MODEL}", Build.VERSION.RELEASE, "${Build.VERSION.SDK_INT}",
             Build.SUPPORTED_ABIS.first(), "${Os.sysconf(OsConstants._SC_PAGESIZE) / 1024}",
         )
-        findViewById<Button>(R.id.start).setOnClickListener { model.start() }
+        findViewById<Button>(R.id.start).setOnClickListener { checkRun.start() }
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) { model.state.collect(::show) }
+            repeatOnLifecycle(Lifecycle.State.STARTED) { checkRun.state.collect(::show) }
         }
     }
 
@@ -44,8 +43,8 @@ class MainActivity : ComponentActivity() {
         val passed = state.lines.count { it.passed }
         val summary = findViewById<TextView>(R.id.summary)
         summary.text = when {
-            state.running != null -> getString(R.string.running, "${state.lines.size + 1}", "${model.count}", state.running)
-            state.lines.isNotEmpty() -> getString(R.string.summary, "$passed", "${model.count}")
+            state.running != null -> getString(R.string.running, "${state.lines.size + 1}", "${checkRun.count}", state.running)
+            state.lines.isNotEmpty() -> getString(R.string.summary, "$passed", "${checkRun.count}")
             state.endedIn != null -> getString(R.string.ended, state.endedIn)
             else -> getString(R.string.ready)
         }
