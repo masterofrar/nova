@@ -84,14 +84,21 @@ static OBJECT: OnceLock<&'static str> = OnceLock::new();      // the Kotlin obje
 
 /// Java has loaded the library. `object` is its Kotlin object, `start` sets up the program's globals.
 pub fn on_load(vm: *mut c_void, object: &'static str, start: fn()) -> i32 {
-    crate::install_panic_hook();
-    #[cfg(target_os = "android")]
-    crate::android::logcat_start("Nova");
-    let _ = OBJECT.set(object);
-    VM.store(vm, Ordering::Release);
-    match catch_panic(start) {
+    let loaded = catch_panic(|| {
+        crate::install_panic_hook();
+        #[cfg(target_os = "android")]
+        crate::android::logcat_start("Nova");
+        let _ = OBJECT.set(object);
+        VM.store(vm, Ordering::Release);
+        start()
+    });
+    match loaded {
         Ok(()) => VERSION,
-        Err(e) => { eprintln!("error: {}", e.as_str()); -1 }      // Java reports that the library can't be loaded
+        Err(e) => {                                   // Java reports that the library can't be loaded
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "error: {}", e.as_str());       // (eprintln stops at an error of its own)
+            -1
+        }
     }
 }
 

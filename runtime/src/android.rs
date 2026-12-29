@@ -34,17 +34,20 @@ pub fn tzdata_ids(file: &[u8]) -> Vec<String> {
     tzdata_zones(file).map(|z| z.0.to_string()).collect()
 }
 
-/// The phone's tzdata file (empty if there is none to read).
+/// The phone's tzdata files, each read when it's first needed (empty if it can't be): the one that
+/// system updates keep current (Android 10 and newer), and the one that the phone came with.
 #[cfg(target_os = "android")]
-pub(crate) fn tzdata() -> &'static [u8] {
-    static FILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    FILE.get_or_init(|| {
-        // the first is the one system updates keep current (Android 10 and newer)
-        ["/apex/com.android.tzdata/etc/tz/tzdata", "/system/usr/share/zoneinfo/tzdata"]
-            .iter()
-            .find_map(|p| std::fs::read(p).ok())
-            .unwrap_or_default()
-    })
+pub(crate) fn tzdata() -> impl Iterator<Item = fn() -> &'static [u8]> {
+    use std::sync::OnceLock;
+    fn updated() -> &'static [u8] {
+        static FILE: OnceLock<Vec<u8>> = OnceLock::new();
+        FILE.get_or_init(|| std::fs::read("/apex/com.android.tzdata/etc/tz/tzdata").unwrap_or_default())
+    }
+    fn first() -> &'static [u8] {
+        static FILE: OnceLock<Vec<u8>> = OnceLock::new();
+        FILE.get_or_init(|| std::fs::read("/system/usr/share/zoneinfo/tzdata").unwrap_or_default())
+    }
+    [updated as fn() -> &'static [u8], first].into_iter()
 }
 
 // ---------------------------------------------------------------- C functions of Android
@@ -55,8 +58,9 @@ mod sys {
     #[repr(C)]
     pub struct PollFd { pub fd: c_int, pub events: c_short, pub revents: c_short }
     pub const POLLIN: c_short = 1;
+    pub const O_CLOEXEC: c_int = 0o2000000;
     unsafe extern "C" {
-        pub fn pipe(fds: *mut c_int) -> c_int;
+        pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
         pub fn dup2(from: c_int, to: c_int) -> c_int;
         pub fn poll(fds: *mut PollFd, count: c_uint, timeout_ms: c_int) -> c_int;
         pub fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
@@ -133,7 +137,8 @@ fn redirect_to_logcat(tag: std::ffi::CString) -> std::io::Result<()> {
 
     fn pipe() -> std::io::Result<(File, File)> {
         let mut fds = [0; 2];
-        if unsafe { sys::pipe(fds.as_mut_ptr()) } != 0 { return Err(Error::last_os_error()); }
+        // (programs that the app starts have no use for these; 1 and 2 themselves do go along)
+        if unsafe { sys::pipe2(fds.as_mut_ptr(), sys::O_CLOEXEC) } != 0 { return Err(Error::last_os_error()); }
         Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
     }
     let (out_read, out_write) = pipe()?;
@@ -153,8 +158,9 @@ fn redirect_to_logcat(tag: std::ffi::CString) -> std::io::Result<()> {
             let wait = if streams.iter().any(|s| !s.2.is_empty()) { 500 } else { -1 };
             let ready = unsafe { sys::poll(fds.as_mut_ptr(), 2, wait) };
             if ready < 0 {
-                if Error::last_os_error().kind() == ErrorKind::Interrupted { continue; }
-                break;
+                // Ending here would close the pipes, and the next println with nobody to read it would be an error.
+                if Error::last_os_error().kind() != ErrorKind::Interrupted { std::thread::sleep(std::time::Duration::from_millis(100)); }
+                continue;
             }
             for ((file, priority, pending), fd) in streams.iter_mut().zip(&fds) {
                 let mut all = ready == 0;

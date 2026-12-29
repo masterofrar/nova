@@ -133,10 +133,25 @@ impl Rules for Posix {
 
 struct Tzif { trans: Vec<i64>, idx: Vec<u8>, types: Vec<Local>, footer: Option<Posix> }
 
+/// The zone from the first of these that has it whole.
+#[cfg(not(windows))]
+fn first_good(all: impl IntoIterator<Item = Option<Vec<u8>>>, id: &str) -> Result<Tzif, String> {
+    let mut why = format!("unknown time zone '{id}'");
+    for data in all.into_iter().flatten() {
+        match parse_tzif(&data) {
+            Some(z) => return Ok(z),
+            None => why = format!("the time zone file for '{id}' is damaged"),
+        }
+    }
+    Err(why)
+}
+
 fn parse_tzif(d: &[u8]) -> Option<Tzif> {
     if d.len() < 44 || &d[..4] != b"TZif" { return None; }
     let be32 = |p: usize| -> Option<usize> { Some(u32::from_be_bytes(d.get(p..p + 4)?.try_into().ok()?) as usize) };
-    let counts = |h: usize| -> Option<[usize; 6]> { Some([be32(h + 20)?, be32(h + 24)?, be32(h + 28)?, be32(h + 32)?, be32(h + 36)?, be32(h + 40)?]) };
+    // (none can be larger than the file)
+    let count = |p: usize| be32(p).filter(|n| *n <= d.len());
+    let counts = |h: usize| -> Option<[usize; 6]> { Some([count(h + 20)?, count(h + 24)?, count(h + 28)?, count(h + 32)?, count(h + 36)?, count(h + 40)?]) };
     let version = d[4];
     let [isut, isstd, leap, timecnt, typecnt, charcnt] = counts(0)?;
     let v1_len = timecnt * 4 + timecnt + typecnt * 6 + charcnt + leap * 8 + isstd + isut;
@@ -337,12 +352,10 @@ fn load(id: &str) -> Result<Arc<dyn Rules>, String> {
     #[cfg(not(windows))]
     {
         #[cfg(not(target_os = "android"))]
-        let data = std::fs::read(format!("{}/{}", zoneinfo_dir(), id)).ok();
+        let all = [std::fs::read(format!("{}/{}", zoneinfo_dir(), id)).ok()];
         #[cfg(target_os = "android")]
-        let data = crate::android::tzdata_entry(crate::android::tzdata(), id);
-        let data = data.ok_or_else(|| format!("unknown time zone '{}'", id))?;
-        let z = parse_tzif(&data).ok_or_else(|| format!("the time zone file for '{}' is damaged", id))?;
-        Ok(Arc::new(z))
+        let all = crate::android::tzdata().map(|file| crate::android::tzdata_entry(file(), id));
+        first_good(all, id).map(|z| Arc::new(z) as Arc<dyn Rules>)
     }
 }
 
@@ -386,9 +399,26 @@ impl NTimeZone {
         Ok(NTimeZone { id: Arc::from(id.as_str()), rules })
     }
     pub fn utc() -> NTimeZone { NTimeZone { id: Arc::from("UTC"), rules: Arc::new(Fixed(0, "UTC".into())) } }
+    /// This machine's zone, as it was when the program first asked.
+    #[cfg(not(target_os = "android"))]
     pub fn local() -> NTimeZone {
         static L: std::sync::OnceLock<NTimeZone> = std::sync::OnceLock::new();
-        L.get_or_init(|| { let id = local_id(); Self::of(s(id)).unwrap_or_else(|_| Self::utc()) }).clone()
+        L.get_or_init(|| Self::of(s(local_id())).unwrap_or_else(|_| Self::utc())).clone()
+    }
+    /// The phone's zone now: phones travel while apps run.
+    #[cfg(target_os = "android")]
+    pub fn local() -> NTimeZone {
+        static LAST: std::sync::Mutex<Option<NTimeZone>> = std::sync::Mutex::new(None);
+        Self::same_or_new(&LAST, local_id())
+    }
+    /// The zone `id`; `last` keeps it, as reading one takes a while.
+    #[cfg(any(target_os = "android", test))]
+    fn same_or_new(last: &std::sync::Mutex<Option<NTimeZone>>, id: String) -> NTimeZone {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(zone) = last.as_ref().filter(|z| *z.id == *id) { return zone.clone(); }
+        let zone = Self::of(s(id)).unwrap_or_else(|_| Self::utc());
+        *last = Some(zone.clone());
+        zone
     }
     pub fn fixed(offsetMinutes: i64) -> NTimeZone {
         let off = offsetMinutes * 60;
@@ -400,7 +430,8 @@ impl NTimeZone {
         { let mut v: Vec<Str> = icu::all().into_iter().filter(|z| z.contains('/')).map(s).collect(); v.sort(); v }
         #[cfg(target_os = "android")]
         {
-            let mut v: Vec<Str> = crate::android::tzdata_ids(crate::android::tzdata()).into_iter().filter(|z| listed(z)).map(s).collect();
+            let ids = crate::android::tzdata().map(|file| crate::android::tzdata_ids(file())).find(|ids| !ids.is_empty()).unwrap_or_default();
+            let mut v: Vec<Str> = ids.into_iter().filter(|z| listed(z)).map(s).collect();
             v.sort();
             v
         }
@@ -575,5 +606,49 @@ mod tests {
         let bgw = parse_posix("<+03>-3").unwrap();
         assert_eq!(bgw.at(0).offset, 3 * 3600);
         assert_eq!(bgw.at(0).abbr, "+03");
+    }
+
+    /// A whole TZif file with no changes: always `hours` from UTC.
+    #[cfg(not(windows))]
+    fn tzif(hours: i32) -> Vec<u8> {
+        let mut f = b"TZif1".to_vec();
+        f.extend([0; 15]);
+        for n in [0u32, 0, 0, 0, 1, 4] { f.extend(n.to_be_bytes()); }        // isut, isstd, leap, timecnt, typecnt, charcnt
+        f.extend((hours * 3600).to_be_bytes());
+        f.extend([0, 0]);
+        f.extend(b"ABC\0");
+        f
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn damaged_time_zone_files() {
+        assert_eq!(parse_tzif(&tzif(3)).unwrap().at(0).offset, 3 * 3600);
+        for n in 0..tzif(3).len() { assert!(parse_tzif(&tzif(3)[..n]).is_none(), "cut to {n}"); }
+        for at in (20..44).step_by(4) {                              // each count far larger than the file
+            for version in [b'1', b'2'] {
+                let mut bad = tzif(3);
+                bad[4] = version;
+                bad[at..at + 4].fill(0xff);
+                assert!(parse_tzif(&bad).is_none(), "count at {at}");
+            }
+        }
+        // the next file helps out
+        let mut bad = tzif(3);
+        bad[32..36].fill(0xff);
+        let first = |all: &[Option<&Vec<u8>>]| first_good(all.iter().map(|x| x.cloned()), "A/B").map(|z| z.at(0).offset / 3600);
+        assert_eq!(first(&[Some(&bad), Some(&tzif(2))]), Ok(2));
+        assert_eq!(first(&[None, Some(&tzif(2))]), Ok(2));
+        assert_eq!(first(&[Some(&tzif(1)), Some(&tzif(2))]), Ok(1));
+        assert_eq!(first(&[Some(&bad), None]), Err("the time zone file for 'A/B' is damaged".into()));
+        assert_eq!(first(&[None, None]), Err("unknown time zone 'A/B'".into()));
+    }
+
+    #[test]
+    fn the_local_zone_can_change() {
+        let last = std::sync::Mutex::new(None);
+        for id in ["UTC+3", "UTC+3", "UTC-5", "UTC+3"] { assert_eq!(&*NTimeZone::same_or_new(&last, id.into()).id, id); }
+        assert_eq!(&*NTimeZone::same_or_new(&last, "No/Where".into()).id, "UTC");
+        assert_eq!(&*NTimeZone::same_or_new(&last, "UTC-5".into()).id, "UTC-5");
     }
 }
