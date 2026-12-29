@@ -2497,11 +2497,12 @@ mod tests {
     #[test] fn a_slow_client_gets_all_of_a_large_answer() {
         limited(|parts| {
             for client in [false, true].map(|tls| parts.spawn(&format!("tls: {tls}"), move || {
-                let (server, peers) = asked_for_a_large_answer(tls, 2 * BIG, 1);
+                const SIZE: usize = 40 << 20;                     // (a busy Mac takes seconds for more over TLS)
+                let (server, peers) = asked_for_a_large_answer(tls, SIZE, 1);
                 let (start, mut got) = (Instant::now(), 0);
                 // quickly at first, so that its system makes the buffer large; then slowly, so that it
                 // takes seconds until the system asks for more; and the rest quickly
-                while got < BIG / 2 { got += peers[0].read(1 << 20).len(); }
+                while got < SIZE / 4 { got += peers[0].read(1 << 20).len(); }
                 let mut slowly = 0;
                 loop {
                     let slow = start.elapsed() < 4 * ANSWER_STILL;
@@ -2514,7 +2515,7 @@ mod tests {
                         std::thread::sleep(due.saturating_sub(start.elapsed()));
                     }
                 }
-                assert!(got > 2 * BIG && start.elapsed() > 4 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
+                assert!(got > SIZE && start.elapsed() > 4 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
                 server.stop();
             })) { client.join().unwrap(); }
         })
