@@ -45,9 +45,15 @@
   server's answer. Affected: all systems, up to 1.3.
 - The HTTP server without TLS waited for ever for clients that didn't take their answer, each on a
   thread, so 1,024 of them stopped it for everybody. It now gives up when a client has taken
-  nothing for 30 seconds. Over HTTPS the limit was 15 seconds until there was plenty of room again,
+  nothing for 30 seconds, or up to 120 when the client's system holds much that it may still have to
+  read. Over HTTPS the limit was 15 seconds until there was plenty of room again,
   which cut off clients that read a large answer slowly; the same rule holds there now. Affected:
   `HttpServer`, on all systems, up to 1.3.
+- An HTTP/2 client that gave no room for its answers held a thread for each of up to 100 requests on
+  one connection, for as long as it sent a ping now and then. Such an answer is given up after 30
+  seconds, and so is a connection on which nothing moves. Requests over HTTP/2 now have a limit of
+  1,024 at once, like the others. Affected: HTTPS servers, on all systems, 1.0 to 1.3 (HTTP/2 is on by
+  default).
 - `Http` sent the `Authorization`, `Cookie` and `Proxy-Authorization` headers of a request to
   whatever server a redirect led to, also from https:// to http://, where anyone on the way can
   read them. They now stay behind when the scheme, host or port changes (also from http:// to

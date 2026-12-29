@@ -1,6 +1,9 @@
 //! HTTP/2 (RFC 9113) for the HTTP client, with HPACK header compression (RFC 7541).
 //! Used when a server agrees to "h2" during the TLS handshake.
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const STATIC: [(&str, &str); 61] = [
     (":authority", ""),
@@ -255,7 +258,7 @@ impl Decoder {
 
 // ---------------------------------------------------------------- one request over a connection
 
-fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(9 + payload.len());
     f.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
     f.push(kind);
@@ -438,7 +441,39 @@ pub struct H2Request { pub method: String, pub path: String, pub headers: Vec<(S
 /// The application's answer.
 pub struct H2Response { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 
-struct Windows { conn: i64, streams: std::collections::HashMap<u32, i64>, initial: i64, max_frame: usize, closed: bool }
+/// How much the client lets us send, over the whole connection (`conn`) and on each stream.
+struct Windows { conn: i64, conn_opened: Instant, conn_sent: u64, streams: std::collections::HashMap<u32, i64>, initial: i64, max_frame: usize, closed: bool }
+
+/// What a server grants the clients of its HTTP/2 connections.
+#[derive(Clone)]
+pub struct Limits {
+    /// How long an answer waits for room, when the client has taken so many bytes already.
+    pub patience: fn(u64) -> Duration,
+    /// The requests that run on all of the server's connections, each on a thread, and how many may.
+    pub running: Arc<AtomicUsize>,
+    pub most: usize,
+}
+/// So many requests a client may always run on one connection, however busy the others keep the server.
+const ALWAYS: usize = 2;
+/// Our settings let a client have this many requests open at once. (It may start the next one before
+/// the thread of the last one has ended, so nobody is refused at this number.)
+const STREAMS: usize = 100;
+
+/// Counts a request for as long as it runs.
+struct Running([Arc<AtomicUsize>; 2]);
+impl Running {
+    fn start(own: &Arc<AtomicUsize>, limits: &Limits) -> Option<Running> {
+        let (mine, all) = (own.load(Ordering::SeqCst), limits.running.load(Ordering::SeqCst));
+        if mine >= 2 * STREAMS || all >= limits.most && mine >= ALWAYS { return None; }
+        for n in [own, &limits.running] { n.fetch_add(1, Ordering::SeqCst); }
+        Some(Running([own.clone(), limits.running.clone()]))
+    }
+}
+impl Drop for Running { fn drop(&mut self) { for n in &self.0 { n.fetch_sub(1, Ordering::SeqCst); } } }
+
+// error codes of RST_STREAM
+const REFUSED_STREAM: u32 = 7;        // nothing was done, so the client may ask again
+const CANCEL: u32 = 8;
 
 struct Out<W: Write> { w: std::sync::Mutex<W>, win: std::sync::Mutex<Windows>, cv: std::sync::Condvar }
 
@@ -448,8 +483,11 @@ impl<W: Write> Out<W> {
         w.write_all(f).and_then(|_| w.flush()).is_ok()
     }
 
-    /// Send a response on a stream, waiting for flow-control credit as needed.
-    fn respond(&self, id: u32, resp: H2Response, head_only: bool) {
+    fn reset(&self, id: u32, code: u32) { self.send(&frame(3, 0, id, &code.to_be_bytes())); }
+
+    /// Send a response on a stream, waiting for flow-control credit as needed. When the client gives
+    /// none for too long the stream is reset: it holds a thread and the answer.
+    fn respond(&self, id: u32, resp: H2Response, head_only: bool, patience: fn(u64) -> Duration) {
         let mut hs: Vec<(String, String)> = vec![(":status".into(), resp.status.to_string())];
         for (n, v) in resp.headers {
             let n = n.to_ascii_lowercase();
@@ -479,6 +517,7 @@ impl<W: Write> Out<W> {
         while sent < body.len() {
             // take as much credit as the connection and the stream allow
             let n = {
+                let start = Instant::now();
                 let mut win = self.win.lock().unwrap();
                 loop {
                     if win.closed || !win.streams.contains_key(&id) { return; }
@@ -488,11 +527,18 @@ impl<W: Write> Out<W> {
                         let n = (avail as usize).min(body.len() - sent);
                         win.conn -= n as i64;
                         *win.streams.get_mut(&id).unwrap() -= n as i64;
-                        break n;
+                        win.conn_sent += n as u64;
+                        break Some(n);
                     }
-                    win = self.cv.wait_timeout(win, std::time::Duration::from_secs(30)).unwrap().0;
+                    // Only room for this stream counts. But when the connection's window is what holds it
+                    // up, other streams may have been quicker to take what the client gave.
+                    let (since, taken) = if sw > 0 { (start.max(win.conn_opened), win.conn_sent) } else { (start, sent as u64) };
+                    let left = patience(taken).saturating_sub(since.elapsed());
+                    if left.is_zero() { break None; }
+                    win = self.cv.wait_timeout(win, left).unwrap().0;
                 }
             };
+            let Some(n) = n else { self.forget(id); return self.reset(id, CANCEL) };
             let last = sent + n == body.len();
             if !self.send(&frame(0, if last { 0x1 } else { 0 }, id, &body[sent..sent + n])) { return; }
             sent += n;
@@ -510,18 +556,19 @@ pub const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Serve one HTTP/2 connection (after the TLS handshake chose "h2"). Each request runs `handle` on
 /// its own thread; responses respect the client's flow control. Returns when the connection ends.
-pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize,
+pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize, limits: Limits,
                                                   handle: std::sync::Arc<dyn Fn(H2Request) -> H2Response + Send + Sync>) {
     let mut preface = [0u8; 24];
     if r.read_exact(&mut preface).is_err() || &preface != PREFACE { return; }
     let out = std::sync::Arc::new(Out {
         w: std::sync::Mutex::new(w),
-        win: std::sync::Mutex::new(Windows { conn: 65535, streams: Default::default(), initial: 65535, max_frame: 16384, closed: false }),
+        win: std::sync::Mutex::new(Windows { conn: 65535, conn_opened: Instant::now(), conn_sent: 0, streams: Default::default(), initial: 65535, max_frame: 16384, closed: false }),
         cv: std::sync::Condvar::new(),
     });
+    let own = Arc::new(AtomicUsize::new(0));                         // requests of this connection that run
     // our settings: 100 streams at once, a 1 MB window per stream; and a bigger connection window
     let mut settings = Vec::new();
-    for (id, v) in [(3u16, 100u32), (4, 1 << 20)] { settings.extend_from_slice(&id.to_be_bytes()); settings.extend_from_slice(&v.to_be_bytes()); }
+    for (id, v) in [(3u16, STREAMS as u32), (4, 1 << 20)] { settings.extend_from_slice(&id.to_be_bytes()); settings.extend_from_slice(&v.to_be_bytes()); }
     if !out.send(&frame(4, 0, 0, &settings)) { return; }
     out.send(&frame(8, 0, 0, &((1u32 << 24) - 65535).to_be_bytes()));
     let mut dec = Decoder::default();
@@ -619,7 +666,7 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize
                 if payload.len() == 4 {
                     let inc = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff) as i64;
                     let mut win = out.win.lock().unwrap();
-                    if id == 0 { win.conn += inc; } else if let Some(w) = win.streams.get_mut(&id) { *w += inc; }
+                    if id == 0 { win.conn += inc; if inc > 0 { win.conn_opened = Instant::now(); } } else if let Some(w) = win.streams.get_mut(&id) { *w += inc; }
                     drop(win);
                     out.cv.notify_all();
                 }
@@ -644,12 +691,14 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize
             if let Some(a) = authority {
                 if !req.headers.iter().any(|(n, _)| n == "host") { req.headers.push(("host".into(), a)); }
             }
-            let out2 = out.clone();
+            let Some(running) = Running::start(&own, &limits) else { out.forget(sid); out.reset(sid, REFUSED_STREAM); continue };
+            let (out2, patience) = (out.clone(), limits.patience);
             let h = handle.clone();
             let head = req.method == "HEAD";
             let _ = std::thread::Builder::new().name("nova-h2-stream".into()).spawn(move || {
+                let _running = running;
                 let resp = h(req);
-                out2.respond(sid, resp, head);
+                out2.respond(sid, resp, head, patience);
             });
         }
     }

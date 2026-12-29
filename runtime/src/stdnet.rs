@@ -351,6 +351,7 @@ struct Server {
     port: AtomicI64,
     accept: Mutex<Option<std::thread::JoinHandle<()>>>,
     active: AtomicUsize,
+    h2_running: Arc<AtomicUsize>,         // requests over HTTP/2 that run now
     max_body: AtomicUsize,
     log: AtomicBool,
     gzip: AtomicBool,
@@ -373,6 +374,10 @@ impl ReadTimeout for ArcTls { fn read_timeout(&self, d: Option<Duration>) { self
 const REQUEST_STEP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 /// How long a request may take to say what it wants: its first line and headers, or HTTP/2's greeting.
 const REQUEST_HEAD: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+
+/// How many requests over HTTP/2 a server runs at once, each on a thread; more are refused, which tells
+/// the client that it may ask again. (Connections, and requests over HTTP/1.1, have the same limit.)
+const H2_REQUESTS: usize = if cfg!(test) { 40 } else { 1024 };
 
 /// How long a server waits for a client that takes nothing of an answer. There's no limit for all of it.
 const ANSWER_STILL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
@@ -423,6 +428,19 @@ impl Answers {
         }
         Ok(())
     }
+}
+
+/// Where HTTP/2 answers go, all on one connection. It closes the connection when it gives up, which
+/// ends the reading side too.
+struct SharedAnswers { t: Arc<TlsStream>, sent: u64 }
+impl Write for SharedAnswers {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let sent = self.sent;
+        self.t.write_while_it_moves(buf, |_| answer_patience(sent), None).inspect_err(|_| self.t.close())?;
+        self.sent += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 /// A stream where each read has a time limit, `each`, and all reads between `begin` and `end` have
@@ -581,7 +599,7 @@ impl NHttpServer {
     pub fn new() -> NHttpServer {
         NHttpServer(Arc::new(Server {
             routes: Mutex::new(vec![]), running: AtomicBool::new(false), port: AtomicI64::new(0),
-            accept: Mutex::new(None), active: AtomicUsize::new(0), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
+            accept: Mutex::new(None), active: AtomicUsize::new(0), h2_running: Default::default(), max_body: AtomicUsize::new(10 << 20), log: AtomicBool::new(false),
             gzip: AtomicBool::new(false), h2: AtomicBool::new(true), h3: AtomicBool::new(false), h3_port: AtomicI64::new(0),
             h3_thread: Mutex::new(None), idle: Mutex::new(None),
         }))
@@ -696,7 +714,8 @@ impl NHttpServer {
             let resp = me.finish(me.dispatch(req), &method, &path, started, gzip_ok);
             crate::stdh2::H2Response { status: resp.0.status as u16, headers: resp.0.headers.clone(), body: resp.0.body.clone() }
         });
-        crate::stdh2::serve(greeting.chain(ArcTls(t.clone())), ArcTls(t.clone()), self.0.max_body.load(Ordering::Relaxed), handler);
+        let limits = crate::stdh2::Limits { patience: answer_patience, running: self.0.h2_running.clone(), most: H2_REQUESTS };
+        crate::stdh2::serve(greeting.chain(ArcTls(t.clone())), SharedAnswers { t: t.clone(), sent: 0 }, self.0.max_body.load(Ordering::Relaxed), limits, handler);
         t.close();
     }
     pub fn port(&self) -> i64 { self.0.port.load(Ordering::Relaxed) }
@@ -2498,6 +2517,155 @@ mod tests {
                 assert!(got > 2 * BIG && start.elapsed() > 4 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
                 server.stop();
             })) { client.join().unwrap(); }
+        })
+    }
+
+    // ------------------------------------------------ HTTP/2 clients that give little room for answers
+
+    /// An HTTP/2 client of a server with /big (`size` bytes) and /small, made of single frames. It
+    /// reads and counts what comes on a thread of its own, if it `reads`.
+    struct H2Client { conn: NTlsConnection, seen: Arc<Mutex<H2Seen>> }
+    #[derive(Default)]
+    struct H2Seen { data: std::collections::HashMap<u32, usize>, whole: Vec<u32>, reset: Vec<(u32, u32)>, ended: bool }
+    fn number(b: &[u8]) -> u32 { u32::from_be_bytes(b[..4].try_into().unwrap()) }
+    fn h2_server(size: usize) -> (NHttpServer, i64) {
+        let server = NHttpServer::new();
+        server.get(s("/big"), NFn(Arc::new(move |_| NHttpResponse::text(s("x".repeat(size)), 200))));
+        server.get(s("/small"), NFn(Arc::new(|_| NHttpResponse::text(s("hello"), 200))));
+        let port = server.startTls(0, certificate(), s("127.0.0.1")).ok().unwrap();
+        (server, port)
+    }
+    impl H2Client {
+        /// `each`: the window of each new stream. With `gives`, it opens the windows again as it reads.
+        fn new(port: i64, each: u32, reads: bool, gives: bool) -> H2Client {
+            let options = NTlsOptions(ClientOptions { alpn: vec!["h2".into()], ..unchecked().0 });
+            let conn = NTlsConnection::connect(s("127.0.0.1"), port, Some(options), None).ok().unwrap();
+            let seen = Arc::new(Mutex::new(H2Seen::default()));
+            let c = H2Client { conn, seen };
+            c.send(crate::stdh2::PREFACE);
+            c.frame(4, 0, 0, &[&4u16.to_be_bytes()[..], &each.to_be_bytes()].concat());
+            if reads {
+                let (conn, seen) = (c.conn.clone(), c.seen.clone());
+                std::thread::spawn(move || {
+                    let mut from = ArcTls(conn.0.st.clone());
+                    while let Ok((kind, flags, id, data)) = crate::stdh2::read_frame(&mut from, 1 << 24) {
+                        {
+                            let mut seen = seen.lock().unwrap();
+                            if kind == 0 { *seen.data.entry(id).or_default() += data.len(); }
+                            if kind == 3 { seen.reset.push((id, number(&data))); }
+                            if (kind == 0 || kind == 1) && flags & 1 != 0 { seen.whole.push(id); }
+                        }
+                        if kind == 0 && gives && !data.is_empty() {
+                            for id in [0, id] { let _ = conn.writeBytes(&crate::stdh2::frame(8, 0, id, &(data.len() as u32).to_be_bytes())); }
+                        }
+                    }
+                    seen.lock().unwrap().ended = true;
+                });
+            }
+            c
+        }
+        fn send(&self, b: &[u8]) { let _ = self.conn.writeBytes(&b.to_vec()); }
+        fn frame(&self, kind: u8, flags: u8, id: u32, data: &[u8]) { self.send(&crate::stdh2::frame(kind, flags, id, data)); }
+        fn get(&self, id: u32, path: &str) {
+            let headers = [(":method", "GET"), (":scheme", "https"), (":authority", "x"), (":path", path)].map(|(a, b)| (a.to_string(), b.to_string()));
+            self.frame(1, 5, id, &crate::stdh2::encode_headers(&headers));
+        }
+        fn room(&self, id: u32, n: u32) { self.frame(8, 0, id, &n.to_be_bytes()); }
+        fn seen(&self) -> std::sync::MutexGuard<'_, H2Seen> { self.seen.lock().unwrap() }
+        /// Waits until this holds, with a ping now and then. -> how long that took
+        fn until(&self, mut what: impl FnMut(&H2Seen) -> bool) -> Duration {
+            let start = Instant::now();
+            for i in 1.. {
+                if what(&self.seen()) { break; }
+                std::thread::sleep(SECOND / 20);
+                if i % 5 == 0 { self.frame(6, 0, 0, &[0; 8]); }
+            }
+            start.elapsed()
+        }
+    }
+
+    #[test] fn http2_streams_without_room_are_reset() {
+        limited(|_| {
+            let (server, port) = h2_server(100_000);
+            let c = H2Client::new(port, 0, true, false);
+            c.room(0, 1 << 20);
+            for i in 0..20 { c.get(2 * i + 1, "/big"); }
+            // one of them goes on, in small steps, and longer than the others may stand still
+            let mut steps = 0;
+            let took = c.until(|seen| { steps += 1; if steps % 10 == 0 { c.room(1, 5000); } seen.reset.len() >= 19 });
+            assert!(took > ANSWER_STILL - SECOND && took < 3 * ANSWER_STILL, "{took:?}");
+            c.room(1, 100_000);
+            c.until(|seen| seen.whole.contains(&1));
+            let mut reset = c.seen().reset.clone();
+            reset.sort();
+            assert_eq!(reset, (1..20).map(|i| (2 * i + 1, 8)).collect::<Vec<_>>());
+            assert_eq!(c.seen().data[&1], 100_000);
+            let start = Instant::now();
+            while server.0.h2_running.load(Ordering::SeqCst) > 0 { std::thread::sleep(SECOND / 50); }
+            assert!(start.elapsed() < SECOND);
+            // and the connection still works
+            c.get(41, "/small");
+            c.room(41, 100);
+            c.until(|seen| seen.whole.contains(&41));
+            server.stop();
+        })
+    }
+
+    /// The room for all streams together is small and opened slowly: whoever gets none of it now waits.
+    #[test] fn http2_streams_wait_their_turn_for_the_connection() {
+        limited(|_| {
+            let (server, port) = h2_server(100_000);
+            let c = H2Client::new(port, 1 << 20, true, false);
+            for i in 0..5 { c.get(2 * i + 1, "/big"); }
+            let start = Instant::now();
+            while { let seen = c.seen(); seen.whole.len() + seen.reset.len() } < 5 { std::thread::sleep(SECOND); c.room(0, 60_000); }
+            assert!(start.elapsed() > 2 * ANSWER_STILL, "{:?}", start.elapsed());
+            assert_eq!(c.seen().reset, []);
+            assert!(c.seen().data.values().all(|n| *n == 100_000));
+            server.stop();
+        })
+    }
+
+    #[test] fn http2_gives_a_browser_all_its_large_answers() {
+        limited(|_| {
+            let (server, port) = h2_server(5_000_000);
+            let c = H2Client::new(port, 65535, true, true);
+            for i in 0..12 { c.get(2 * i + 1, "/big"); }
+            c.until(|seen| seen.whole.len() + seen.reset.len() >= 12);
+            assert_eq!(c.seen().reset, []);
+            assert!(c.seen().data.values().copied().eq([5_000_000; 12]));
+            server.stop();
+        })
+    }
+
+    /// There's room by HTTP/2's count, but the client takes nothing from the connection.
+    #[test] fn an_http2_connection_that_stands_still_ends() {
+        limited(|_| {
+            let (server, port) = h2_server(BIG / 4);
+            let c = H2Client::new(port, 1 << 30, false, false);
+            c.room(0, 1 << 30);
+            for i in 0..5 { c.get(2 * i + 1, "/big"); }
+            while server.activeConnections() < 1 { std::thread::sleep(SECOND / 50); }
+            let start = Instant::now();
+            while server.activeConnections() > 0 { c.frame(6, 0, 0, &[0; 8]); std::thread::sleep(SECOND / 5); }
+            assert!(start.elapsed() < 5 * ANSWER_STILL, "{:?}", start.elapsed());
+            while server.0.h2_running.load(Ordering::SeqCst) > 0 { std::thread::sleep(SECOND / 50); }
+            server.stop();
+        })
+    }
+
+    #[test] fn http2_requests_at_once_are_limited() {
+        limited(|_| {
+            let (server, port) = h2_server(1000);
+            let c = H2Client::new(port, 0, true, false);
+            for i in 0..60 { c.get(2 * i + 1, "/big"); }
+            c.until(|seen| seen.reset.len() >= 20);
+            let refused = c.seen().reset.clone();
+            assert!(refused.iter().all(|r| r.1 == 7) && refused.len() == 20, "{refused:?}");
+            // others get their answers all the same
+            let other = H2Client::new(port, 1 << 20, true, true);
+            for i in 0..5 { other.get(2 * i + 1, "/small"); other.until(|seen| seen.whole.len() > i as usize); }
+            server.stop();
         })
     }
 

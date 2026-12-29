@@ -756,7 +756,8 @@ fun work(): Result<Int, String> {
 ```
 
 A subclass's `deinit` runs before its base class's. `defer` blocks run in reverse order,
-before the block's objects are destroyed; a panic skips `defer` but still runs `deinit`.
+before the block's objects are destroyed. An error that stops the block (a panic) runs both, except
+for `defer` blocks that use the object itself (`this` or its properties): they run on normal ways out.
 
 ### Sharing
 
@@ -2030,11 +2031,17 @@ Standard library limits:
   test). HTTPS connections keep their thread while open.
 - A server gives a client 10 seconds for the TLS handshake (over QUIC too), and 30 seconds for the
   first line and the headers of a request. It ends an answer when the client has taken nothing of
-  it for 30 seconds; as long as something moves, an answer may take any time. `TlsListener.accept()` runs up to 200 handshakes side by
-  side, so a slow client doesn't hold up the others, and gives connections in the order in which
-  the handshakes end. A client whose handshake fails is a connection that has ended already: reading gives
-  nothing and writing gives the reason. Clients have the time they are given (`timeout`,
-  `Http.setTimeout`, `connectTimeout=`) for the whole handshake.
+  it for 30 seconds (up to 120 when its system holds much that it may still have to read); as long as
+  something moves, an answer may take any time. Over HTTP/2 the same limit holds for each answer that
+  the client gives no room for, and for the whole connection when nothing moves on it. A server runs
+  up to 1,024 HTTP/2 requests at once and asks clients to try more of them again later, but each
+  connection may always run two.
+- `TlsListener.accept()` runs up to 200 handshakes side by side, so a slow client doesn't hold up the
+  others, and gives connections in the order in which the handshakes end. More than 200 clients that
+  say nothing can hold up a good one for about ten seconds. A client whose handshake fails is a connection
+  that has ended already: reading gives nothing and writing gives the reason.
+- TLS clients have the time they are given (`timeout`, `Http.setTimeout`, `connectTimeout=`) for the
+  whole handshake.
 - On macOS, TLS clients use Nova's own TLS 1.3 client, with the system checking certificates
   (and Apple's TLS for servers that only speak TLS 1.2); TLS servers need OpenSSL 3 from Homebrew.
 - Public keys: RSA (2048 to 8192 bits) and the P-256, P-384 and P-521 curves. Password-protected

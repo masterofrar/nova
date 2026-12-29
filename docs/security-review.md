@@ -140,7 +140,8 @@ that ended a server written with `accept()!!`. This affected every system, up to
 Handshakes now run on sockets that don't block, with one point in time at which all waiting ends:
 the timeout of the client, or 10 seconds on a server. The same holds for a client's QUIC handshake
 with Nova's HTTP/3 server, for HTTP/2's greeting, and for the first line and headers of a request
-(30 seconds). `accept()` runs up to 200 handshakes side by side; a client whose handshake fails is
+(30 seconds). `accept()` runs up to 200 handshakes side by side, so more than 200 silent clients can
+hold up a good one for about ten seconds; a client whose handshake fails is
 a connection that has ended already. What the limits don't do: a client that keeps opening new
 connections still takes up to 1,024 threads of an HTTPS server, each for up to 10 seconds, and a
 client may send a request's body as slowly as it likes, as long as something comes every 15 seconds.
@@ -154,10 +155,22 @@ system holds (Windows tells only the first). There is no limit for the whole ans
 clients get theirs; a hostile one that takes a little every few seconds keeps its thread. A client
 that reads slowly out of a large, full buffer can look for a while as if it took nothing, because
 its system asks for more only when a good part of the buffer is free. So the 30 seconds become up to
-120 for a client whose system has taken much already: one second more for each 40 KB. Nobody who reads
-40 KB a second or more is cut off. In measurements Linux clients with buffers of 32 MB, the largest
-tried, need about 20 KB a second, and macOS clients less than 10. HTTPS connections had a limit of 15 seconds that slow readers ran
-into, and follow the same rule now. HTTP/2 connections have 120 seconds.
+120 for a client whose system has taken much already: one second more for each 40 KB. In
+measurements that is enough for a client on Linux with a buffer of 32 MB, the largest tried, from about
+20 KB a second on, and on macOS at 10 KB a second, the slowest tried. HTTPS connections had a limit of 15 seconds that slow readers ran
+into, and follow the same rule now.
+
+**An HTTP/2 client could hold many threads with one connection.** In HTTP/2 the client says how much of
+each answer it has room for. A server thread that had an answer and no room waited without end, for as
+long as the connection lived, and a ping every two minutes kept it alive. One connection could hold a
+thread for each of 100 requests, and nothing kept a client to these 100. The threads weren't counted in the
+server's limit of 1,024 either. This affected HTTPS servers on every system up to 1.3, as HTTP/2 is on by
+default. An answer that gets no room for 30 seconds (up to 120, by the rule above) is now given up, and
+its stream reset; neither pings nor the progress of other answers count. A connection on which nothing
+moves ends in the same time. A server runs at most 1,024 requests over HTTP/2 at once. When it is full,
+each connection may still run two, so that a few hostile clients can't shut out the others; the rest are
+refused in the way that tells a client to ask again. What stays: a client that opens its room by a few
+bytes now and then keeps its threads, as a slow reader does.
 
 **Redirects took credentials to other servers.** The HTTP client sent all headers of a request again
 wherever a redirect led: `Authorization` and `Cookie` went to other hosts and ports, and from
