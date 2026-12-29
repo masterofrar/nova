@@ -280,7 +280,7 @@ objects are freed at once. This was found before Android support was released.
   zip file from sqlite.org over checked HTTPS. Its SHA3-256 fingerprint, the one that sqlite.org
   publishes, is written into the compiler and compared before anything is written to the disk. A
   file put there by hand is compared in the same way, and only one file is read from the zip, by
-  its name. The compiled library is kept with a fingerprint of its own, which notices damage. It
+  its name. The compiled library is kept with a fingerprint of its own, which notices damage. The
   download ends after five minutes or 20 MB, and follows no redirect without encryption. It
   doesn't protect against someone who can write to your cache folder, and who could change your
   other files too. SQLite is fixed at 3.54.0 and extensions can't be loaded; security fixes in
