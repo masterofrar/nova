@@ -817,6 +817,17 @@ pub mod openssl {
     #[cfg(not(target_os = "linux"))]
     const RTLD_LOCAL: c_int = 0x4;
 
+    /// Tells OpenSSL to leave its memory alone when the program ends: a thread that is in the middle of
+    /// a handshake then would crash. Only its first call of all counts, so this comes before any other.
+    /// Libraries from before this option (1.1.1b) ignore it, and one without the function is left as it is.
+    unsafe fn stay_at_exit(crypto: P) {
+        const NO_ATEXIT: u64 = 0x0008_0000;
+        let f = unsafe { dlsym(crypto, c"OPENSSL_init_crypto".as_ptr()) };
+        if f.is_null() { return; }
+        let init = unsafe { std::mem::transmute::<P, unsafe extern "C" fn(u64, P) -> c_int>(f) };
+        unsafe { init(NO_ATEXIT, std::ptr::null_mut()) };
+    }
+
     pub fn api() -> Result<&'static Api, String> {
         static A: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
         A.get_or_init(|| {
@@ -833,6 +844,7 @@ pub mod openssl {
                 let n = CString::new(*ssl).unwrap();
                 let h = unsafe { dlopen(n.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
                 if h.is_null() || hc.is_null() { continue; }
+                unsafe { stay_at_exit(hc) };
                 return unsafe { Api::load(&[h, hc]) };
             }
             Err(if cfg!(target_os = "linux") {

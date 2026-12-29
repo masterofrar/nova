@@ -98,6 +98,8 @@
 - An error in a `deinit` that runs because of another error no longer aborts the program: the
   first error is the one that is reported.
 
+- A program that uses TLS on Linux, or serves it on macOS, could end with a crash when another thread
+  was in the middle of a TLS handshake, as in an HTTPS server that clients still connect to.
 - An error in a `defer` block that runs because of another error no longer replaces it, as with
   `deinit`.
 - `nova check` takes a library: a file with `@export` functions needs no `fun main()`.

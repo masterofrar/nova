@@ -321,6 +321,16 @@ def main():
         else:
             failed.append("sqlserver/tls")
             print("  FAIL  sqlserver/tls\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # a TLS server that ends in the middle of its clients' handshakes
+    if not TARGET and (flt == "" or flt in "tls/exit"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tls_exit.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1200)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    tls/exit ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("tls/exit")
+            print("  FAIL  tls/exit\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # Android: finding the NDK, cargo's settings, and running through adb (with stand-ins for both)
     if not TARGET and (flt == "" or flt in "android/targets"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "android_targets.py")], capture_output=True, text=True,
