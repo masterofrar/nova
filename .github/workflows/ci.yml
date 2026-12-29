@@ -83,5 +83,5 @@ jobs:
               for x in t { println!("{}", x.join().unwrap()); }
           }
           END
-          rustc -O probe.rs
+          rustc --edition 2021 -O probe.rs
           ./probe 240
