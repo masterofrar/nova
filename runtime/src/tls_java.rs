@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use crate::jni::{self, Env, Global, Obj, Value};
-use crate::stdtls::{ClientOptions, Engine, Io, ServerCert, Shaking, pem_blocks};
+use crate::stdtls::{ClientOptions, Engine, Io, ServerCert, Shaking, TrustKey, pem_blocks};
 
 const RECORD: usize = 5 + 16384 + 2048;           // the longest TLS record there may be
 const TEXT: usize = 16384;                        // and the most data one may carry
@@ -32,16 +32,12 @@ struct Trust { context: Global, manager: Global }
 /// connections that share it can resume each other's sessions. The system's certificates are read
 /// once when there are extra ones; without them Android itself follows changes.
 fn trust(e: &Env, opts: &ClientOptions) -> Result<Arc<Trust>, String> {
-    type Kept = (Vec<String>, bool, Arc<Trust>);
-    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-    let mut roots = opts.roots_pem.clone();             // an app may call Http.trust with the same one again and again
-    roots.sort();
-    roots.dedup();
-    let kept = |k: &Kept| k.0 == roots && k.1 == opts.only_these_roots;
-    if let Some(k) = KEPT.lock().unwrap().iter().find(|k| kept(k)) { return Ok(k.2.clone()); }
+    static KEPT: Mutex<Vec<(TrustKey, Arc<Trust>)>> = Mutex::new(Vec::new());
+    let key = opts.trust_key().whatever_the_name();
+    if let Some(k) = KEPT.lock().unwrap().iter().find(|k| k.0 == key) { return Ok(k.1.clone()); }
 
     let new = e.scope(|| {
-        let store = if roots.is_empty() && !opts.only_these_roots { Obj::NULL } else { key_store(e, &roots, opts.only_these_roots)? };
+        let store = if key.roots.is_empty() && !key.only_these_roots { Obj::NULL } else { key_store(e, &key.roots, key.only_these_roots)? };
         let managers = trust_managers(e, store)?;
         let context = e.call_static_object(c"javax/net/ssl/SSLContext", c"getInstance", c"(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;",
                                            &[text(e, "TLS")])?;
@@ -50,9 +46,9 @@ fn trust(e: &Env, opts: &ClientOptions) -> Result<Arc<Trust>, String> {
         Ok(Arc::new(Trust { context: e.keep(context)?, manager: e.keep(e.array_item(managers, 0)?)? }))
     })?;
     let mut all = KEPT.lock().unwrap();
-    if !all.iter().any(kept) {
+    if !all.iter().any(|k| k.0 == key) {
         if all.len() == 8 { all.remove(0); }
-        all.push((roots, opts.only_these_roots, new.clone()));
+        all.push((key, new.clone()));
     }
     Ok(new)
 }

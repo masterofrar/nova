@@ -98,6 +98,14 @@
 - An error in a `deinit` that runs because of another error no longer aborts the program: the
   first error is the one that is reported.
 
+- An error in a `defer` block that runs because of another error no longer replaces it, as with
+  `deinit`.
+- `nova check` takes a library: a file with `@export` functions needs no `fun main()`.
+  `--lib` checks what a library needs, and `--target android` checks for Android.
+- `Http` takes addresses with an IPv6 host and no port (`http://[::1]/`), and names such hosts in the
+  `Host` header with their brackets.
+- `NOVA_BUILD_DIR` can be a relative path when a build for Android uses SQLite.
+
 **Standard library**
 
 - `Db.connect(url)` opens PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and ODBC databases

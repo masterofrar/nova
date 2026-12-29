@@ -92,7 +92,7 @@ Inside the Nova folder you can also run the compiler directly:
 ./nova build examples/shapes.nv --release -o shapes
 ./shapes                              # a standalone native program
 ./nova build examples/shapes.nv --small -o shapes   # optimized for size instead of speed
-./nova check myprogram.nv             # report errors without building
+./nova check myprogram.nv             # report errors without building (also for a library of @export functions)
 ./nova test tests/unit/shop_test.nv   # run a file's @Test functions
 ./nova run examples/http_server.nv    # a JSON web API that tests itself
 python3 tests/run_tests.py            # run the compiler's own test suite
@@ -1406,7 +1406,7 @@ Good to know:
   calls itself without end, until the stack is full; no memory left; and `Os.exit`.
 - `println` and `Log` write to Logcat, under the tag `Nova`.
 - `Os.homeDir()` is the app's own folder for files, and `Fs.tempDir()` its cache folder. The time
-  zone is the phone's.
+  zone is the phone's, also after it changed while the app runs.
 - **Give each library its own `--package`.** Two libraries with the same one don't compile in one
   app.
 - Default values of an `@export fun`'s parameters don't reach Kotlin: pass every argument.
@@ -1422,6 +1422,15 @@ Good to know:
   Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
   settings. For them the system's certificates are read once each time the app starts, so a later
   change in the phone's settings counts from the next start.
+- **`Http.trust(pem)` is for every request of the library**, not only for the server that needs it:
+  from then on none of the library's `Http` requests follows the app's network security settings,
+  so one private CA turns off the certificate pins for all hosts. To keep them, use `trust()` on
+  the `TlsOptions` of a single `TlsConnection` or `WebSocket`, or put the CA in the app's network
+  security settings.
+- `http://` addresses work whatever the app says about unencrypted traffic
+  (`usesCleartextTraffic`, `cleartextTrafficPermitted`): Android leaves that to each library, and
+  Nova doesn't ask. Only write `https://` where it matters; Nova never follows a redirect from
+  https:// to http://.
 - 64-bit libraries are ready for phones with 16 KB memory pages, which Google Play asks for.
   `nova build` checks each one.
 

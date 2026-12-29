@@ -292,6 +292,20 @@ jobs:
           python ../../nova build shop.nv --lib --target android --package com.example.shop
           Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
           python ../../tools/exe_arch.py shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
+          $ndk = (Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk" | Sort-Object { [version]$_.Name } | Select-Object -Last 1).FullName
+          New-Item -ItemType Junction -Path "$env:RUNNER_TEMP\my ndk" -Target $ndk | Out-Null
+      - name: The same with spaces in the paths of the NDK and of Nova's build folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-ChildItem env:ANDROID* | Remove-Item
+          $env:ANDROID_NDK_HOME = "$env:RUNNER_TEMP\my ndk"
+          $env:NOVA_BUILD_DIR = "$env:RUNNER_TEMP\my build"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\my app" | Out-Null
+          cd "$env:RUNNER_TEMP\my app"
+          python "$env:GITHUB_WORKSPACE\nova" build "$env:GITHUB_WORKSPACE\examples\android\shop.nv" --lib --target android-arm64
+          python "$env:GITHUB_WORKSPACE\tools\exe_arch.py" shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
 
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:

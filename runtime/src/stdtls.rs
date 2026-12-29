@@ -67,9 +67,15 @@ pub struct ClientOptions {
 
 /// Everything in the options that decides which servers are accepted. A connection or a session
 /// that is kept for later is only for connections with an equal key: it was checked by these
-/// rules and no others. (A new option that changes what is trusted belongs here too.)
+/// rules and no others.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct TrustKey { roots: Vec<String>, only_these_roots: bool, insecure: bool, server_name: Option<String> }
+pub struct TrustKey { pub roots: Vec<String>, pub only_these_roots: bool, pub insecure: bool, pub server_name: Option<String> }
+
+impl TrustKey {
+    /// For keeping what only has to do with the certificates, where each connection checks the name itself.
+    #[cfg_attr(not(any(target_os = "android", feature = "jvm")), allow(dead_code))]
+    pub fn whatever_the_name(self) -> TrustKey { TrustKey { server_name: None, ..self } }
+}
 
 /// A name to check a certificate against. The systems read some that aren't one in their own way:
 /// for OpenSSL an empty name means no check, and one that starts with a dot any host below it.
@@ -89,10 +95,12 @@ impl ClientOptions {
         checkable(name).map(|_| name)
     }
     pub fn trust_key(&self) -> TrustKey {
-        let mut roots = self.roots_pem.clone();           // `Http.trust` may be called with the same one again
+        // (all fields by name, so that nobody adds one without thinking of this)
+        let ClientOptions { roots_pem, only_these_roots, insecure, server_name, alpn: _, system_tls: _, max_tls12: _ } = self;
+        let mut roots = roots_pem.clone();                // `Http.trust` may be called with the same one again
         roots.sort();
         roots.dedup();
-        TrustKey { roots, only_these_roots: self.only_these_roots, insecure: self.insecure, server_name: self.server_name.clone() }
+        TrustKey { roots, only_these_roots: *only_these_roots, insecure: *insecure, server_name: server_name.clone() }
     }
 }
 
