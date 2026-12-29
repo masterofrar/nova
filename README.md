@@ -2020,7 +2020,8 @@ Standard library limits:
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
   test). HTTPS connections keep their thread while open.
 - A server gives a client 10 seconds for the TLS handshake (over QUIC too), and 30 seconds for the
-  first line and the headers of a request. `TlsListener.accept()` runs up to 200 handshakes side by
+  first line and the headers of a request. It ends an answer when the client has taken nothing of
+  it for 30 seconds; as long as something moves, an answer may take any time. `TlsListener.accept()` runs up to 200 handshakes side by
   side, so a slow client doesn't hold up the others, and gives connections in the order in which
   the handshakes end. A client whose handshake fails is a connection that has ended already: reading gives
   nothing and writing gives the reason. Clients have the time they are given (`timeout`,

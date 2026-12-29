@@ -43,6 +43,11 @@
   timeout given to a client, and 10 seconds on a server, over QUIC too. A request's first line and
   headers have 30 seconds together, and `WebSocket.connect` keeps to `Http.setTimeout` for the
   server's answer. Affected: all systems, up to 1.3.
+- The HTTP server without TLS waited for ever for clients that didn't take their answer, each on a
+  thread, so 1,024 of them stopped it for everybody. It now gives up when a client has taken
+  nothing for 30 seconds. Over HTTPS the limit was 15 seconds until there was plenty of room again,
+  which cut off clients that read a large answer slowly; the same rule holds there now. Affected:
+  `HttpServer`, on all systems, up to 1.3.
 - `Http` sent the `Authorization`, `Cookie` and `Proxy-Authorization` headers of a request to
   whatever server a redirect led to, also from https:// to http://, where anyone on the way can
   read them. They now stay behind when the scheme, host or port changes (also from http:// to

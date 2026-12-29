@@ -368,10 +368,53 @@ trait ReadTimeout { fn read_timeout(&self, d: Option<Duration>); }
 impl ReadTimeout for TcpStream { fn read_timeout(&self, d: Option<Duration>) { let _ = self.set_read_timeout(d); } }
 impl ReadTimeout for ArcTls { fn read_timeout(&self, d: Option<Duration>) { self.0.set_timeout(d) } }
 
-/// How long a server waits for the next part of a request, or for a client to take more of an answer.
+/// How long a server waits for the next part of a request.
 const REQUEST_STEP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 /// How long a request may take to say what it wants: its first line and headers, or HTTP/2's greeting.
 const REQUEST_HEAD: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+
+/// How long a server waits for a client to take more of an answer. There's no limit for all of it.
+const ANSWER_STILL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
+/// Where a server writes its answers, on one connection.
+enum Answers { Plain(TcpStream), Tls(Arc<TlsStream>) }
+impl Write for Answers {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Answers::Tls(t) => t.write_while_it_moves(buf, ANSWER_STILL, None)?,
+            Answers::Plain(st) => {
+                st.set_nonblocking(true)?;                          // (nobody reads from it meanwhile)
+                let r = Self::plain(st, buf);
+                st.set_nonblocking(false)?;
+                r?
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+impl Answers {
+    fn plain(st: &mut TcpStream, buf: &[u8]) -> std::io::Result<()> {
+        use crate::conc::reactor;
+        use std::io::ErrorKind;
+        let raw = crate::stdtls::raw_of(st);
+        let (mut moving, mut done) = (crate::stdtls::Moving::new(raw), 0);
+        while done < buf.len() {
+            let end = if cfg!(windows) { buf.len().min(done + (1 << 16)) } else { buf.len() };     // (it would take all of it into memory)
+            match st.write(&buf[done..end]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if moving.still_for(done as u64) >= ANSWER_STILL { return Err(ErrorKind::TimedOut.into()); }
+                    reactor::wait_ready(raw, reactor::WRITE, Some(crate::stdtls::LOOK), &Default::default());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A stream where each read has a time limit, `each`, and all reads between `begin` and `end` have
 /// one together: whoever sends a byte now and then can't stay in that part for ever.
@@ -694,7 +737,7 @@ impl NHttpServer {
                 let Ok(w) = st.try_clone() else { return };
                 let Ok(c) = st.try_clone() else { return };
                 let upgrade: Upgrade = Box::new(move || TlsStream::plain(c).ok().map(Arc::new));
-                if let Some(reader) = self.serve_stream(st, w, remote, upgrade, true) {
+                if let Some(reader) = self.serve_stream(st, Answers::Plain(w), remote, upgrade, true) {
                     let st = reader.into_inner().r;
                     let _ = st.set_read_timeout(None);
                     self.park(st);           // false (too many idle): it is dropped, which closes it
@@ -706,7 +749,7 @@ impl NHttpServer {
                 if t.alpn().as_deref() == Some("h2") { return self.serve_h2(t, remote); }
                 let (t2, taken) = (t.clone(), Arc::new(AtomicBool::new(false)));
                 let upgrade: Upgrade = { let taken = taken.clone(); Box::new(move || { taken.store(true, Ordering::Relaxed); t2.set_timeout(None); Some(t2) }) };
-                self.serve_stream(ArcTls(t.clone()), ArcTls(t.clone()), remote, upgrade, false);
+                self.serve_stream(ArcTls(t.clone()), Answers::Tls(t.clone()), remote, upgrade, false);
                 // a WebSocket closes it itself, maybe on another thread, after its last frame
                 if !taken.load(Ordering::Relaxed) { t.close(); }
             }
@@ -716,9 +759,7 @@ impl NHttpServer {
     /// Serve requests until the connection closes. With `quiet` (plain TCP), a keep-alive
     /// connection that stays quiet for IDLE_AFTER between requests is handed back (Some) to be
     /// parked rather than holding this thread.
-    fn serve_stream<R: Read + ReadTimeout + Send + 'static, W: Write + Send + 'static>(&self, r: R, mut w: W, remote: String,
-                                                                          upgrade: Upgrade,
-                                                                          quiet: bool) -> Option<BufReader<Timely<R>>> {
+    fn serve_stream<R: Read + ReadTimeout + Send + 'static>(&self, r: R, mut w: Answers, remote: String, upgrade: Upgrade, quiet: bool) -> Option<BufReader<Timely<R>>> {
         let mut r = BufReader::new(Timely::new(r, REQUEST_STEP));
         let mut upgrade_hook = Some(upgrade);
         let mut first = true;
@@ -749,7 +790,7 @@ impl NHttpServer {
             match r.read_line(&mut line) { Ok(0) | Err(_) => return None, Ok(_) => {} }
             let line = line.trim_end_matches(['\r', '\n']).to_string();
             if line.is_empty() { continue; }
-            let fail = |w: &mut W, code: i64, msg: &str| {
+            let fail = |w: &mut Answers, code: i64, msg: &str| {
                 let _ = NHttpResponse::text(s(format!("{}: {}", reason(code), msg)), code).write_to(w, false, false);
             };
             let mut it = line.split_whitespace();
@@ -2391,6 +2432,52 @@ mod tests {
             let (pongs, _) = frames(&writer.join().unwrap());
             assert_eq!(pongs.iter().filter(|(kind, _)| *kind == 10).count(), 20_000);
         });
+    }
+
+    /// A server with one large answer, and `n` connections that have asked for it.
+    fn asked_for_a_large_answer(tls: bool, n: usize) -> (NHttpServer, Vec<Peer>) {
+        let server = NHttpServer::new();
+        server.get(s("/"), NFn(Arc::new(|_| NHttpResponse::bytes(&vec![b'x'; BIG], s("text/plain"), 200))));
+        let port = if tls { server.startTls(0, certificate(), s("127.0.0.1")) } else { server.start(0, s("127.0.0.1")) }.ok().unwrap();
+        let peers = (0..n).map(|_| {
+            let c = if tls { Peer::Tls(NTlsConnection::connect(s("127.0.0.1"), port, Some(unchecked()), None).ok().unwrap()) }
+                else { Peer::Plain(NTcpConnection::connect(s("127.0.0.1"), port, None).ok().unwrap()) };
+            c.write("GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+            c
+        }).collect();
+        (server, peers)
+    }
+
+    #[test] fn a_server_leaves_clients_that_dont_take_their_answer() {
+        limited(|_| for tls in [false, true] {
+            let (server, peers) = asked_for_a_large_answer(tls, 5);
+            while server.activeConnections() < 5 { std::thread::sleep(SECOND / 50); }
+            let took = until_free(&server);
+            assert!(took > SECOND && took < 10 * SECOND, "tls: {tls}, {took:?}");
+            drop(peers);
+            server.stop();
+        })
+    }
+
+    /// One that takes a little at a time gets all of it, though that takes longer than the limit for
+    /// one that takes nothing.
+    #[test] fn a_slow_client_gets_all_of_a_large_answer() {
+        limited(|parts| {
+            for client in [false, true].map(|tls| parts.spawn(&format!("tls: {tls}"), move || {
+                let (server, peers) = asked_for_a_large_answer(tls, 1);
+                let (start, mut got) = (Instant::now(), 0);
+                loop {
+                    // about 400 KB/s: the system has room for more only after longer than the limit
+                    let slow = start.elapsed() < 3 * ANSWER_STILL;
+                    let n = peers[0].read(if slow { 16384 } else { 1 << 24 }).len();
+                    if n == 0 { break; }
+                    got += n;
+                    if slow { std::thread::sleep(SECOND / 25); }
+                }
+                assert!(got > BIG && start.elapsed() > 3 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
+                server.stop();
+            })) { client.join().unwrap(); }
+        })
     }
 
     #[test] fn where_redirects_lead() {

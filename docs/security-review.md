@@ -145,6 +145,17 @@ a connection that has ended already. What the limits don't do: a client that kee
 connections still takes up to 1,024 threads of an HTTPS server, each for up to 10 seconds, and a
 client may send a request's body as slowly as it likes, as long as something comes every 15 seconds.
 
+**The plain HTTP server waited for ever for clients that don't read.** Writing an answer had no time
+limit without TLS. A client that asked for something larger than the system's buffers and never read
+it held a thread for good, and 1,024 such connections stopped the server for everybody. This
+affected `HttpServer` on every system, up to 1.3. The server now gives up when nothing has moved
+for 30 seconds: neither has the system taken more of the answer, nor the client more of what the
+system holds (Windows tells only the first). There is no limit for the whole answer, so slow
+clients get theirs; a hostile one that takes a little every few seconds keeps its thread. A client
+that is connected but takes less than about 17 KB a second out of a receive buffer of several megabytes
+can look as if it took nothing. HTTPS connections had a limit of 15 seconds that slow readers ran
+into, and follow the same rule now. HTTP/2 connections have 120 seconds.
+
 **Redirects took credentials to other servers.** The HTTP client sent all headers of a request again
 wherever a redirect led: `Authorization` and `Cookie` went to other hosts and ports, and from
 https:// to http:// without encryption. Whoever runs a server that a program sends a token to, or

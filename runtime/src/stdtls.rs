@@ -86,6 +86,25 @@ pub enum ServerCert {
     Pkcs12 { data: Vec<u8>, password: String },
 }
 
+/// Notices whether what is written to a socket moves: the system takes more of it, or the other side
+/// takes some of what the system holds. A socket has room again only when much of that has gone,
+/// which can take a slow reader long.
+pub(crate) struct Moving { raw: Raw, last: Option<((u64, i32), Instant)> }
+/// How often to look.
+pub(crate) const LOOK: Duration = Duration::from_millis(100);
+impl Moving {
+    pub(crate) fn new(raw: Raw) -> Moving { Moving { raw, last: None } }
+    /// For how long nothing has moved, `written` bytes having been taken by the system. (The first
+    /// call starts the clock.)
+    pub(crate) fn still_for(&mut self, written: u64) -> Duration {
+        let (now, seen) = (Instant::now(), (written, reactor::unsent(self.raw)));
+        match self.last {
+            Some((last, since)) if last == seen => now - since,
+            _ => { self.last = Some((seen, now)); Duration::ZERO }
+        }
+    }
+}
+
 /// Whose turn it is to write on a connection (another one says who reads). A write is many engine steps with waits between
 /// them, and the bytes of two writes mustn't mix, so one goes on at a time, from start to end.
 /// Writers stand in one line, threads and async code alike, and are served as they came.
@@ -414,16 +433,18 @@ impl TlsStream {
     /// Writes something last, before `close`, behind the writes that are under way. It gives up when
     /// nothing has moved for a second, as the other side may have stopped reading, and after ten in all.
     /// A cancelled task says goodbye too.
-    pub fn write_last(&self, buf: &[u8]) -> std::io::Result<()> { crate::conc::uncancelled(|| self.write_to_end(buf)) }
-    fn write_to_end(&self, mut buf: &[u8]) -> std::io::Result<()> {
-        const LOOK: Duration = Duration::from_millis(100);
-        let moved = || (self.written.load(Ordering::Relaxed), reactor::unsent(self.raw));
+    pub fn write_last(&self, buf: &[u8]) -> std::io::Result<()> {
+        crate::conc::uncancelled(|| self.write_while_it_moves(buf, Duration::from_secs(1), Some(Duration::from_secs(10))))
+    }
+
+    /// Writes all of `buf`, however long that takes (or as long as `all` says), and gives up when the
+    /// other side has taken nothing for the time `still`.
+    pub fn write_while_it_moves(&self, mut buf: &[u8], still: Duration, all: Option<Duration>) -> std::io::Result<()> {
         let start = Instant::now();
-        let mut last = (moved(), start);
+        let mut moving = Moving::new(self.raw);
         let mut left = || {
-            let (now, m) = (Instant::now(), moved());
-            if m != last.0 { last = (m, now); }
-            (last.1 + Duration::from_secs(1)).min(start + Duration::from_secs(10)).saturating_duration_since(now)
+            let left = still.saturating_sub(moving.still_for(self.written.load(Ordering::Relaxed)));
+            all.map_or(left, |all| left.min(all.saturating_sub(start.elapsed())))
         };
         let mut turn = self.turns.take_while(LOOK, || Some(left()))?;
         while !buf.is_empty() {
