@@ -374,15 +374,22 @@ const REQUEST_STEP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15
 /// How long a request may take to say what it wants: its first line and headers, or HTTP/2's greeting.
 const REQUEST_HEAD: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
-/// How long a server waits for a client to take more of an answer. There's no limit for all of it.
+/// How long a server waits for a client that takes nothing of an answer. There's no limit for all of it.
 const ANSWER_STILL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+/// A client that reads this many bytes a second isn't cut off, whatever its system does.
+const SLOW_CLIENT: u64 = if cfg!(test) { 400_000 } else { 40_000 };
+
+/// The same for a client whose system has taken so many bytes already. They may still be waiting there
+/// to be read, and a system with a large buffer asks for more only when a good part of it is free again
+/// (2 MB and more have been seen). Until then a client that reads slowly looks like one that doesn't.
+fn answer_patience(taken: u64) -> Duration { ANSWER_STILL + (Duration::from_secs(1) * (taken / SLOW_CLIENT).min(1000) as u32).min(3 * ANSWER_STILL) }
 
 /// Where a server writes its answers, on one connection.
 enum Answers { Plain(TcpStream), Tls(Arc<TlsStream>) }
 impl Write for Answers {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Answers::Tls(t) => t.write_while_it_moves(buf, ANSWER_STILL, None)?,
+            Answers::Tls(t) => t.write_while_it_moves(buf, answer_patience, None)?,
             Answers::Plain(st) => {
                 st.set_nonblocking(true)?;                          // (nobody reads from it meanwhile)
                 let r = Self::plain(st, buf);
@@ -399,7 +406,7 @@ impl Answers {
         use crate::conc::reactor;
         use std::io::ErrorKind;
         let raw = crate::stdtls::raw_of(st);
-        let (mut moving, mut done) = (crate::stdtls::Moving::new(raw), 0);
+        let (mut moving, mut done) = (crate::stdtls::Moving::new(raw, 0), 0);
         while done < buf.len() {
             let end = if cfg!(windows) { buf.len().min(done + (1 << 16)) } else { buf.len() };     // (it would take all of it into memory)
             match st.write(&buf[done..end]) {
@@ -407,7 +414,8 @@ impl Answers {
                 Ok(n) => done += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if moving.still_for(done as u64) >= ANSWER_STILL { return Err(ErrorKind::TimedOut.into()); }
+                    let still = moving.still_for(done as u64);
+                    if still >= answer_patience(moving.taken()) { return Err(ErrorKind::TimedOut.into()); }
                     reactor::wait_ready(raw, reactor::WRITE, Some(crate::stdtls::LOOK), &Default::default());
                 }
                 Err(e) => return Err(e),
@@ -2438,10 +2446,10 @@ mod tests {
         });
     }
 
-    /// A server with one large answer, and `n` connections that have asked for it.
-    fn asked_for_a_large_answer(tls: bool, n: usize) -> (NHttpServer, Vec<Peer>) {
+    /// A server with an answer of `size` bytes, and `n` connections that have asked for it.
+    fn asked_for_a_large_answer(tls: bool, size: usize, n: usize) -> (NHttpServer, Vec<Peer>) {
         let server = NHttpServer::new();
-        server.get(s("/"), NFn(Arc::new(|_| NHttpResponse::bytes(&vec![b'x'; BIG], s("text/plain"), 200))));
+        server.get(s("/"), NFn(Arc::new(move |_| NHttpResponse::text(s("x".repeat(size)), 200))));
         let port = if tls { server.startTls(0, certificate(), s("127.0.0.1")) } else { server.start(0, s("127.0.0.1")) }.ok().unwrap();
         let peers = (0..n).map(|_| {
             let c = if tls { Peer::Tls(NTlsConnection::connect(s("127.0.0.1"), port, Some(unchecked()), None).ok().unwrap()) }
@@ -2453,32 +2461,41 @@ mod tests {
     }
 
     #[test] fn a_server_leaves_clients_that_dont_take_their_answer() {
-        limited(|_| for tls in [false, true] {
-            let (server, peers) = asked_for_a_large_answer(tls, 5);
+        limited(|parts| for server in [false, true].map(|tls| parts.spawn(&format!("tls: {tls}"), move || {
+            let (server, peers) = asked_for_a_large_answer(tls, BIG / 4, 5);
             while server.activeConnections() < 5 { std::thread::sleep(SECOND / 50); }
             let took = until_free(&server);
-            assert!(took > SECOND && took < 10 * SECOND, "tls: {tls}, {took:?}");
+            assert!(took > SECOND && took < 5 * ANSWER_STILL, "tls: {tls}, {took:?}");
             drop(peers);
             server.stop();
-        })
+        })) { server.join().unwrap(); });
+        assert_eq!([0, SLOW_CLIENT, 1 << 40].map(answer_patience), [ANSWER_STILL, ANSWER_STILL + SECOND, 4 * ANSWER_STILL]);
     }
 
-    /// One that takes a little at a time gets all of it, though that takes longer than the limit for
-    /// one that takes nothing.
+    /// One that takes a little at a time gets all of it, though for longer than `ANSWER_STILL` nothing may
+    /// seem to move: a system with a large buffer that is full (macOS, or Linux with a large tcp_rmem) says
+    /// only now and then that there's room again.
     #[test] fn a_slow_client_gets_all_of_a_large_answer() {
         limited(|parts| {
             for client in [false, true].map(|tls| parts.spawn(&format!("tls: {tls}"), move || {
-                let (server, peers) = asked_for_a_large_answer(tls, 1);
+                let (server, peers) = asked_for_a_large_answer(tls, 2 * BIG, 1);
                 let (start, mut got) = (Instant::now(), 0);
+                // quickly at first, so that its system makes the buffer large; then slowly, so that it
+                // takes seconds until the system asks for more; and the rest quickly
+                while got < BIG / 2 { got += peers[0].read(1 << 20).len(); }
+                let mut slowly = 0;
                 loop {
-                    // about 400 KB/s: the system has room for more only after longer than the limit
-                    let slow = start.elapsed() < 3 * ANSWER_STILL;
+                    let slow = start.elapsed() < 4 * ANSWER_STILL;
                     let n = peers[0].read(if slow { 16384 } else { 1 << 24 }).len();
                     if n == 0 { break; }
                     got += n;
-                    if slow { std::thread::sleep(SECOND / 25); }
+                    if slow {
+                        slowly += n as u64;
+                        let due = Duration::from_micros(slowly * 1_000_000 / SLOW_CLIENT);
+                        std::thread::sleep(due.saturating_sub(start.elapsed()));
+                    }
                 }
-                assert!(got > BIG && start.elapsed() > 3 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
+                assert!(got > 2 * BIG && start.elapsed() > 4 * ANSWER_STILL, "tls: {tls}: {got} bytes in {:?}", start.elapsed());
                 server.stop();
             })) { client.join().unwrap(); }
         })

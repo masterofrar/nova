@@ -152,8 +152,11 @@ affected `HttpServer` on every system, up to 1.3. The server now gives up when n
 for 30 seconds: neither has the system taken more of the answer, nor the client more of what the
 system holds (Windows tells only the first). There is no limit for the whole answer, so slow
 clients get theirs; a hostile one that takes a little every few seconds keeps its thread. A client
-that is connected but takes less than about 17 KB a second out of a receive buffer of several megabytes
-can look as if it took nothing. HTTPS connections had a limit of 15 seconds that slow readers ran
+that reads slowly out of a large, full buffer can look for a while as if it took nothing, because
+its system asks for more only when a good part of the buffer is free. So the 30 seconds become up to
+120 for a client whose system has taken much already: one second more for each 40 KB. Nobody who reads
+40 KB a second or more is cut off. In measurements Linux clients with buffers of 32 MB, the largest
+tried, need about 20 KB a second, and macOS clients less than 10. HTTPS connections had a limit of 15 seconds that slow readers ran
 into, and follow the same rule now. HTTP/2 connections have 120 seconds.
 
 **Redirects took credentials to other servers.** The HTTP client sent all headers of a request again

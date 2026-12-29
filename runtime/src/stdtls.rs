@@ -112,13 +112,13 @@ pub enum ServerCert {
 }
 
 /// Notices whether what is written to a socket moves: the system takes more of it, or the other side
-/// takes some of what the system holds. A socket has room again only when much of that has gone,
-/// which can take a slow reader long.
-pub(crate) struct Moving { raw: Raw, last: Option<((u64, i32), Instant)> }
+/// takes some of what the system holds.
+pub(crate) struct Moving { raw: Raw, first: u64, last: Option<((u64, i32), Instant)> }
 /// How often to look.
 pub(crate) const LOOK: Duration = Duration::from_millis(100);
 impl Moving {
-    pub(crate) fn new(raw: Raw) -> Moving { Moving { raw, last: None } }
+    /// `written`: how much the system had taken before.
+    pub(crate) fn new(raw: Raw, written: u64) -> Moving { Moving { raw, first: written, last: None } }
     /// For how long nothing has moved, `written` bytes having been taken by the system. (The first
     /// call starts the clock.)
     pub(crate) fn still_for(&mut self, written: u64) -> Duration {
@@ -127,6 +127,10 @@ impl Moving {
             Some((last, since)) if last == seen => now - since,
             _ => { self.last = Some((seen, now)); Duration::ZERO }
         }
+    }
+    /// How much the other side's system had taken when something last moved.
+    pub(crate) fn taken(&self) -> u64 {
+        self.last.map_or(0, |((written, unsent), _)| (written - self.first).saturating_sub(unsent.max(0) as u64))
     }
 }
 
@@ -460,16 +464,18 @@ impl TlsStream {
     /// nothing has moved for a second, as the other side may have stopped reading, and after ten in all.
     /// A cancelled task says goodbye too.
     pub fn write_last(&self, buf: &[u8]) -> std::io::Result<()> {
-        crate::conc::uncancelled(|| self.write_while_it_moves(buf, Duration::from_secs(1), Some(Duration::from_secs(10))))
+        crate::conc::uncancelled(|| self.write_while_it_moves(buf, |_| Duration::from_secs(1), Some(Duration::from_secs(10))))
     }
 
     /// Writes all of `buf`, however long that takes (or as long as `all` says), and gives up when the
-    /// other side has taken nothing for the time `still`.
-    pub fn write_while_it_moves(&self, mut buf: &[u8], still: Duration, all: Option<Duration>) -> std::io::Result<()> {
+    /// other side has taken nothing for the time that `patience` gives, knowing how much it had taken.
+    pub fn write_while_it_moves(&self, mut buf: &[u8], patience: impl Fn(u64) -> Duration, all: Option<Duration>) -> std::io::Result<()> {
         let start = Instant::now();
-        let mut moving = Moving::new(self.raw);
+        let written = || self.written.load(Ordering::Relaxed);
+        let mut moving = Moving::new(self.raw, written());
         let mut left = || {
-            let left = still.saturating_sub(moving.still_for(self.written.load(Ordering::Relaxed)));
+            let still = moving.still_for(written());
+            let left = patience(moving.taken()).saturating_sub(still);
             all.map_or(left, |all| left.min(all.saturating_sub(start.elapsed())))
         };
         let mut turn = self.turns.take_while(LOOK, || Some(left()))?;
