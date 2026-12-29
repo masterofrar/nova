@@ -1,4 +1,5 @@
-//! std.net and std.http: TCP, UDP, DNS lookups, and an HTTP/1.1 client and server (plain HTTP; TLS comes later).
+//! std.net and std.http: TCP, UDP, DNS lookups, TLS connections, WebSockets, and the HTTP client and
+//! server (HTTP/1.1 here, HTTP/2 in stdh2.rs, HTTP/3 in stdh3.rs).
 use crate::{NDuration, NFn, NJson, NMap, Show, Str};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};

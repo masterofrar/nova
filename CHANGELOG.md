@@ -87,6 +87,9 @@
 - An async task that never has to wait, say on a channel that always has something in it, now lets
   other tasks have its thread from time to time.
 - On Windows, `setTimeout` on a TCP connection now counts for reads.
+- An HTTP/3 request over a kept connection that is dead (a restarted server, a phone in another
+  network) no longer waits out the whole timeout: after 3 seconds without any sign from the server
+  GET, HEAD and OPTIONS requests go out again on a new connection, and others fail.
 - After a redirect, `Http` no longer sends a `Content-Type` for a body that it no longer sends, a
   HEAD request stays one after a 303, and `//host/path` leads to that host.
 - A blocking read on a TCP connection after an async one no longer loses what had arrived already.

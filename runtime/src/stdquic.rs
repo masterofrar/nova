@@ -1048,6 +1048,8 @@ impl Conn {
 
     pub fn is_closed(&self) -> bool { self.state == State::Closed }
     pub fn is_open(&self) -> bool { self.state == State::Open }
+    /// When something last came from the other side that nobody else could have sent.
+    pub fn last_heard(&self) -> Instant { self.last_rx }
 
     // ------------------------------------------------------------ receiving
 
@@ -1178,7 +1180,7 @@ impl Conn {
                 None => return Ok(end),
             }
         } else {
-            match keys.open(pn, &header, body) { Some(p) => p, None => { if std::env::var("QDEBUG").is_ok() { eprintln!("{} drop {:?} pn {}", self.server, level, pn); } return Ok(end) } }
+            match keys.open(pn, &header, body) { Some(p) => p, None => return Ok(end) }
         };
         if self.state == State::Closing {
             if says_closed(&plain).unwrap_or(false) { self.state = State::Closed; }
@@ -1198,7 +1200,6 @@ impl Conn {
             if s.rx_pns.0.len() > 64 { s.rx_pns.0.remove(0); }
             s.largest_rx = Some(s.largest_rx.map_or(pn, |l| l.max(pn)));
         }
-        if std::env::var("QDEBUG").is_ok() { eprintln!("{} got {:?} pn {} {} bytes first frame {:?}", self.server, level, pn, plain.len(), plain.first()); }
         self.in_early = early_pkt;
         let r = self.frames(level, &plain);
         self.in_early = false;
