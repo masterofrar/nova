@@ -2014,6 +2014,12 @@ Standard library limits:
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
   test). HTTPS connections keep their thread while open.
+- A server gives a client 10 seconds for the TLS handshake (over QUIC too), and 30 seconds for the
+  first line and the headers of a request. `TlsListener.accept()` runs up to 200 handshakes side by
+  side, so a slow client doesn't hold up the others, and gives connections in the order in which
+  the handshakes end. A client whose handshake fails is a connection that has ended already: reading gives
+  nothing and writing gives the reason. Clients have the time they are given (`timeout`,
+  `Http.setTimeout`, `connectTimeout=`) for the whole handshake.
 - On macOS, TLS clients use Nova's own TLS 1.3 client, with the system checking certificates
   (and Apple's TLS for servers that only speak TLS 1.2); TLS servers need OpenSSL 3 from Homebrew.
 - Public keys: RSA (2048 to 8192 bits) and the P-256, P-384 and P-521 curves. Password-protected

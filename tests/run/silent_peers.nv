@@ -1,0 +1,50 @@
+// Clients give up by themselves, in the time they were given, on servers that never finish the TLS
+// handshake or a WebSocket's: servers that say nothing, and servers that send a byte now and then.
+
+import std.db
+import std.net
+
+/// A server that takes connections, says `first`, and then nothing, or one byte every 100 ms.
+fun server(first: String, drips: Bool): Int {
+    val l = TcpListener.bind("127.0.0.1", 0)!!
+    spawn {
+        while (true) {
+            val c = l.accept()!!
+            spawn {
+                val _ = c.read(1000)
+                var open = c.write(first).isOk()
+                while (open) {
+                    sleep(100.ms)
+                    if (drips) { open = c.write("\u0000").isOk() }
+                }
+            }
+        }
+    }
+    return l.localPort
+}
+
+/// Does it give up with an error in about the second that it has?
+fun <T> givesUp(what: String, f: () -> Result<T, String>) {
+    val start = Instant.now()
+    val r = f()
+    val took = start.elapsed()
+    println("$what: ${r.isErr()} ${took < 4.sec}")
+}
+
+fun main() {
+    Http.setTimeout(1.sec)
+    for (drips in listOf(false, true)) {
+        println(if (drips) { "a byte now and then" } else { "nothing" })
+        val tls = server("\u0016\u0003\u0003\u0040\u0000", drips)
+        givesUp("TlsConnection") { TlsConnection.connect("127.0.0.1", tls, null, 1.sec) }
+        givesUp("unchecked") { TlsConnection.connect("127.0.0.1", tls, TlsOptions.create().acceptInvalidCertificates(), 1.sec) }
+        givesUp("https") { Http.get("https://127.0.0.1:$tls/") }
+        givesUp("wss") { WebSocket.connect("wss://127.0.0.1:$tls/") }
+        val web = server("HTTP/1.1 101 Switching Protocols\r\nX: ", drips)
+        givesUp("ws") { WebSocket.connect("ws://127.0.0.1:$web/") }
+        val pg = server("S", drips)
+        givesUp("postgres") { Db.connect("postgres://u:p@127.0.0.1:$pg/d?sslmode=require&connectTimeout=1") }
+        val redis = server("\u0016\u0003\u0003\u0040\u0000", drips)
+        givesUp("redis") { Redis.connect("rediss://127.0.0.1:$redis?connectTimeout=1") }
+    }
+}

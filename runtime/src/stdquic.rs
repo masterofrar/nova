@@ -937,6 +937,7 @@ pub struct Conn {
     peer: Params, ours: Params, max_send_data: u64, sent_data: u64, max_recv_data: u64, recv_data: u64, read_data: u64, send_md: bool,
     cwnd: usize, in_flight: usize, ssthresh: usize, recovery_start: Option<Instant>,
     rtt: Duration, srtt: Duration, rttvar: Duration, min_rtt: Duration, has_rtt: bool, pto_count: u32,
+    handshake_until: Option<Instant>,        // a server's patience with a client, whatever it sends
     last_rx: Instant, closing_until: Option<Instant>, close_frame: Option<Vec<u8>>, close_sent: bool, rx_closing: u32, pub error: Option<String>,
     rx_bytes: usize, tx_bytes: usize, validated: bool, pub new_streams: VecDeque<u64>, key_phase: bool, next_rx: Option<PKeys>,
     pub alpn: Option<String>, path_response: Option<Vec<u8>>, rr: u64,
@@ -957,7 +958,7 @@ impl Conn {
             max_recv_data: ours.max_data, ours, peer: Params::default(), max_send_data: 0, sent_data: 0, recv_data: 0, read_data: 0, send_md: false,
             cwnd: 10 * MAX_DATAGRAM, in_flight: 0, ssthresh: usize::MAX, recovery_start: None,
             rtt: Duration::from_millis(333), srtt: Duration::from_millis(333), rttvar: Duration::from_millis(166),
-            min_rtt: Duration::MAX, has_rtt: false, pto_count: 0, last_rx: now(), closing_until: None, close_frame: None,
+            min_rtt: Duration::MAX, has_rtt: false, pto_count: 0, handshake_until: server.then(|| now() + crate::stdtls::SERVER_HANDSHAKE), last_rx: now(), closing_until: None, close_frame: None,
             close_sent: false, rx_closing: 0, error: None, rx_bytes: 0, tx_bytes: 0, validated: !server, new_streams: VecDeque::new(),
             key_phase: false, next_rx: None, alpn: None, path_response: None, rr: 0,
             our_cids: vec![], cids_to_route: vec![], cids_issued: false, path_challenge: None, path_wait: None, newest: false,
@@ -1664,6 +1665,7 @@ impl Conn {
         }
         let idle = Duration::from_millis(if self.peer.idle_ms > 0 { self.peer.idle_ms.min(self.ours.idle_ms) } else { self.ours.idle_ms });
         let mut t = self.last_rx + idle;
+        if let Some(until) = self.handshake_until.filter(|_| self.state == State::Handshake) { t = t.min(until); }
         for s in &self.spaces {
             if let Some(lt) = s.loss_time { t = t.min(lt); }
         }
@@ -1696,7 +1698,8 @@ impl Conn {
             _ => {}
         }
         let idle = Duration::from_millis(if self.peer.idle_ms > 0 { self.peer.idle_ms.min(self.ours.idle_ms) } else { self.ours.idle_ms });
-        if t >= self.last_rx + idle {
+        let late = self.state == State::Handshake && self.handshake_until.is_some_and(|until| t >= until);
+        if late || t >= self.last_rx + idle {
             if self.error.is_none() { self.error = Some("the QUIC connection timed out (no answer from the peer)".into()); }
             self.state = State::Closed;
             return;
@@ -2268,6 +2271,24 @@ mod tests {
         c.close(0x100, "", true);
         pump(c, s, |_| false, |c, s| c.is_closed() || (c.state == State::Closing && s.is_closed()));
         assert!(s.error.is_none(), "{:?}", s.error);
+    }
+
+    /// A client that goes on sending, but never the end of the handshake, isn't kept for long.
+    #[test]
+    fn a_server_waits_for_the_handshake_and_no_longer() {
+        let (mut c, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
+        let start = Instant::now();
+        while !s.is_closed() {
+            assert!(start.elapsed() < Duration::from_secs(8), "still {:?}", s.state);
+            std::thread::sleep(Duration::from_millis(100));
+            c.pto_count = 0;                                      // the same again, and again
+            c.last_rx = Instant::now();
+            c.on_timeout();
+            while let Some(d) = c.poll_send() { s.recv(&d); }
+            if s.timeout().is_some_and(|t| t <= Instant::now()) { s.on_timeout(); }
+            while s.poll_send().is_some() {}
+        }
+        assert!(start.elapsed() > Duration::from_secs(3));
     }
 
     // ------------------------------------------------ a server's handshake messages in the wrong order

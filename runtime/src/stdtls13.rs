@@ -4,7 +4,7 @@
 //! checked by the system (SecTrust). A server that only speaks TLS 1.2 gets SecureTransport instead.
 
 use crate::stdcrypto::{chacha_open, chacha_seal, gcm_open, gcm_seal, random_bytes, Aes, Digest, Hmac, Sha256, Sha384};
-use crate::stdtls::{ClientOptions, Engine, Io};
+use crate::stdtls::{ClientOptions, Engine, Io, Shaking};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 
@@ -245,7 +245,7 @@ pub(crate) const BEFORE_NEW_KEYS: &str = "the server sent TLS handshake data bef
 
 // ---------------------------------------------------------------- the handshake
 
-struct Conn<'a> { sock: &'a TcpStream, buf: Vec<u8> }
+struct Conn<'a> { sock: &'a Shaking<'a>, buf: Vec<u8> }
 
 impl<'a> Conn<'a> {
     /// The next record: (type, header, body).
@@ -261,17 +261,10 @@ impl<'a> Conn<'a> {
                     return Ok((header[0], header, body));
                 }
             }
-            let mut tmp = [0u8; 16384];
-            match (&*self.sock).read(&mut tmp) {
-                Ok(0) => return Err("the connection closed during the TLS handshake".into()),
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err("the TLS handshake timed out".into()),
-                Err(e) => return Err(format!("the TLS handshake failed: {}", e)),
-            }
+            self.sock.read_more(&mut self.buf)?;
         }
     }
-    fn send(&self, data: &[u8]) -> Result<(), String> { (&*self.sock).write_all(data).map_err(|e| format!("the TLS handshake failed: {}", e)) }
+    fn send(&self, data: &[u8]) -> Result<(), String> { self.sock.send_all(data) }
 }
 
 pub(crate) enum Share { X25519([u8; 32]), P256(crate::stdpk::EcPriv) }
@@ -394,8 +387,15 @@ pub(crate) fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u
     if ok { Ok(()) } else { Err("the server's TLS signature is wrong".into()) }
 }
 
-/// Run a TLS 1.3 client handshake on a connected (blocking, with timeouts) socket.
+#[cfg(any(test, target_os = "android", feature = "jvm"))]
 pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifier) -> Result<Box<dyn Engine>, String> {
+    client_on(&Shaking::of(sock)?, host, opts, verify)
+}
+#[cfg(not(any(test, target_os = "android", feature = "jvm")))]
+pub use client_on as client;
+
+/// Run a TLS 1.3 client handshake on a connected socket.
+pub fn client_on(sock: &Shaking, host: &str, opts: &ClientOptions, verify: Verifier) -> Result<Box<dyn Engine>, String> {
     let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());
     let mut c = Conn { sock, buf: Vec::new() };
     let session_id = random_bytes(32);
@@ -528,7 +528,7 @@ pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifi
         if !opts.alpn.contains(a) { return Err("the server chose an ALPN protocol Nova didn't offer".into()); }
     }
     Ok(Box::new(Tls13 {
-        sock: sock.try_clone().map_err(|e| e.to_string())?, rbuf: c.buf, plain: Vec::new(), hs: Vec::new(),
+        sock: sock.sock.try_clone().map_err(|e| e.to_string())?, rbuf: c.buf, plain: Vec::new(), hs: Vec::new(),
         rk: Keys::new(suite, &s_ap), wk: Keys::new(suite, &c_ap), out: Vec::new(), accepted: None, alpn, closed: false,
     }))
 }
@@ -769,7 +769,6 @@ mod tests {
     fn connect(flight: &str, opts: &ClientOptions, verify: Verifier, change: fn(&mut Vec<u8>)) -> Result<(), String> {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let (mut s, _) = l.accept().unwrap();
         let flight = flight.to_string();
         let server = std::thread::spawn(move || {
@@ -786,7 +785,7 @@ mod tests {
             let _ = s.write_all(&out);
             let _ = s.read(&mut [0u8; 1000]);                    // until the client is done with it
         });
-        let r = client(&sock, "localhost", opts, verify).map(|_| ());
+        let r = client_on(&Shaking::new(&sock, std::time::Duration::from_secs(5)).unwrap(), "localhost", opts, verify).map(|_| ());
         drop(sock);
         server.join().unwrap();
         r

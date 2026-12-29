@@ -127,6 +127,24 @@ and write on the connection, blocking and async, and waits for none of them. A W
 close frame first, behind sends that are under way, but gives up when nothing has moved for a
 second, and after ten seconds in all.
 
+**A silent peer could hold up a TLS handshake for ever.** On Linux the socket's timeout arrived as
+OpenSSL's "wants to read", and the loop went on. A server that accepted a connection and said
+nothing held up every kind of TLS client (`TlsConnection`, `Http`, `wss://`, databases), whatever
+timeout it had. On Linux and macOS servers each silent client held a thread for good: 1,024 of them
+stopped an HTTPS server for everybody. macOS clients had the same loop with servers that speak only
+TLS 1.2. On Windows and in Nova's own TLS 1.3 client the timeout counted for each read, so a byte
+now and then was enough. Android's engine was right already. Everywhere, `TlsListener.accept()` did
+the handshake itself, so one slow client held up all others, and a failed handshake was an error
+that ended a server written with `accept()!!`. This affected every system, up to 1.3.
+
+Handshakes now run on sockets that don't block, with one point in time at which all waiting ends:
+the timeout of the client, or 10 seconds on a server. The same holds for a client's QUIC handshake
+with Nova's HTTP/3 server, for HTTP/2's greeting, and for the first line and headers of a request
+(30 seconds). `accept()` runs up to 200 handshakes side by side; a client whose handshake fails is
+a connection that has ended already. What the limits don't do: a client that keeps opening new
+connections still takes up to 1,024 threads of an HTTPS server, each for up to 10 seconds, and a
+client may send a request's body as slowly as it likes, as long as something comes every 15 seconds.
+
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server
 chooses the length before anyone trusts it. Chains are now limited to 16 certificates and the
@@ -175,7 +193,7 @@ objects are freed at once. This was found before Android support was released.
   and QPACK.
 - **Randomness** comes only from the operating system: getrandom on Linux, getentropy on
   macOS and ProcessPrng on Windows. Failures stop the program rather than return weak bytes.
-- **Network limits:** HTTP headers are limited to 64 KB and 100 lines, bodies to the server's
+- **Network limits:** HTTP headers are limited to 64 KB, 100 lines and 30 seconds, bodies to the server's
   limit, WebSocket messages to their limit (fragments included), and HTTP/2 frames to the
   negotiated size. Decompression always has an output limit (a 50 MB bomb stops at 1 MB in the
   tests).

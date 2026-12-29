@@ -1,9 +1,11 @@
 //! std.net and std.http: TCP, UDP, DNS lookups, and an HTTP/1.1 client and server (plain HTTP; TLS comes later).
 use crate::{NDuration, NFn, NJson, NMap, Show, Str};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn s(x: impl Into<String>) -> Str { Str::from(x.into()) }
 fn e2s(e: std::io::Error) -> Str { s(e.to_string()) }
@@ -361,10 +363,41 @@ struct Server {
 /// Hands a server's connection over to a WebSocket.
 type Upgrade = Box<dyn FnOnce() -> Option<Arc<TlsStream>> + Send>;
 
-/// Setting a read timeout on the stream a server connection reads from.
-trait ReadTimeout { fn read_timeout(&self, d: Option<std::time::Duration>); }
-impl ReadTimeout for TcpStream { fn read_timeout(&self, d: Option<std::time::Duration>) { let _ = self.set_read_timeout(d); } }
-impl ReadTimeout for ArcTls { fn read_timeout(&self, _: Option<std::time::Duration>) {} }
+/// Setting a read timeout on the stream a connection's requests come from.
+trait ReadTimeout { fn read_timeout(&self, d: Option<Duration>); }
+impl ReadTimeout for TcpStream { fn read_timeout(&self, d: Option<Duration>) { let _ = self.set_read_timeout(d); } }
+impl ReadTimeout for ArcTls { fn read_timeout(&self, d: Option<Duration>) { self.0.set_timeout(d) } }
+
+/// How long a server waits for the next part of a request, or for a client to take more of an answer.
+const REQUEST_STEP: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+/// How long a request may take to say what it wants: its first line and headers, or HTTP/2's greeting.
+const REQUEST_HEAD: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+
+/// A stream where each read has a time limit, `each`, and all reads between `begin` and `end` have
+/// one together: whoever sends a byte now and then can't stay in that part for ever.
+struct Timely<R> { r: R, each: Duration, until: Option<Instant>, shortened: bool }
+impl<R: ReadTimeout> Timely<R> {
+    fn new(r: R, each: Duration) -> Timely<R> {
+        r.read_timeout(Some(each));
+        Timely { r, each, until: None, shortened: false }
+    }
+    /// The part with a limit starts, unless it has already.
+    fn begin(&mut self, all: Duration) { self.until.get_or_insert_with(|| Instant::now() + all); }
+    fn end(&mut self) {
+        self.until = None;
+        if std::mem::take(&mut self.shortened) { self.r.read_timeout(Some(self.each)); }
+    }
+}
+impl<R: Read + ReadTimeout> Read for Timely<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+            if left < self.each { self.r.read_timeout(Some(left)); self.shortened = true; }
+        }
+        self.r.read(buf)
+    }
+}
 
 // ---------------------------------------------------------------- idle connections
 //
@@ -594,7 +627,12 @@ impl NHttpServer {
     }
 
     fn serve_h2(&self, t: Arc<TlsStream>, remote: String) {
-        t.set_timeout(Some(std::time::Duration::from_secs(120)));
+        // it has to say something first; after that an open connection may be quiet for a while
+        let mut greeting = [0; crate::stdh2::PREFACE.len()];
+        let mut first = Timely::new(ArcTls(t.clone()), REQUEST_STEP);
+        first.begin(REQUEST_HEAD);
+        if first.read_exact(&mut greeting).is_err() { return t.close(); }
+        t.set_timeout(Some(Duration::from_secs(120)));
         let me = self.clone();
         let handler: Arc<dyn Fn(crate::stdh2::H2Request) -> crate::stdh2::H2Response + Send + Sync> = Arc::new(move |r| {
             let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
@@ -606,7 +644,7 @@ impl NHttpServer {
             let resp = me.finish(me.dispatch(req), &method, &path, started, gzip_ok);
             crate::stdh2::H2Response { status: resp.0.status as u16, headers: resp.0.headers.clone(), body: resp.0.body.clone() }
         });
-        crate::stdh2::serve(ArcTls(t.clone()), ArcTls(t.clone()), self.0.max_body.load(Ordering::Relaxed), handler);
+        crate::stdh2::serve(greeting.chain(ArcTls(t.clone())), ArcTls(t.clone()), self.0.max_body.load(Ordering::Relaxed), handler);
         t.close();
     }
     pub fn port(&self) -> i64 { self.0.port.load(Ordering::Relaxed) }
@@ -653,24 +691,22 @@ impl NHttpServer {
         let _ = st.set_nodelay(true);
         match tls {
             None => {
-                let _ = st.set_read_timeout(Some(std::time::Duration::from_secs(15)));
                 let Ok(w) = st.try_clone() else { return };
                 let Ok(c) = st.try_clone() else { return };
                 let upgrade: Upgrade = Box::new(move || TlsStream::plain(c).ok().map(Arc::new));
-                if let Some(reader) = self.serve_stream(BufReader::new(st), w, remote, upgrade, true) {
-                    let st = reader.into_inner();
+                if let Some(reader) = self.serve_stream(st, w, remote, upgrade, true) {
+                    let st = reader.into_inner().r;
                     let _ = st.set_read_timeout(None);
                     self.park(st);           // false (too many idle): it is dropped, which closes it
                 }
             }
             Some(ctx) => {
-                let Ok(t) = TlsStream::accept(st, &ctx, std::time::Duration::from_secs(15)) else { return };
-                t.set_timeout(Some(std::time::Duration::from_secs(15)));
+                let Ok(t) = TlsStream::accept(st, &ctx, crate::stdtls::SERVER_HANDSHAKE) else { return };
                 let t = Arc::new(t);
                 if t.alpn().as_deref() == Some("h2") { return self.serve_h2(t, remote); }
                 let (t2, taken) = (t.clone(), Arc::new(AtomicBool::new(false)));
                 let upgrade: Upgrade = { let taken = taken.clone(); Box::new(move || { taken.store(true, Ordering::Relaxed); t2.set_timeout(None); Some(t2) }) };
-                self.serve_stream(BufReader::new(ArcTls(t.clone())), ArcTls(t.clone()), remote, upgrade, false);
+                self.serve_stream(ArcTls(t.clone()), ArcTls(t.clone()), remote, upgrade, false);
                 // a WebSocket closes it itself, maybe on another thread, after its last frame
                 if !taken.load(Ordering::Relaxed) { t.close(); }
             }
@@ -680,9 +716,10 @@ impl NHttpServer {
     /// Serve requests until the connection closes. With `quiet` (plain TCP), a keep-alive
     /// connection that stays quiet for IDLE_AFTER between requests is handed back (Some) to be
     /// parked rather than holding this thread.
-    fn serve_stream<R: Read + ReadTimeout + Send + 'static, W: Write + Send + 'static>(&self, mut r: BufReader<R>, mut w: W, remote: String,
+    fn serve_stream<R: Read + ReadTimeout + Send + 'static, W: Write + Send + 'static>(&self, r: R, mut w: W, remote: String,
                                                                           upgrade: Upgrade,
-                                                                          quiet: bool) -> Option<BufReader<R>> {
+                                                                          quiet: bool) -> Option<BufReader<Timely<R>>> {
+        let mut r = BufReader::new(Timely::new(r, REQUEST_STEP));
         let mut upgrade_hook = Some(upgrade);
         let mut first = true;
         loop {
@@ -693,7 +730,7 @@ impl NHttpServer {
                     let busy = self.0.active.load(Ordering::Relaxed) >= 256;
                     let wait = if busy { std::time::Duration::from_millis(1) } else { IDLE_AFTER };
                     // (on the stream itself: on Windows a cloned socket keeps its own timeout)
-                    r.get_ref().read_timeout(Some(wait));
+                    r.get_ref().r.read_timeout(Some(wait));
                     match r.fill_buf() {
                         Ok([]) => return None,
                         Ok(_) => {}
@@ -703,10 +740,11 @@ impl NHttpServer {
                         }
                         Err(_) => return None,
                     }
-                    r.get_ref().read_timeout(Some(std::time::Duration::from_secs(15)));
+                    r.get_ref().r.read_timeout(Some(REQUEST_STEP));
                 }
             }
             first = false;
+            r.get_mut().begin(REQUEST_HEAD);
             let mut line = String::new();
             match r.read_line(&mut line) { Ok(0) | Err(_) => return None, Ok(_) => {} }
             let line = line.trim_end_matches(['\r', '\n']).to_string();
@@ -717,6 +755,7 @@ impl NHttpServer {
             let mut it = line.split_whitespace();
             let (Some(method), Some(target), Some(version)) = (it.next(), it.next(), it.next()) else { fail(&mut w, 400, "bad request line"); return None };
             let headers = match read_headers(&mut r) { Ok(h) => h, Err((c, m)) => { fail(&mut w, c, &m); return None } };
+            r.get_mut().end();
             let body = match read_body(&mut r, &headers, self.0.max_body.load(Ordering::Relaxed), false) {
                 Ok(b) => b, Err((c, m)) => { fail(&mut w, c, &m); return None }
             };
@@ -1193,26 +1232,89 @@ impl NTlsConnection {
 
 /// Accepts TLS connections.
 #[derive(Clone)]
-pub struct NTlsListener(Arc<(TcpListener, Arc<crate::stdtls::backend::ServerCtx>)>, i64);
+pub struct NTlsListener(Arc<TlsAccept>, i64);
 impl PartialEq for NTlsListener { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
 impl Show for NTlsListener { fn show(&self) -> String { format!("TlsListener(port={})", self.1) } }
+
+/// Each handshake runs on a thread of its own, so that a client that is slow or says nothing holds
+/// up no other. New clients are taken in only while somebody waits in `accept`.
+struct TlsAccept { listener: TcpListener, ctx: Arc<crate::stdtls::backend::ServerCtx>, shaking: Arc<Handshakes> }
+
+/// How many handshakes one listener has under way at most; further clients wait for the system to
+/// hand them over.
+const HANDSHAKES: usize = 200;
+
+/// The handshakes of one listener.
+struct Handshakes { state: Mutex<(usize, VecDeque<Result<NTlsConnection, Str>>)>, bell: UdpSocket }
+
+impl Handshakes {
+    fn state(&self) -> std::sync::MutexGuard<'_, (usize, VecDeque<Result<NTlsConnection, Str>>)> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Wakes those who wait in `accept` (one of them takes the byte from the bell).
+    fn ring(&self) { let _ = self.bell.send(&[1]); }
+    /// The next connection whose handshake is over.
+    fn next(&self) -> Option<Result<NTlsConnection, Str>> {
+        let mut state = self.state();
+        let found = state.1.pop_front();
+        if !state.1.is_empty() { self.ring(); }                  // for another one who waits
+        found
+    }
+}
+
 impl NTlsListener {
     pub fn bind(host: Str, port: i64, certificate: NTlsCertificate, alpn: Vec<Str>) -> Result<NTlsListener, Str> {
         let alpn: Vec<String> = alpn.iter().map(|p| p.as_str().to_string()).collect();
         let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
         let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
         let p = l.local_addr().map(|a| a.port() as i64).unwrap_or(port);
-        Ok(NTlsListener(Arc::new((l, Arc::new(ctx))), p))
+        l.set_nonblocking(true).map_err(e2s)?;
+        let bell = UdpSocket::bind("127.0.0.1:0").and_then(|b| { b.connect(b.local_addr()?)?; b.set_nonblocking(true)?; Ok(b) }).map_err(e2s)?;
+        Ok(NTlsListener(Arc::new(TlsAccept { listener: l, ctx: Arc::new(ctx), shaking: Arc::new(Handshakes { state: Default::default(), bell }) }), p))
     }
     pub fn localPort(&self) -> i64 { self.1 }
+
+    /// The next client. One whose handshake failed is a connection that has ended already: it isn't
+    /// an error of the listener, and mustn't end a server that stops at one.
     pub fn accept(&self) -> Result<NTlsConnection, Str> {
-        let (sock, _) = (self.0).0.accept().map_err(e2s)?;
-        let _ = sock.set_nodelay(true);
-        TlsStream::accept(sock, &(self.0).1, HANDSHAKE_TIMEOUT).map(NTlsConnection::wrap).map_err(s)
+        use crate::conc::reactor;
+        let me = &*self.0;
+        loop {
+            if let Some(connection) = me.shaking.next() { return connection; }
+            let full = me.shaking.state().0 >= HANDSHAKES;
+            let bell = reactor::raw_udp(&me.shaking.bell);
+            let [rung, _] = reactor::wait_for_any([bell, if full { bell } else { raw_listener(&me.listener) }], 1000);
+            if rung { while me.shaking.bell.recv(&mut [0; 16]).is_ok() {} continue; }
+            if full { continue; }
+            match me.listener.accept() {
+                Ok((sock, _)) => me.shake(sock)?,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted) => {}
+                // (no room for one more, perhaps: a handshake that ends makes some)
+                Err(_) if me.shaking.state().0 > 0 => { reactor::wait_for_any([bell, bell], 100); }
+                Err(e) => return Err(e2s(e)),
+            }
+        }
     }
     pub async fn accept_async(&self) -> Result<NTlsConnection, Str> {
         let me = self.clone();
         crate::conc::Task::spawn_thread(move || me.accept()).wait().await
+    }
+}
+
+impl TlsAccept {
+    fn shake(&self, sock: TcpStream) -> Result<(), Str> {
+        let _ = sock.set_nodelay(true);
+        let (ctx, shaking) = (self.ctx.clone(), self.shaking.clone());
+        shaking.state().0 += 1;
+        let started = std::thread::Builder::new().name("nova-tls-accept".into()).spawn(move || {
+            let done = crate::catch_panic(|| TlsStream::accept_or_ended(sock, &ctx, crate::stdtls::SERVER_HANDSHAKE).map(NTlsConnection::wrap).map_err(s))
+                .unwrap_or_else(|e| Err(s(e.to_string())));
+            let mut state = shaking.state();
+            state.0 -= 1;
+            state.1.push_back(done);
+            drop(state);
+            shaking.ring();
+        });
+        if let Err(e) = started { self.shaking.state().0 -= 1; return Err(e2s(e)); }
+        Ok(())
     }
 }
 
@@ -1291,8 +1393,9 @@ impl NWebSocket {
         } else {
             TlsStream::plain(sock).map_err(s)?
         });
+        let mut r = BufReader::new(Timely::new(ArcTls(st.clone()), timeout));
+        r.get_mut().begin(timeout);
         st.write_all_bytes(req.as_bytes()).map_err(e2s)?;
-        let mut r = BufReader::new(ArcTls(st.clone()));
         let mut status = String::new();
         r.read_line(&mut status).map_err(|e| s(format!("no response from {}: {}", p.host, e)))?;
         let hdrs = read_headers(&mut r).map_err(|(_, m)| s(m))?;
@@ -1302,6 +1405,7 @@ impl NWebSocket {
         if find(&hdrs, "sec-websocket-accept").map(|a| a.trim().to_string()) != Some(ws_accept(&key)) {
             return Err(s("the server's WebSocket handshake is wrong (Sec-WebSocket-Accept)"));
         }
+        st.set_timeout(None);
         Ok(NWebSocket::new(r.buffer(), st, true))
     }
 
@@ -2262,5 +2366,124 @@ mod tests {
             let (pongs, _) = frames(&writer.join().unwrap());
             assert_eq!(pongs.iter().filter(|(kind, _)| *kind == 10).count(), 20_000);
         });
+    }
+
+    // ------------------------------------------------ the other side says nothing, or a byte now and then
+
+    /// Peers that never finish what they have to say first.
+    #[derive(Clone, Copy, Debug)]
+    enum Peers { Silent, Dripping }
+    /// Keeps `sock` open, saying nothing or a byte of `text` every 50 ms, until the other side ends it.
+    fn hold(mut sock: TcpStream, how: Peers, text: &'static [u8]) {
+        std::thread::spawn(move || {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            for i in 0.. {
+                if let Peers::Dripping = how { if sock.write_all(&[text.get(i).copied().unwrap_or(b'a')]).is_err() { return; } }
+                match sock.read(&mut [0; 4096]) {
+                    Ok(0) => return,
+                    Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return,
+                    _ => {}
+                }
+            }
+        });
+    }
+    /// The start of a TLS record of 16 KB with a handshake message in it.
+    const RECORD: &[u8] = &[22, 3, 3, 0x40, 0, 2, 0, 0x3f, 0xfc, 3, 3];
+    /// A server that behaves like that to everybody.
+    fn holding_server(how: Peers, text: &'static [u8]) -> i64 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || for sock in l.incoming() { hold(sock.unwrap(), how, text) });
+        port as i64
+    }
+    /// Waits until the server has no thread for a connection any more. -> how long that took
+    fn until_free(server: &NHttpServer) -> Duration {
+        let start = Instant::now();
+        while server.activeConnections() > 0 { std::thread::sleep(SECOND / 50); }
+        start.elapsed()
+    }
+
+    #[test] fn a_client_leaves_a_tls_server_that_never_finishes() {
+        limited(|parts| {
+            for (how, options) in [Peers::Silent, Peers::Dripping].into_iter().flat_map(|how| [(how, None), (how, Some(unchecked()))]) {
+                let port = holding_server(how, RECORD);
+                let (result, took) = parts.spawn(&format!("connect to a {how:?} server"), move || {
+                    let start = Instant::now();
+                    (NTlsConnection::connect(s("127.0.0.1"), port, options, Some(NDuration::ofMillis(700))), start.elapsed())
+                }).join().unwrap();
+                let error = result.err().unwrap();
+                assert!(error.as_str().contains("handshake timed out"), "{how:?}: {error}");
+                assert!(took >= SECOND / 2 && took < 2 * SECOND, "{how:?}: {took:?}");
+            }
+        })
+    }
+
+    #[test] fn a_tls_listener_serves_others_beside_slow_and_broken_clients() {
+        limited(|parts| {
+            let l = NTlsListener::bind(s("127.0.0.1"), 0, certificate(), vec![]).ok().unwrap();
+            let port = l.localPort();
+            let connect = move || TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
+            for how in [Peers::Silent, Peers::Dripping, Peers::Silent] { hold(connect(), how, RECORD); }
+            drop(connect());                                              // one that goes at once, as port scanners do
+            let _ = connect().write_all(b"GET / HTTP/1.1\r\n\r\n");       // and one that speaks something else
+            // the simplest server there is: it stops at the first error
+            { let l = l.clone(); parts.spawn("the server", move || for _ in 0..8 {
+                let c = l.accept().ok().unwrap();
+                std::thread::spawn(move || while let Some(line) = c.readLine() { let _ = c.writeLine(line); });
+            }); }
+            std::thread::sleep(SECOND / 5);
+            for i in 0..3 {
+                let start = Instant::now();
+                let c = NTlsConnection::connect(s("127.0.0.1"), port, Some(unchecked()), Some(NDuration::ofMillis(10_000))).ok().unwrap();
+                c.setTimeout(Some(NDuration::ofMillis(10_000)));
+                c.writeLine(s(format!("client {i}"))).ok().unwrap();
+                assert_eq!(c.readLine().unwrap().as_str(), format!("client {i}"));
+                assert!(start.elapsed() < SECOND, "client {i} waited {:?}", start.elapsed());
+            }
+        })
+    }
+
+    #[test] fn a_failed_tls_handshake_gives_a_connection_that_has_ended() {
+        limited(|_| {
+            let l = NTlsListener::bind(s("127.0.0.1"), 0, certificate(), vec![]).ok().unwrap();
+            for how in [None, Some(Peers::Silent), Some(Peers::Dripping)] {
+                let mut sock = TcpStream::connect(("127.0.0.1", l.localPort() as u16)).unwrap();
+                match how { None => sock.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap(), Some(how) => hold(sock.try_clone().unwrap(), how, RECORD) }
+                let start = Instant::now();
+                let c = l.accept().ok().unwrap();
+                assert!(start.elapsed() < 6 * SECOND, "{how:?}: {:?}", start.elapsed());
+                assert!(c.readLine().is_none() && c.read(10).is_empty() && c.readAll().as_str().is_empty());
+                let error = c.write(s("x")).err().unwrap();
+                assert!(error.as_str().contains("TLS handshake"), "{how:?}: {error}");
+                assert!(!c.peerAddress().as_str().is_empty() && c.alpnProtocol().is_none());
+                c.close();
+            }
+        })
+    }
+
+    #[test] fn connections_that_say_nothing_dont_keep_an_http_server_busy() {
+        limited(|_| {
+            for tls in [false, true] {
+                let server = NHttpServer::new();
+                server.get(s("/"), NFn(Arc::new(|_| NHttpResponse::text(s("hi"), 200))));
+                let port = if tls { server.startTls(0, certificate(), s("127.0.0.1")) } else { server.start(0, s("127.0.0.1")) }.ok().unwrap();
+                for how in [Peers::Silent, Peers::Dripping] {
+                    for _ in 0..5 { hold(TcpStream::connect(("127.0.0.1", port as u16)).unwrap(), how, if tls { RECORD } else { b"GET /" }); }
+                }
+                // clients that are slow only to send a request, over TLS
+                if tls {
+                    for (alpn, text) in [("http/1.1", "GET / HTTP/1.1\r\nX: "), ("h2", "PRI")] {
+                        let options = NTlsOptions(ClientOptions { alpn: vec![alpn.into()], ..unchecked().0 });
+                        let c = NTlsConnection::connect(s("127.0.0.1"), port, Some(options), None).ok().unwrap();
+                        assert_eq!(c.alpnProtocol().unwrap().as_str(), alpn);
+                        std::thread::spawn(move || { let _ = c.write(s(text)); while c.write(s("a")).is_ok() { std::thread::sleep(SECOND / 20); } });
+                    }
+                }
+                while server.activeConnections() < if tls { 12 } else { 10 } { std::thread::sleep(SECOND / 50); }
+                let took = until_free(&server);
+                assert!(took < 12 * SECOND, "tls: {tls}, {took:?}");
+                server.stop();
+            }
+        })
     }
 }

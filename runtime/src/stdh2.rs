@@ -505,12 +505,15 @@ impl<W: Write> Out<W> {
 
 struct Pending { headers: Vec<(String, String)>, block: Vec<u8>, body: Vec<u8>, headers_done: bool, end: bool }
 
+/// What a client says first on an HTTP/2 connection.
+pub const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 /// Serve one HTTP/2 connection (after the TLS handshake chose "h2"). Each request runs `handle` on
 /// its own thread; responses respect the client's flow control. Returns when the connection ends.
 pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize,
                                                   handle: std::sync::Arc<dyn Fn(H2Request) -> H2Response + Send + Sync>) {
     let mut preface = [0u8; 24];
-    if r.read_exact(&mut preface).is_err() || &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return; }
+    if r.read_exact(&mut preface).is_err() || &preface != PREFACE { return; }
     let out = std::sync::Arc::new(Out {
         w: std::sync::Mutex::new(w),
         win: std::sync::Mutex::new(Windows { conn: 65535, streams: Default::default(), initial: 65535, max_frame: 16384, closed: false }),

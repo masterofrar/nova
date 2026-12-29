@@ -457,6 +457,14 @@ pub mod reactor {
         }
     }
 
+    /// Block this thread until one of these can be read, or for a while.
+    pub(crate) fn wait_for_any(all: [Raw; 2], ms: i32) -> [bool; 2] {
+        let mut fds = all.map(|fd| sys::new(fd, READ));
+        super::blocking(|| sys::wait(&mut fds, ms));
+        [sys::fired(&fds[0]), sys::fired(&fds[1])]
+    }
+    pub(crate) fn raw_udp(s: &std::net::UdpSocket) -> Raw { sys::raw_udp(s) }
+
     type Reg = (Raw, i16, Waker, Arc<AtomicBool>);
     static REACTOR: std::sync::OnceLock<Reactor> = std::sync::OnceLock::new();
     struct Reactor { regs: Mutex<Vec<Reg>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }

@@ -305,44 +305,46 @@ impl TlsStream {
         Ok(TlsStream { raw: raw_of(&sock), engine: Mutex::new(engine), turns: Turns::new(says, Duration::ZERO), readers: Turns::new(says, READERS_PASS), written: AtomicU64::new(0), closed: Default::default(), sock, timeout: Mutex::new(None), peer, alpn, says })
     }
 
-    /// Run the client handshake on a connected socket. `host` is checked against the certificate.
-    pub fn connect(sock: TcpStream, host: &str, opts: &ClientOptions, timeout: Duration) -> Result<TlsStream, String> {
-        let _ = sock.set_read_timeout(Some(timeout));
-        let _ = sock.set_write_timeout(Some(timeout));
-        let mut sock = sock;
+    /// Run the client handshake on a connected socket, for as long as `timeout` says at most. `host`
+    /// is checked against the certificate.
+    pub fn connect(mut sock: TcpStream, host: &str, opts: &ClientOptions, timeout: Duration) -> Result<TlsStream, String> {
+        let until = later(timeout);
         if use_tls13() && !opts.system_tls {
             // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
-            match crate::stdtls13::client(&sock, host, opts, verify13) {
-                Ok(engine) => {
-                    let _ = sock.set_read_timeout(None);
-                    let _ = sock.set_write_timeout(None);
-                    return Self::finish(sock, engine);
-                }
+            match crate::stdtls13::client_on(&Shaking::until(&sock, until)?, host, opts, verify13) {
+                Ok(engine) => return Self::finish(sock, engine),
                 Err(e) if e == crate::stdtls13::FALLBACK => {
                     // the server speaks only TLS 1.2 (or no algorithm fits): reconnect and use the system's TLS
                     let addr = sock.peer_addr().map_err(|e| e.to_string())?;
-                    sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("can't reconnect to {}: {}", addr, e))?;
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return Err(HANDSHAKE_LATE.into()); }
+                    sock = TcpStream::connect_timeout(&addr, left).map_err(|e| format!("can't reconnect to {}: {}", addr, e))?;
                     let _ = sock.set_nodelay(true);
-                    let _ = sock.set_read_timeout(Some(timeout));
-                    let _ = sock.set_write_timeout(Some(timeout));
                 }
                 Err(e) => return Err(e),
             }
         }
-        let engine = backend::client(&sock, host, opts)?;
-        let _ = sock.set_read_timeout(None);
-        let _ = sock.set_write_timeout(None);
+        let engine = backend::client(&Shaking::until(&sock, until)?, host, opts)?;
         Self::finish(sock, engine)
     }
 
-    /// Run the server handshake on an accepted socket.
+    /// Run the server handshake on an accepted socket, for as long as `timeout` says at most.
     pub fn accept(sock: TcpStream, cfg: &Arc<backend::ServerCtx>, timeout: Duration) -> Result<TlsStream, String> {
-        let _ = sock.set_read_timeout(Some(timeout));
-        let _ = sock.set_write_timeout(Some(timeout));
-        let engine = backend::server(&sock, cfg)?;
-        let _ = sock.set_read_timeout(None);
-        let _ = sock.set_write_timeout(None);
+        let engine = backend::server(&Shaking::new(&sock, timeout)?, cfg)?;
         Self::finish(sock, engine)
+    }
+
+    /// The same, but a handshake that fails gives a connection that has ended: reading finds its end
+    /// and writing says why.
+    pub fn accept_or_ended(sock: TcpStream, cfg: &Arc<backend::ServerCtx>, timeout: Duration) -> Result<TlsStream, String> {
+        match Shaking::new(&sock, timeout).and_then(|s| backend::server(&s, cfg)) {
+            Ok(engine) => Self::finish(sock, engine),
+            Err(why) => {
+                let ended = Self::finish(sock, Box::new(Failed(why)))?;
+                let _ = ended.sock.shutdown(std::net::Shutdown::Both);
+                Ok(ended)
+            }
+        }
     }
 
     pub fn alpn(&self) -> Option<String> { self.alpn.clone() }
@@ -502,6 +504,89 @@ impl Write for TlsStream {
 }
 impl Drop for TlsStream {
     fn drop(&mut self) { if let Ok(mut e) = self.engine.lock() { e.close(); } }
+}
+
+// ---------------------------------------------------------------- handshakes
+
+/// How long a server gives a client for the whole handshake.
+pub const SERVER_HANDSHAKE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 10 });
+
+const HANDSHAKE_LATE: &str = "the TLS handshake timed out";
+
+/// A connected socket during a handshake. Reading and writing wait for the other side, but all waits
+/// together end at one point in time, so a side that sends a byte now and then can't go on for ever.
+pub struct Shaking<'a> { pub sock: &'a TcpStream, until: Instant }
+
+impl<'a> Shaking<'a> {
+    /// The socket doesn't block from here on.
+    pub fn new(sock: &'a TcpStream, timeout: Duration) -> Result<Shaking<'a>, String> { Self::until(sock, later(timeout)) }
+    #[cfg(any(target_os = "android", feature = "jvm"))]
+    fn blocking(&self) -> Result<&'a TcpStream, String> {
+        let left = self.until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        self.sock.set_nonblocking(false).and_then(|_| self.sock.set_read_timeout(Some(left))).and_then(|_| self.sock.set_write_timeout(Some(left))).map_err(|e| e.to_string())?;
+        Ok(self.sock)
+    }
+    /// For a socket that blocks and has a read timeout, which becomes the limit for all of it.
+    #[cfg(any(test, target_os = "android", feature = "jvm"))]
+    pub fn of(sock: &'a TcpStream) -> Result<Shaking<'a>, String> { Self::new(sock, sock.read_timeout().ok().flatten().unwrap_or(Duration::MAX)) }
+    fn until(sock: &'a TcpStream, until: Instant) -> Result<Shaking<'a>, String> {
+        sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Shaking { sock, until })
+    }
+
+    /// Waits until the socket is ready (READ or WRITE). It's an error when the time is up, also with
+    /// the socket ready. A cancelled task finishes its handshake or runs out of time.
+    pub(crate) fn wait(&self, ev: i16) -> Result<(), String> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        let ready = !left.is_zero() && crate::conc::uncancelled(|| reactor::wait_ready(raw_of(self.sock), ev, Some(left), &Default::default()));
+        if ready { Ok(()) } else { Err(HANDSHAKE_LATE.into()) }
+    }
+
+    fn step(&self, ev: i16, mut f: impl FnMut() -> std::io::Result<usize>) -> Result<usize, String> {
+        loop {
+            match f() {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.wait(ev)?,
+                Err(e) => return Err(format!("the TLS handshake failed: {e}")),
+            }
+        }
+    }
+
+    /// Adds what comes next to `into`; the end of the connection is an error.
+    pub(crate) fn read_more(&self, into: &mut Vec<u8>) -> Result<(), String> {
+        if Instant::now() >= self.until { return Err(HANDSHAKE_LATE.into()); }       // however fast it talks
+        let mut some = [0u8; 16384];
+        match self.step(reactor::READ, || { let mut sock = self.sock; sock.read(&mut some) })? {
+            0 => Err("the connection closed during the TLS handshake".into()),
+            n => { into.extend_from_slice(&some[..n]); Ok(()) }
+        }
+    }
+
+    pub(crate) fn send_all(&self, mut data: &[u8]) -> Result<(), String> {
+        while !data.is_empty() {
+            match self.step(reactor::WRITE, || { let mut sock = self.sock; sock.write(data) })? {
+                0 => return Err("the connection closed during the TLS handshake".into()),
+                n => data = &data[n..],
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The point in time after `timeout`, or in a year when that is further than a clock goes.
+fn later(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + Duration::from_secs(365 * 86400))
+}
+
+/// Stands for a connection whose handshake failed: nothing comes from it, and a write says why.
+struct Failed(String);
+impl Engine for Failed {
+    fn read(&mut self, _: &mut [u8]) -> Result<Io<usize>, String> { Ok(Io::Done(0)) }
+    fn write(&mut self, _: &[u8]) -> Result<Io<usize>, String> { Err(self.0.clone()) }
+    fn alpn(&self) -> Option<String> { None }
+    fn close(&mut self) {}
 }
 
 /// PEM blocks of one kind ("CERTIFICATE", "PRIVATE KEY"...) as DER bytes.
@@ -827,13 +912,14 @@ pub mod openssl {
         }
     }
 
-    fn handshake(a: &Api, ssl: P, server: bool) -> Result<(), String> {
+    fn handshake(a: &Api, ssl: P, server: bool, sock: &Shaking) -> Result<(), String> {
         loop {
             unsafe { (a.ERR_clear_error)() };
             let r = unsafe { if server { (a.SSL_accept)(ssl) } else { (a.SSL_connect)(ssl) } };
             if r == 1 { return Ok(()); }
             let code = unsafe { (a.SSL_get_error)(ssl, r) };
-            if code == 2 || code == 3 { continue; }       // blocking socket: only after a signal
+            if code == 2 { sock.wait(reactor::READ)?; continue; }
+            if code == 3 { sock.wait(reactor::WRITE)?; continue; }
             let v = unsafe { (a.SSL_get_verify_result)(ssl) };
             if v != 0 {
                 let m = unsafe { std::ffi::CStr::from_ptr((a.X509_verify_cert_error_string)(v)) }.to_string_lossy().into_owned();
@@ -844,7 +930,8 @@ pub mod openssl {
         }
     }
 
-    pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+    pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+        let sock = shaking.sock;
         let a = api()?;
         let ctx = client_ctx(opts)?;
         let ssl = unsafe { (a.SSL_new)(ctx.0) };
@@ -862,7 +949,7 @@ pub mod openssl {
                 if !opts.insecure { (a.SSL_set1_host)(ssl, chost.as_ptr()); }
             }
         }
-        handshake(a, ssl, false)?;
+        handshake(a, ssl, false, shaking)?;
         Ok(Box::new(eng))
     }
 
@@ -935,14 +1022,15 @@ pub mod openssl {
         Ok(sc)
     }
 
-    pub fn server(sock: &TcpStream, sc: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> {
+    pub fn server(shaking: &Shaking, sc: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> {
+        let sock = shaking.sock;
         let a = api()?;
         let ssl = unsafe { (a.SSL_new)(sc.ctx.0) };
         if ssl.is_null() { return Err(errors(a)); }
         let own = sock.try_clone().map_err(|e| e.to_string())?;
         let eng = Ssl { ssl, _ctx: None, _sctx: Some(sc.clone()), _sock: own, closed: false };
         unsafe { (a.SSL_set_fd)(ssl, fd_of(sock)) };
-        handshake(a, ssl, true)?;
+        handshake(a, ssl, true, shaking)?;
         Ok(Box::new(eng))
     }
 
@@ -952,7 +1040,12 @@ pub mod openssl {
 
 #[cfg(any(target_os = "android", feature = "jvm"))]
 pub mod backend {
-    pub use crate::tls_java::{client, server, server_ctx, ServerCtx};
+    use super::{ClientOptions, Engine, Shaking};
+    use std::sync::Arc;
+    pub use crate::tls_java::{server_ctx, ServerCtx};
+    /// (Java's side takes a socket that blocks, and its read timeout as the limit for the handshake)
+    pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> { crate::tls_java::client(shaking.blocking()?, host, opts) }
+    pub fn server(shaking: &Shaking, ctx: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> { crate::tls_java::server(shaking.sock, ctx) }
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", feature = "jvm"))))]
@@ -1141,29 +1234,13 @@ pub mod schannel {
 
     impl Drop for Sch { fn drop(&mut self) { unsafe { DeleteSecurityContext(&mut self.ctx) }; } }
 
-    fn read_more(sock: &TcpStream, into: &mut Vec<u8>) -> Result<(), String> {
-        let mut tmp = [0u8; 16384];
-        loop {
-            match (&*sock).read(&mut tmp) {
-                Ok(0) => return Err("the connection closed during the TLS handshake".into()),
-                Ok(n) => { into.extend_from_slice(&tmp[..n]); return Ok(()); }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("the TLS handshake failed: {}", e)),
-            }
-        }
-    }
-
-    fn send_all(sock: &TcpStream, data: &[u8]) -> Result<(), String> {
-        (&*sock).write_all(data).map_err(|e| format!("the TLS handshake failed: {}", e))
-    }
-
     /// Run handshake steps until done. `enc` holds bytes already received.
-    fn handshake(cred: &Cred, ctx: &mut SecHandle, have_ctx: bool, sock: &TcpStream, target: Option<&[u16]>,
+    fn handshake(cred: &Cred, ctx: &mut SecHandle, have_ctx: bool, sock: &Shaking, target: Option<&[u16]>,
                  alpn: &[String], server: bool, enc: &mut Vec<u8>, manual: bool) -> Result<(), String> {
         let mut first = !have_ctx;
         let alpn_buf = alpn_buffer(alpn);
         loop {
-            if server && enc.is_empty() { read_more(sock, enc)?; }
+            if server && enc.is_empty() { sock.read_more(enc)?; }
             let mut inb = [
                 SecBuffer { cb: enc.len() as u32, kind: B_TOKEN, pv: enc.as_mut_ptr() as P },
                 SecBuffer { cb: 0, kind: B_EMPTY, pv: std::ptr::null_mut() },
@@ -1200,14 +1277,14 @@ pub mod schannel {
             for b in outb.iter() {
                 if b.kind == B_TOKEN && b.cb > 0 && !b.pv.is_null() {
                     let data = unsafe { std::slice::from_raw_parts(b.pv as *const u8, b.cb as usize) };
-                    let r = send_all(sock, data);
+                    let r = sock.send_all(data);
                     unsafe { FreeContextBuffer(b.pv) };
                     r?;
                 } else if !b.pv.is_null() {
                     unsafe { FreeContextBuffer(b.pv) };
                 }
             }
-            if st == SEC_E_INCOMPLETE_MESSAGE { read_more(sock, enc)?; continue; }
+            if st == SEC_E_INCOMPLETE_MESSAGE { sock.read_more(enc)?; continue; }
             // keep any bytes after this handshake message
             let used_input = server || !first_call;
             if !used_input {
@@ -1222,7 +1299,7 @@ pub mod schannel {
             match st {
                 SEC_E_OK => return Ok(()),
                 SEC_I_CONTINUE_NEEDED | SEC_I_INCOMPLETE_CREDENTIALS => {
-                    if enc.is_empty() { read_more(sock, enc)?; }
+                    if enc.is_empty() { sock.read_more(enc)?; }
                 }
                 _ => return Err(format!("the TLS handshake failed: {}", status_text(st))),
             }
@@ -1299,7 +1376,8 @@ pub mod schannel {
         if err == 0 { Ok(()) } else { Err(format!("the server's certificate isn't trusted: {}", status_text(err as i32))) }
     }
 
-    pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+    pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+        let sock = shaking.sock;
         let manual = opts.insecure || !opts.roots_pem.is_empty();
         // SCH_CRED_NO_DEFAULT_CREDS | (manual: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK)
         let flags = 0x10 | if manual { 0x8 | 0x4 } else { 0 };
@@ -1309,7 +1387,7 @@ pub mod schannel {
         let target = wide(&name);
         let mut ctx = SecHandle { lower: 0, upper: 0 };
         let mut enc = Vec::new();
-        handshake(&cred, &mut ctx, false, sock, Some(&target), &opts.alpn, false, &mut enc, manual)
+        handshake(&cred, &mut ctx, false, shaking, Some(&target), &opts.alpn, false, &mut enc, manual)
             .inspect_err(|_| unsafe { if ctx.lower != 0 || ctx.upper != 0 { DeleteSecurityContext(&mut ctx); } })?;
         if manual && !opts.insecure {
             if let Err(e) = verify_with_roots(&mut ctx, &name, opts) { unsafe { DeleteSecurityContext(&mut ctx) }; return Err(e); }
@@ -1349,10 +1427,11 @@ pub mod schannel {
         Ok(ServerCtx { cred: Arc::new(r?), alpn: alpn.to_vec() })
     }
 
-    pub fn server(sock: &TcpStream, sc: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> {
+    pub fn server(shaking: &Shaking, sc: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> {
+        let sock = shaking.sock;
         let mut ctx = SecHandle { lower: 0, upper: 0 };
         let mut enc = Vec::new();
-        handshake(&sc.cred, &mut ctx, false, sock, None, &sc.alpn, true, &mut enc, false)
+        handshake(&sc.cred, &mut ctx, false, shaking, None, &sc.alpn, true, &mut enc, false)
             .inspect_err(|_| unsafe { if ctx.lower != 0 || ctx.upper != 0 { DeleteSecurityContext(&mut ctx); } })?;
         finish_engine(sc.cred.clone(), ctx, sock, enc, true)
     }
@@ -1408,12 +1487,9 @@ pub mod schannel {
                         if st == SEC_I_CONTEXT_EXPIRED { self.closed = true; continue; }
                         if st == SEC_I_RENEGOTIATE {
                             // post-handshake messages (TLS 1.3 tickets, renegotiation): let SChannel process them
-                            let _ = self.sock.set_nonblocking(false);
                             let mut enc = std::mem::take(&mut self.enc);
                             let cred = self._cred.clone();
-                            let r = handshake(&cred, &mut self.ctx, true, &self.sock, None, &[], self.server, &mut enc, false);
-                            let _ = self.sock.set_nonblocking(true);
-                            r?;
+                            handshake(&cred, &mut self.ctx, true, &Shaking::new(&self.sock, SERVER_HANDSHAKE)?, None, &[], self.server, &mut enc, false)?;
                             self.enc = enc;
                         }
                         continue;
@@ -1706,7 +1782,8 @@ pub mod apple {
         if ok != 0 { Ok(()) } else { Err(format!("the server's certificate isn't trusted: {}", msg)) }
     }
 
-    pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+    pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+        let sock = shaking.sock;
         let ctx = unsafe { SSLCreateContext(std::ptr::null_mut(), 1, 0) };
         if ctx.is_null() { return Err("can't set up TLS".into()); }
         let io = Box::new(IoState { sock: sock.try_clone().map_err(|e| e.to_string())?, blocked_on_write: false });
@@ -1735,7 +1812,7 @@ pub mod apple {
                 SERVER_AUTH_COMPLETED => {
                     if !opts.insecure { check_trust(ctx, name, opts)?; }
                 }
-                WOULD_BLOCK => {}
+                WOULD_BLOCK => shaking.wait(if st.io.blocked_on_write { reactor::WRITE } else { reactor::READ })?,
                 _ => return Err(format!("the TLS handshake failed: {}", status_text(r))),
             }
         }
@@ -1805,7 +1882,7 @@ mod tests {
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let server = std::thread::spawn(move || TlsStream::accept(l.accept().unwrap().0, &ctx, 10 * SECOND).unwrap());
         let opts = ClientOptions { insecure: true, ..Default::default() };
-        let client = if own { crate::stdtls13::client(&sock, "localhost", &opts, verify13).and_then(|engine| TlsStream::finish(sock, engine)) }
+        let client = if own { Shaking::new(&sock, 10 * SECOND).and_then(|s| crate::stdtls13::client_on(&s, "localhost", &opts, verify13)).and_then(|engine| TlsStream::finish(sock, engine)) }
             else { TlsStream::connect(sock, "localhost", &opts, 10 * SECOND) }.unwrap();
         (Arc::new(client), Arc::new(server.join().unwrap()))
     }

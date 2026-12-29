@@ -34,6 +34,19 @@
   async, on every system. A WebSocket still sends its close frame first, behind sends that are
   under way, but gives up when nothing has moved for a second, and after ten seconds in all. A
   cancelled task closes a WebSocket too. Affected: all systems, up to 1.3.
+- The TLS handshake had no time limit on Linux: a server that accepted a connection and then said
+  nothing held up `TlsConnection.connect`, `Http`, `wss://` and database connections for ever,
+  whatever timeout they had. On servers (Linux, and macOS, where they use OpenSSL too) every
+  silent client held a thread, so 1,024 of them stopped an HTTPS server for everybody. On every
+  system, a side that sent a byte now and then went on for ever, and one slow client held up
+  `TlsListener.accept()` for all others. Every handshake now has one time limit for all of it: the
+  timeout given to a client, and 10 seconds on a server, over QUIC too. A request's first line and
+  headers have 30 seconds together, and `WebSocket.connect` keeps to `Http.setTimeout` for the
+  server's answer. Affected: all systems, up to 1.3.
+- `TlsListener.accept()` runs handshakes side by side, and a failed one is no longer an error:
+  `accept()` gives a connection that has ended, where reading gives nothing and writing gives the
+  reason. Before, anyone could end a server that stops at the first error, as `accept()!!` does, by
+  connecting and hanging up.
 
 **Android**
 
