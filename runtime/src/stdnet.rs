@@ -1437,7 +1437,7 @@ impl NWebSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conc::limited::{limited, wait, Parts};
+    use crate::conc::limited::{limited, limited_alone, wait, Parts};
     use std::future::Future;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
@@ -1632,7 +1632,7 @@ mod tests {
 
     /// A handler that sends rows, and whose scope fails, can still tell its client.
     #[test] fn after_a_failed_scope_the_connection_goes_on() {
-        limited(|parts| {
+        limited_alone(|parts| {
             for tls in [false, true] {
                 let stop = Arc::new(AtomicBool::new(false));
                 for _ in 0..4 { let stop = stop.clone(); crate::conc::Task::spawn_future(async move { while !stop.load(Ordering::SeqCst) { crate::conc::delay_async(0).await; } }); }
@@ -1916,7 +1916,7 @@ mod tests {
     #[test] fn busy_connections_let_other_tasks_run() { others_run_beside(&BUSY) }
     #[test] fn busy_tls_connections_let_other_tasks_run() { others_run_beside(&BUSY_TLS) }
     fn others_run_beside(kinds: &'static [&'static str]) {
-        limited(move |parts| {
+        limited_alone(move |parts| {
             let mut faults = Vec::new();
             for name in kinds {
                 let stops: Vec<_> = (0..crate::conc::cpu_count().max(2) + 1).map(|_| {
@@ -1946,7 +1946,7 @@ mod tests {
 
     /// The same calls notice that their `taskScope` has failed.
     #[test] fn busy_connections_notice_a_cancelled_scope() {
-        limited(|parts| {
+        limited_alone(|parts| {
             let mut faults = Vec::new();
             for name in BUSY.into_iter().chain(BUSY_TLS) {
                 let (work, stop) = busy(name, parts);
@@ -2153,7 +2153,7 @@ mod tests {
             }))),
             ("a flow that stops", |close| { crate::NFlow::new(move |emit| { let _d = Deinit(close.clone()); loop { emit(1); } }).take(2).toList(); }),
         ];
-        limited(move |parts| for some in states.chunks(2) {
+        limited_alone(move |parts| for some in states.chunks(2) {
             let all: Vec<_> = some.iter().flat_map(|x| ["ws", "wss", "server ws", "server wss", "tcp", "tls"].map(|kind| (*x, kind))).map(|((state, run), kind)| {
                 let name = format!("{kind}, {state}");
                 parts.spawn(&name.clone(), { let parts = parts.clone(); move || {

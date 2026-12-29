@@ -1083,7 +1083,20 @@ pub(crate) mod limited {
         }
     }
 
+    /// Tests with a limit run beside each other, but none beside one that keeps every core busy: many
+    /// of them measure how long something takes.
+    static ALONE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     pub(crate) fn limited(test: impl FnOnce(&Parts) + Send + 'static) {
+        let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
+        run(test)
+    }
+    /// For a test that keeps every core busy.
+    pub(crate) fn limited_alone(test: impl FnOnce(&Parts) + Send + 'static) {
+        let _alone = ALONE.write().unwrap_or_else(|e| e.into_inner());
+        run(test)
+    }
+    fn run(test: impl FnOnce(&Parts) + Send + 'static) {
         let parts = Parts::default();
         let (inner, (done, ended)) = (parts.clone(), std::sync::mpsc::channel::<()>());
         let thread = std::thread::spawn(move || { let _done = done; test(&inner) });
