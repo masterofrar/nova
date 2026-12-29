@@ -311,7 +311,7 @@ impl TlsStream {
         let until = later(timeout);
         if use_tls13() && !opts.system_tls {
             // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
-            match crate::stdtls13::client_on(&Shaking::until(&sock, until)?, host, opts, verify13) {
+            match crate::stdtls13::client(&Shaking::until(&sock, until)?, host, opts, verify13) {
                 Ok(engine) => return Self::finish(sock, engine),
                 Err(e) if e == crate::stdtls13::FALLBACK => {
                     // the server speaks only TLS 1.2 (or no algorithm fits): reconnect and use the system's TLS
@@ -520,15 +520,6 @@ pub struct Shaking<'a> { pub sock: &'a TcpStream, until: Instant }
 impl<'a> Shaking<'a> {
     /// The socket doesn't block from here on.
     pub fn new(sock: &'a TcpStream, timeout: Duration) -> Result<Shaking<'a>, String> { Self::until(sock, later(timeout)) }
-    #[cfg(any(target_os = "android", feature = "jvm"))]
-    fn blocking(&self) -> Result<&'a TcpStream, String> {
-        let left = self.until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        self.sock.set_nonblocking(false).and_then(|_| self.sock.set_read_timeout(Some(left))).and_then(|_| self.sock.set_write_timeout(Some(left))).map_err(|e| e.to_string())?;
-        Ok(self.sock)
-    }
-    /// For a socket that blocks and has a read timeout, which becomes the limit for all of it.
-    #[cfg(any(test, target_os = "android", feature = "jvm"))]
-    pub fn of(sock: &'a TcpStream) -> Result<Shaking<'a>, String> { Self::new(sock, sock.read_timeout().ok().flatten().unwrap_or(Duration::MAX)) }
     fn until(sock: &'a TcpStream, until: Instant) -> Result<Shaking<'a>, String> {
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         Ok(Shaking { sock, until })
@@ -1040,12 +1031,7 @@ pub mod openssl {
 
 #[cfg(any(target_os = "android", feature = "jvm"))]
 pub mod backend {
-    use super::{ClientOptions, Engine, Shaking};
-    use std::sync::Arc;
-    pub use crate::tls_java::{server_ctx, ServerCtx};
-    /// (Java's side takes a socket that blocks, and its read timeout as the limit for the handshake)
-    pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> { crate::tls_java::client(shaking.blocking()?, host, opts) }
-    pub fn server(shaking: &Shaking, ctx: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> { crate::tls_java::server(shaking.sock, ctx) }
+    pub use crate::tls_java::{client, server, server_ctx, ServerCtx};
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", feature = "jvm"))))]
@@ -1882,7 +1868,7 @@ mod tests {
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let server = std::thread::spawn(move || TlsStream::accept(l.accept().unwrap().0, &ctx, 10 * SECOND).unwrap());
         let opts = ClientOptions { insecure: true, ..Default::default() };
-        let client = if own { Shaking::new(&sock, 10 * SECOND).and_then(|s| crate::stdtls13::client_on(&s, "localhost", &opts, verify13)).and_then(|engine| TlsStream::finish(sock, engine)) }
+        let client = if own { Shaking::new(&sock, 10 * SECOND).and_then(|s| crate::stdtls13::client(&s, "localhost", &opts, verify13)).and_then(|engine| TlsStream::finish(sock, engine)) }
             else { TlsStream::connect(sock, "localhost", &opts, 10 * SECOND) }.unwrap();
         (Arc::new(client), Arc::new(server.join().unwrap()))
     }

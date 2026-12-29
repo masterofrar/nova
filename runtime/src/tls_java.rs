@@ -9,9 +9,8 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use crate::jni::{self, Env, Global, Obj, Value};
-use crate::stdtls::{ClientOptions, Engine, Io, ServerCert, pem_blocks};
+use crate::stdtls::{ClientOptions, Engine, Io, ServerCert, Shaking, pem_blocks};
 
 const RECORD: usize = 5 + 16384 + 2048;           // the longest TLS record there may be
 const TEXT: usize = 16384;                        // and the most data one may carry
@@ -388,11 +387,9 @@ impl Java {
         Ok(r.len() >= 5 + self.record_length())
     }
 
-    // ------------------------------------------------ the handshake, on a socket that blocks
+    // ------------------------------------------------ the handshake
 
-    fn handshake(&mut self) -> Result<(), String> {
-        // the socket's timeout is for one read; a server that sends a byte now and then has to end too
-        let until = self.sock.read_timeout().ok().flatten().map(|t| Instant::now() + t);
+    fn handshake(&mut self, sock: &Shaking) -> Result<(), String> {
         java(|e| e.call_void(self.engine.get(), c"beginHandshake", c"()V", &[]))?;
         loop {
             match java(|e| self.next(e))? {
@@ -400,26 +397,13 @@ impl Java {
                 Next::Task => java(|e| self.run_tasks(e))?,
                 Next::Wrap => java(|e| self.wrap(e, &[]))?,
                 Next::Unwrap => {
-                    while !self.has_record()? { self.receive(until)?; }
+                    while !self.has_record()? { sock.read_more(&mut self.received)?; }
                     java(|e| self.unwrap(e))?;
                 }
             }
             if self.ended { return Err("the connection closed during the TLS handshake".into()); }
-            self.sock.write_all(&self.out).map_err(handshake_error)?;
+            sock.send_all(&self.out)?;
             self.out.clear();
-        }
-    }
-
-    fn receive(&mut self, until: Option<Instant>) -> Result<(), String> {
-        let mut some = [0u8; 16384];
-        loop {
-            if until.is_some_and(|t| Instant::now() >= t) { return Err(TIMED_OUT.into()); }
-            match self.sock.read(&mut some) {
-                Ok(0) => return Err("the connection closed during the TLS handshake".into()),
-                Ok(n) => { self.received.extend_from_slice(&some[..n]); return Ok(()); }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(handshake_error(e)),
-            }
         }
     }
 
@@ -436,13 +420,6 @@ impl Java {
         }
         Ok(true)
     }
-}
-
-const TIMED_OUT: &str = "the TLS handshake timed out";
-
-fn handshake_error(e: std::io::Error) -> String {
-    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return TIMED_OUT.into(); }
-    format!("the TLS handshake failed: {e}")
 }
 
 impl Engine for Java {
@@ -504,9 +481,10 @@ impl Engine for Java {
 
 impl Drop for Java { fn drop(&mut self) { self.close(); } }
 
-/// Run the client handshake on a connected socket (blocking, with timeouts).
-pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
-    if opts.insecure { return unchecked(sock, host, opts); }
+/// Run the client handshake on a connected socket.
+pub fn client(shaking: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+    if opts.insecure { return unchecked(shaking, host, opts); }
+    let sock = shaking.sock;
     let name = opts.server_name.as_deref().unwrap_or(host);
     let port = sock.peer_addr().map_or(0, |a| a.port());
     let own = sock.try_clone().map_err(|e| e.to_string())?;
@@ -526,7 +504,7 @@ pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<
         };
         Ok((tls, has13))
     })?;
-    if let Err(m) = tls.handshake() {
+    if let Err(m) = tls.handshake(shaking) {
         let _ = java(|e| if tls.next(e)? == Next::Wrap { tls.wrap(e, &[]) } else { Ok(()) });       // tells the server why
         return Err(explain(&m, name).unwrap_or_else(|| match tls.alert {
             Some(70) if !has13 && !opts.max_tls12 =>
@@ -581,7 +559,7 @@ fn set_up(e: &Env, engine: Obj, name: &str, opts: &ClientOptions) -> Result<bool
 
 /// TLS without any check of the certificate. Java can do that only with a class that trusts
 /// everyone, and Google Play refuses apps that have one, so Nova's own TLS 1.3 does it.
-fn unchecked(sock: &TcpStream, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
+fn unchecked(sock: &Shaking, host: &str, opts: &ClientOptions) -> Result<Box<dyn Engine>, String> {
     let only12 = || Err("without a certificate check, TLS on Android works only with servers that speak TLS 1.3, and this one speaks \
                          TLS 1.2: check its certificate (for a database: sslmode=verify-full, and sslrootcert= for a private CA)".into());
     if opts.max_tls12 { return only12(); }
@@ -597,7 +575,7 @@ pub struct ServerCtx(());
 
 const NO_SERVERS: &str = "HTTPS servers aren't supported on Android yet";
 pub fn server_ctx(_: &ServerCert, _: &[String]) -> Result<ServerCtx, String> { Err(NO_SERVERS.into()) }
-pub fn server(_: &TcpStream, _: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> { Err(NO_SERVERS.into()) }
+pub fn server(_: &Shaking, _: &Arc<ServerCtx>) -> Result<Box<dyn Engine>, String> { Err(NO_SERVERS.into()) }
 
 #[cfg(test)]
 mod tests {
@@ -624,7 +602,7 @@ mod tests {
         let opts = ClientOptions::default();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let error = client(&sock, "example.com", &opts).err().unwrap();
+        let error = client(&Shaking::new(&sock, std::time::Duration::from_secs(5)).unwrap(), "example.com", &opts).err().unwrap();
         assert!(error.contains("only inside an Android app"), "{error}");
         let error = verify_chain(&[vec![0x30, 0]], "example.com", &opts).unwrap_err();
         assert!(error.contains("only inside an Android app"), "{error}");

@@ -387,15 +387,8 @@ pub(crate) fn check_signature(cert: &[u8], scheme: u16, sig: &[u8], content: &[u
     if ok { Ok(()) } else { Err("the server's TLS signature is wrong".into()) }
 }
 
-#[cfg(any(test, target_os = "android", feature = "jvm"))]
-pub fn client(sock: &TcpStream, host: &str, opts: &ClientOptions, verify: Verifier) -> Result<Box<dyn Engine>, String> {
-    client_on(&Shaking::of(sock)?, host, opts, verify)
-}
-#[cfg(not(any(test, target_os = "android", feature = "jvm")))]
-pub use client_on as client;
-
 /// Run a TLS 1.3 client handshake on a connected socket.
-pub fn client_on(sock: &Shaking, host: &str, opts: &ClientOptions, verify: Verifier) -> Result<Box<dyn Engine>, String> {
+pub fn client(sock: &Shaking, host: &str, opts: &ClientOptions, verify: Verifier) -> Result<Box<dyn Engine>, String> {
     let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());
     let mut c = Conn { sock, buf: Vec::new() };
     let session_id = random_bytes(32);
@@ -785,7 +778,7 @@ mod tests {
             let _ = s.write_all(&out);
             let _ = s.read(&mut [0u8; 1000]);                    // until the client is done with it
         });
-        let r = client_on(&Shaking::new(&sock, std::time::Duration::from_secs(5)).unwrap(), "localhost", opts, verify).map(|_| ());
+        let r = client(&Shaking::new(&sock, std::time::Duration::from_secs(5)).unwrap(), "localhost", opts, verify).map(|_| ());
         drop(sock);
         server.join().unwrap();
         r
