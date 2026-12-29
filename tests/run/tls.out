@@ -10,6 +10,7 @@ check: false, connected: true
 check: true, connected: false
 check: true, connected: false
 true
+true
 unchecked: true
 checked again: true
 unchecked: true

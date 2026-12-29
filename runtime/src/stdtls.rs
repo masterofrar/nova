@@ -33,6 +33,7 @@ fn use_tls13() -> bool {
 /// Nova's own TLS 1.3 (macOS, HTTP/3) uses it.
 pub fn verify_chain(chain: &[Vec<u8>], host: &str, opts: &ClientOptions) -> Result<(), String> {
     if chain.is_empty() { return Err("the server sent no certificate".into()); }
+    checkable(host)?;
     #[cfg(any(target_os = "android", feature = "jvm"))]
     { crate::tls_java::verify_chain(chain, host, opts) }
     #[cfg(all(target_os = "macos", not(feature = "jvm")))]
@@ -70,7 +71,23 @@ pub struct ClientOptions {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TrustKey { roots: Vec<String>, only_these_roots: bool, insecure: bool, server_name: Option<String> }
 
+/// A name to check a certificate against. The systems read some that aren't one in their own way:
+/// for OpenSSL an empty name means no check, and one that starts with a dot any host below it.
+fn checkable(name: &str) -> Result<(), String> {
+    let bare = name.trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty() { return Err("the server name to check the certificate against is empty".into()); }
+    if bare.starts_with('.') || bare.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("'{}' isn't a server name that a certificate can be checked against", name.escape_debug()));
+    }
+    Ok(())
+}
+
 impl ClientOptions {
+    /// The name that the server's certificate has to be for.
+    pub fn name_of<'a>(&'a self, host: &'a str) -> Result<&'a str, String> {
+        let name = self.server_name.as_deref().unwrap_or(host);
+        checkable(name).map(|_| name)
+    }
     pub fn trust_key(&self) -> TrustKey {
         let mut roots = self.roots_pem.clone();           // `Http.trust` may be called with the same one again
         roots.sort();
@@ -328,6 +345,7 @@ impl TlsStream {
     /// is checked against the certificate.
     pub fn connect(mut sock: TcpStream, host: &str, opts: &ClientOptions, timeout: Duration) -> Result<TlsStream, String> {
         let until = later(timeout);
+        opts.name_of(host)?;
         if use_tls13() && !opts.system_tls {
             // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
             match crate::stdtls13::client(&Shaking::until(&sock, until)?, host, opts, verify13) {
@@ -1909,6 +1927,25 @@ mod tests {
     const BIG: usize = 12_000_000;
     /// (Windows Server's SChannel may speak only TLS 1.2, which Nova's own doesn't.)
     const OWN: &[bool] = if cfg!(windows) { &[false] } else { &[false, true] };
+
+    /// An empty name was no check at all with OpenSSL.
+    #[test] fn a_name_that_is_none_is_refused() {
+        let chain = pem_blocks(include_str!("../testdata/quic_rsa_cert.pem"), "CERTIFICATE");
+        let opts = |name: &str| ClientOptions { roots_pem: vec![include_str!("../testdata/quic_rsa_cert.pem").into()], only_these_roots: true, server_name: Some(name.into()), ..Default::default() };
+        for name in ["", "[]", ".localhost", "local host", "localhost\0", "\n"] {
+            for insecure in [false, true] {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                let error = TlsStream::connect(sock, "localhost", &ClientOptions { insecure, ..opts(name) }, SECOND).err().unwrap();
+                assert!(error.contains("server name"), "{name:?}: {error}");
+            }
+            let error = verify_chain(&chain, name, &opts(name)).unwrap_err();
+            assert!(error.contains("server name"), "{name:?}: {error}");
+        }
+        for name in ["localhost", "127.0.0.1", "::1", "[::1]", "a_b.example"] { assert_eq!(opts(name).name_of("x"), Ok(name)); }
+        assert_eq!(ClientOptions::default().name_of("x"), Ok("x"));
+        assert!(ClientOptions::default().name_of("").is_err());
+    }
 
     #[test] fn writers_take_turns() { for own in OWN { limited(move |parts| writers_take_turns_on(*own, parts)) } }
     fn writers_take_turns_on(own: bool, parts: &Parts) {

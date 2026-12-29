@@ -56,6 +56,10 @@
   Affected: programs that send such headers with `Http`, on all systems, up to 1.3, over HTTP/1.1,
   HTTP/2 and HTTP/3. If your programs talked to a server that redirects elsewhere, renew those
   passwords and tokens.
+- `TlsOptions.serverName("")` turned off the check of the host name on Linux, so any certificate that
+  the system trusts was accepted. An empty name, and other text that isn't a server name, is an
+  error now on every system. Affected: programs on Linux that pass a name that can be empty, up
+  to 1.3.
 - `TlsListener.accept()` runs handshakes side by side, and a failed one is no longer an error:
   `accept()` gives a connection that has ended, where reading gives nothing and writing gives the
   reason. Before, anyone could end a server that stops at the first error, as `accept()!!` does, by

@@ -285,8 +285,8 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
             .map_err(|e| H3Error { no_answer: true, message: format!("can't open a UDP socket: {}", crate::stdnet::net_error(&e, false)) })?;
         let mut o = opts.clone();
         o.alpn = vec!["h3".into()];
-        let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());
-        let mut c = Client { conn: Conn::client(&name, o, verify, Some(format!("{}:{}", name, port))), sock, control: false, uni: vec![] };
+        let name = opts.name_of(host).map_err(|m| H3Error { no_answer: false, message: m })?;
+        let mut c = Client { conn: Conn::client(name, o, verify, Some(format!("{}:{}", name, port))), sock, control: false, uni: vec![] };
         // the handshake: give up quickly if nobody answers, so the caller can use TCP instead. A
         // resumed connection sends a safe request at once, in 0-RTT.
         let early = c.conn.can_send_early() && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");

@@ -168,6 +168,12 @@ is one to anything that isn't http or https, and one with control characters in 
 have put lines into the next request. Headers with other names (`X-Api-Key`) still go along, because
 Nova can't know what they mean, and the body goes along at 307 and 308, as the standard says.
 
+**An empty server name turned off the host name check on Linux.** For OpenSSL an empty name means
+"don't check the name", so `TlsOptions.serverName("")` accepted any certificate that the system
+trusts, whoever it was for. This affected programs on Linux that pass on a name that can be empty,
+up to 1.3. Empty names, names that start with a dot (OpenSSL takes those for any host below) and
+names with spaces or control characters are refused now, on every system and before anything is sent.
+
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server
 chooses the length before anyone trusts it. Chains are now limited to 16 certificates and the

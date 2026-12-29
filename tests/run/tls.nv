@@ -118,6 +118,12 @@ fun main() {
     println(wrongName.isErr())
     val _ = s3.join()
 
+    // and so is an empty one
+    val l4 = TlsListener.bind("127.0.0.1", 0, cert)!!
+    val s4 = spawn { l4.accept() }
+    println(TlsConnection.connect("localhost", l4.localPort, TlsOptions.create().trust(CERT).serverName("")).errorOrNull()!!.contains("is empty"))
+    val _ = s4.join()
+
     // HTTPS
     val pfx = cert
     val web = HttpServer()
