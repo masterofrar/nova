@@ -1,0 +1,108 @@
+// Redirects from an https server, over HTTP/1.1, HTTP/2 and HTTP/3: nothing goes on without encryption,
+// and what lets a program in at one server isn't sent to another one.
+// tools/make_test_certs.py renews the test certificates.
+
+import std.net
+
+val CERT = """
+-----BEGIN CERTIFICATE-----
+MIIBkjCCATmgAwIBAgIUQUX+7QSLosPuks/yVV/T4W9khk4wCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMTm92YSBUZXN0IENBMB4XDTI2MTIxOTE1MTQ0OFoXDTQ2MTIx
+NDE1MTQ0OFowFzEVMBMGA1UEAwwMTm92YSBUZXN0IENBMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEfYkJnz/exdznSDhyN0l08D6+QGI9KLVuokOsD2WRP681v+lv
+pY3yWKqrIzj1/blxaoI7tm9ZAnCrZdmqSFe+F6NjMGEwHQYDVR0OBBYEFAbFTOEZ
+RHWL/7J98ZirES3eokGuMB8GA1UdIwQYMBaAFAbFTOEZRHWL/7J98ZirES3eokGu
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0cA
+MEQCIAKII0bjnoUWwBmWXYNTitBH4Aq0Zn3mHPU8L7Pv22LxAiAcAkI8Y3jSjum0
+jLmGS0LKxlPZfNdGlOC+Vezkdal+cQ==
+-----END CERTIFICATE-----
+"""
+
+val CHAIN = """
+-----BEGIN CERTIFICATE-----
+MIIBwDCCAWagAwIBAgIUe/Oe+oNFjNo/S3vApeRQTr+5pDowCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMTm92YSBUZXN0IENBMB4XDTI2MTIxOTE1MTQ0OFoXDTI5MDMy
+MzE1MTQ0OFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEmoLzckIMCf6c/JN6VbJLNy8pX5ALxv+9HDZFv8gfiSaZu2a8T7MX
+nEhw/fHF4pgsOEAV62o6CQcBkPDLZjIgfKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4G
+A1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARggls
+b2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFBSPMWwTtd3E+4OiSAi5HyUZIdxWMB8G
+A1UdIwQYMBaAFAbFTOEZRHWL/7J98ZirES3eokGuMAoGCCqGSM49BAMCA0gAMEUC
+IBPZ1KLUqvWrPJ1yHQlW4ouJjBpHFs3QWeyPrDjKLesJAiEA4ZqJQIju3ZcC1b3h
+cZ8EVh0rUZdQCM9YeMnd+y+cqBE=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBkjCCATmgAwIBAgIUQUX+7QSLosPuks/yVV/T4W9khk4wCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMTm92YSBUZXN0IENBMB4XDTI2MTIxOTE1MTQ0OFoXDTQ2MTIx
+NDE1MTQ0OFowFzEVMBMGA1UEAwwMTm92YSBUZXN0IENBMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEfYkJnz/exdznSDhyN0l08D6+QGI9KLVuokOsD2WRP681v+lv
+pY3yWKqrIzj1/blxaoI7tm9ZAnCrZdmqSFe+F6NjMGEwHQYDVR0OBBYEFAbFTOEZ
+RHWL/7J98ZirES3eokGuMB8GA1UdIwQYMBaAFAbFTOEZRHWL/7J98ZirES3eokGu
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0cA
+MEQCIAKII0bjnoUWwBmWXYNTitBH4Aq0Zn3mHPU8L7Pv22LxAiAcAkI8Y3jSjum0
+jLmGS0LKxlPZfNdGlOC+Vezkdal+cQ==
+-----END CERTIFICATE-----
+"""
+
+val KEY = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgortKdnCYfpfZU8aM
+u2ZjO42VQf4BJC0MmlwFB8q0BkShRANCAASagvNyQgwJ/pz8k3pVsks3LylfkAvG
+/70cNkW/yB+JJpm7ZrxPsxecSHD98cXimCw4QBXrajoJBwGQ8MtmMiB8
+-----END PRIVATE KEY-----
+"""
+
+/// What a request looked like when it arrived.
+fun seen(req: HttpRequest): HttpResponse {
+    val secret = listOf("Authorization", "Cookie", "Proxy-Authorization").filter { req.header(it) != null }
+    return HttpResponse.text("${req.method} secret=${secret} other=${req.header("X-Other")} type=${req.header("Content-Type")} body=${req.body}")
+}
+
+fun server(where: Shared<String>): HttpServer {
+    val s = HttpServer()
+    s.route("*", "/seen") { req -> seen(req) }
+    s.route("*", "/to/:status") { req -> HttpResponse.redirect(where.get(), req.param("status")!!.toInt()!!) }
+    return s
+}
+
+fun main() {
+    val cert = TlsCertificate.fromPem(CHAIN, KEY)!!
+    Http.trust(CERT)
+    val here = Shared("")
+    val there = Shared("")
+    val sa = server(here)
+    val sb = server(there)
+    val sp = server(Shared(""))
+    sa.setHttp3(true)
+    sb.setHttp3(true)
+    val a = "https://localhost:${sa.startTls(0, cert)!!}"
+    val b = "https://localhost:${sb.startTls(0, cert)!!}"
+    val plain = "http://localhost:${sp.start()!!}"
+    val headers = mapOf("Authorization" to "Bearer secret", "Cookie" to "id=1", "X-Other" to "yes")
+    for (version in listOf("1.1", "2", "3")) {
+        Http.setHttp2(version == "2")
+        Http.setHttp3(version == "3")
+        println("-- HTTP/$version")
+        fun ask(method: String, status: Int, body: String?): String {
+            val answer = Http.send(method, "$a/to/$status", body, headers)
+            if (answer.isErr()) return answer.errorOrNull()!!.replace(a, "A").replace(plain, "PLAIN")
+            val r = answer!!
+            return "${r.header("x-nova-http-version") ?: "1.1"} ${r.body}"
+        }
+        here.set("/seen")
+        println(ask("PUT", 308, "data"))
+        println(ask("POST", 303, "data"))
+        here.set("$b/seen")
+        println(ask("POST", 307, "data"))
+        here.set("$b/to/302")
+        there.set("$a/seen")
+        println(ask("GET", 302, null))
+        here.set("$plain/seen")
+        println(ask("GET", 302, null))
+        here.set("ftp://localhost/x")
+        println(ask("GET", 302, null))
+    }
+    sa.stop()
+    sb.stop()
+    sp.stop()
+}

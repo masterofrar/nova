@@ -1,0 +1,21 @@
+-- HTTP/1.1
+1.1 PUT secret=[Authorization, Cookie] other=yes type=text/plain; charset=utf-8 body=data
+1.1 GET secret=[Authorization, Cookie] other=yes type=null body=
+1.1 POST secret=[] other=yes type=text/plain; charset=utf-8 body=data
+1.1 GET secret=[] other=yes type=null body=
+A/to/302 redirects to 'PLAIN/seen', which isn't encrypted, so Nova doesn't follow it
+A/to/302 redirects to 'ftp://localhost/x', which is not an http:// or https:// URL
+-- HTTP/2
+2 PUT secret=[Authorization, Cookie] other=yes type=text/plain; charset=utf-8 body=data
+2 GET secret=[Authorization, Cookie] other=yes type=null body=
+2 POST secret=[] other=yes type=text/plain; charset=utf-8 body=data
+2 GET secret=[] other=yes type=null body=
+A/to/302 redirects to 'PLAIN/seen', which isn't encrypted, so Nova doesn't follow it
+A/to/302 redirects to 'ftp://localhost/x', which is not an http:// or https:// URL
+-- HTTP/3
+3 PUT secret=[Authorization, Cookie] other=yes type=text/plain; charset=utf-8 body=data
+3 GET secret=[Authorization, Cookie] other=yes type=null body=
+3 POST secret=[] other=yes type=text/plain; charset=utf-8 body=data
+3 GET secret=[] other=yes type=null body=
+A/to/302 redirects to 'PLAIN/seen', which isn't encrypted, so Nova doesn't follow it
+A/to/302 redirects to 'ftp://localhost/x', which is not an http:// or https:// URL

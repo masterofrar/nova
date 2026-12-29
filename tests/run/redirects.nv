@@ -1,0 +1,51 @@
+// Redirects over plain HTTP: what goes along to the same server and to another one, what happens
+// to the method and the body, and which addresses aren't followed.
+
+import std.net
+
+/// What a request looked like when it arrived.
+fun seen(req: HttpRequest): HttpResponse {
+    val secret = listOf("Authorization", "Cookie", "Proxy-Authorization").filter { req.header(it) != null }
+    return HttpResponse.text("${req.method} secret=${secret} other=${req.header("X-Other")} type=${req.header("Content-Type")} body=${req.body}")
+}
+
+/// A server that answers /to/:status with a redirect to the address in `where`.
+fun server(where: Shared<String>): Int {
+    val s = HttpServer()
+    s.route("*", "/seen") { req -> seen(req) }
+    s.route("*", "/to/:status") { req -> HttpResponse.redirect(where.get(), req.param("status")!!.toInt()!!) }
+    return s.start()!!
+}
+
+fun main() {
+    val here = Shared("")
+    val there = Shared("")
+    val a = "http://127.0.0.1:${server(here)}"
+    val b = "http://127.0.0.1:${server(there)}"
+    val headers = mapOf("authorization" to "Bearer secret", "COOKIE" to "id=1", "Proxy-Authorization" to "Basic x", "X-Other" to "yes", "Content-Type" to "text/csv")
+
+    println("-- the same server")
+    here.set("/seen")
+    for (status in listOf(301, 302, 303, 307, 308)) {
+        for (method in listOf("GET", "POST", "PUT", "DELETE")) {
+            val body = if (method == "GET") null else "data"
+            println("$status ${Http.send(method, "$a/to/$status", body, headers)!!.body}")
+        }
+        println("$status HEAD ${Http.send("HEAD", "$a/to/$status", null, headers)!!.body.length}")
+    }
+
+    println("-- another one")
+    here.set("$b/seen")
+    for (status in listOf(301, 302, 303, 307, 308)) { println("$status ${Http.send("POST", "$a/to/$status", "data", headers)!!.body}") }
+
+    println("-- there and back")
+    here.set("$b/to/302")
+    there.set("$a/seen")
+    println(Http.get("$a/to/302", headers)!!.body)
+
+    println("-- nowhere")
+    for (to in listOf("ftp://127.0.0.1/x", "file:///etc/passwd", "gopher:x", "http:/x")) {
+        here.set(to)
+        println(Http.get("$a/to/302").errorOrNull()!!.replace(a, "A"))
+    }
+}

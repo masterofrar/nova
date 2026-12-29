@@ -43,6 +43,14 @@
   timeout given to a client, and 10 seconds on a server, over QUIC too. A request's first line and
   headers have 30 seconds together, and `WebSocket.connect` keeps to `Http.setTimeout` for the
   server's answer. Affected: all systems, up to 1.3.
+- `Http` sent the `Authorization`, `Cookie` and `Proxy-Authorization` headers of a request to
+  whatever server a redirect led to, also from https:// to http://, where anyone on the way can
+  read them. They now stay behind when the scheme, host or port changes (also from http:// to
+  https:// on one host), and don't come back when the way leads back. A redirect from https:// to
+  http:// is an error that names the address, and so is one to anything but http and https.
+  Affected: programs that send such headers with `Http`, on all systems, up to 1.3, over HTTP/1.1,
+  HTTP/2 and HTTP/3. If your programs talked to a server that redirects elsewhere, renew those
+  passwords and tokens.
 - `TlsListener.accept()` runs handshakes side by side, and a failed one is no longer an error:
   `accept()` gives a connection that has ended, where reading gives nothing and writing gives the
   reason. Before, anyone could end a server that stops at the first error, as `accept()!!` does, by
@@ -70,6 +78,8 @@
 - An async task that never has to wait, say on a channel that always has something in it, now lets
   other tasks have its thread from time to time.
 - On Windows, `setTimeout` on a TCP connection now counts for reads.
+- After a redirect, `Http` no longer sends a `Content-Type` for a body that it no longer sends, a
+  HEAD request stays one after a 303, and `//host/path` leads to that host.
 - A blocking read on a TCP connection after an async one no longer loses what had arrived already.
 - Threads that read lines from the same TLS connection no longer get them mixed up, and a cancelled
   `receive()` leaves a WebSocket usable.

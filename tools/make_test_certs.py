@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the certificates tests/run/tls.nv and http3.nv use and write them into those files.
+"""Make the certificates tests/run/tls.nv, http3.nv and tls_redirects.nv use and write them into those files.
 
 A test CA (valid 20 years) signs a server certificate for localhost / 127.0.0.1. The server
 certificate is valid 825 days, the most Apple's TLS accepts, so run this again before it expires:
@@ -13,7 +13,7 @@ import base64, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.join(HERE, "..", "tests", "run", "tls.nv")
-TESTS = [TEST, os.path.join(HERE, "..", "tests", "run", "http3.nv")]
+TESTS = [TEST] + [os.path.join(HERE, "..", "tests", "run", name) for name in ("http3.nv", "tls_redirects.nv")]
 
 
 def run(*args, cwd):

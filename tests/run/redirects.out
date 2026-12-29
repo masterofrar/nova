@@ -1,0 +1,39 @@
+-- the same server
+301 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=
+301 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+301 PUT secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+301 DELETE secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+301 HEAD 0
+302 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=
+302 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+302 PUT secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+302 DELETE secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+302 HEAD 0
+303 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+303 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+303 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+303 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=null body=
+303 HEAD 0
+307 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=
+307 POST secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+307 PUT secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+307 DELETE secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+307 HEAD 0
+308 GET secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=
+308 POST secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+308 PUT secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+308 DELETE secret=[Authorization, Cookie, Proxy-Authorization] other=yes type=text/csv body=data
+308 HEAD 0
+-- another one
+301 GET secret=[] other=yes type=null body=
+302 GET secret=[] other=yes type=null body=
+303 GET secret=[] other=yes type=null body=
+307 POST secret=[] other=yes type=text/csv body=data
+308 POST secret=[] other=yes type=text/csv body=data
+-- there and back
+GET secret=[] other=yes type=text/csv body=
+-- nowhere
+A/to/302 redirects to 'ftp://127.0.0.1/x', which is not an http:// or https:// URL
+A/to/302 redirects to 'file:///etc/passwd', which is not an http:// or https:// URL
+A/to/302 redirects to 'gopher:x', which is not an http:// or https:// URL
+A/to/302 redirects to 'http:/x', which is not an http:// or https:// URL

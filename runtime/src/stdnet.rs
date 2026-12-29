@@ -856,6 +856,14 @@ static TIMEOUT_MS: AtomicI64 = AtomicI64::new(30_000);
 
 pub struct NHttp;
 pub(crate) struct Url { host: String, port: u16, target: String, tls: bool }
+impl Url {
+    /// The host, and the port if it isn't the usual one, as in a URL and the `Host` header.
+    fn authority(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };         // IPv6
+        if self.port == if self.tls { 443 } else { 80 } { host } else { format!("{host}:{}", self.port) }
+    }
+    fn same_server(&self, other: &Url) -> bool { self.tls == other.tls && self.port == other.port && self.host.eq_ignore_ascii_case(&other.host) }
+}
 pub(crate) fn parse_url(u: &str) -> Result<Url, Str> {
     let (rest, tls) = if let Some(r) = u.strip_prefix("http://") { (r, false) }
         else if let Some(r) = u.strip_prefix("https://") { (r, true) }
@@ -864,7 +872,7 @@ pub(crate) fn parse_url(u: &str) -> Result<Url, Str> {
     let target = if target.starts_with('?') { format!("/{}", target) } else { target.to_string() };
     let target = target.split('#').next().unwrap_or("/").to_string();
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.ends_with(']') || p.chars().all(|c| c.is_ascii_digit()) =>
+        Some((h, p)) if !p.ends_with(']') =>                    // (that would be all of an IPv6 address)
             (h.trim_matches(['[', ']']).to_string(), p.parse().map_err(|_| s(format!("bad port in '{}'", u)))?),
         _ => (authority.trim_matches(['[', ']']).to_string(), if tls { 443 } else { 80 }),
     };
@@ -897,11 +905,36 @@ fn exchange<R: Read, W: Write>(r: R, mut w: W, req: &str, body: Option<&[u8]>, m
     Ok((status, hdrs, rbody))
 }
 
+/// Where a redirect from `url` (which is `from`) leads.
+fn redirect_to(url: &str, from: &Url, location: &str) -> Result<String, Str> {
+    let scheme = if from.tls { "https" } else { "http" };
+    let refuse = |why: &str| Err(s(format!("{url} redirects to '{}', {why}", location.escape_debug())));
+    if location.chars().any(char::is_control) { return refuse("which isn't a valid address"); }
+    let name = &location[..location.find(['/', '?', '#']).unwrap_or(location.len())];
+    let to = match name.split_once(':') {
+        Some((kind, _)) if kind.starts_with(|c: char| c.is_ascii_alphabetic()) && kind.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) => {
+            let (kind, rest) = (kind.to_ascii_lowercase(), &location[kind.len() + 1..]);
+            if !["http", "https"].contains(&kind.as_str()) || !rest.starts_with("//") { return refuse("which is not an http:// or https:// URL"); }
+            format!("{kind}:{rest}")
+        }
+        _ if location.starts_with("//") => format!("{scheme}:{location}"),
+        _ => format!("{scheme}://{}{}{location}", from.authority(), if location.starts_with('/') { "" } else { "/" }),
+    };
+    if from.tls && to.starts_with("http:") { return refuse("which isn't encrypted, so Nova doesn't follow it"); }
+    Ok(to)
+}
+
+/// Headers that are for one server alone.
+const CREDENTIALS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+/// Headers that describe a request's body.
+const ABOUT_BODY: [&str; 4] = ["content-type", "content-encoding", "content-language", "content-location"];
+fn without(headers: &mut Vec<(Str, Str)>, names: &[&str]) { headers.retain(|(k, _)| !names.iter().any(|n| k.as_str().trim().eq_ignore_ascii_case(n))) }
+
 /// Request headers for HTTP/2 and HTTP/3 (lowercase names; the host goes in :authority).
-fn h2_headers(headers: &NMap<Str, Str>, body: Option<&[u8]>) -> Vec<(String, String)> {
+fn h2_headers(headers: &[(Str, Str)], body: Option<&[u8]>) -> Vec<(String, String)> {
     let mut hs: Vec<(String, String)> = vec![("user-agent".into(), "nova".into()), ("accept".into(), "*/*".into()), ("accept-encoding".into(), "gzip".into())];
     let mut has_type = false;
-    for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
+    for (k, v) in headers {
         if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
         hs.retain(|(n, _)| !n.eq_ignore_ascii_case(k.as_str()));
         hs.push((k.as_str().to_ascii_lowercase(), v.as_str().replace(['\r', '\n'], " ")));
@@ -933,15 +966,14 @@ impl NHttp {
         let mut method = method.as_str().to_ascii_uppercase();
         let mut url = url.as_str().to_string();
         let mut body = body.map(|b| b.as_str().as_bytes().to_vec());
+        let mut headers: Vec<(Str, Str)> = headers.keys.iter().cloned().zip(headers.vals.iter().cloned()).collect();
         for _ in 0..6 {
             let u = parse_url(&url)?;
             let timeout = std::time::Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed) as u64);
-            let default_port = if u.tls { 443 } else { 80 };
-            let host_hdr = if u.port == default_port { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
-            let scheme = if u.tls { "https" } else { "http" };
+            let host_hdr = u.authority();
             let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nova\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n", method, u.target, host_hdr);
             let mut has_type = false;
-            for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
+            for (k, v) in &headers {
                 if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
                 if ["host", "content-length", "connection"].iter().any(|h| k.as_str().eq_ignore_ascii_case(h)) { continue; }
                 req += &format!("{}: {}\r\n", k.as_str(), v.as_str().replace(['\r', '\n'], " "));
@@ -953,7 +985,7 @@ impl NHttp {
             req += "\r\n";
             let h3 = if u.tls && HTTP3.load(Ordering::Relaxed) {
                 let opts = CLIENT_TLS.lock().unwrap().clone();
-                let hs = h2_headers(headers, body.as_deref());
+                let hs = h2_headers(&headers, body.as_deref());
                 match crate::stdh3::request(&u.host, u.port, &method, &host_hdr, &u.target, &hs, body.as_deref(), &opts, timeout,
                                             crate::stdtls::verify_chain) {
                     Ok((status, mut hdrs, mut rbody)) => {
@@ -981,17 +1013,7 @@ impl NHttp {
                 t.set_timeout(Some(timeout));
                 let r = if t.alpn().as_deref() == Some("h2") {
                     // HTTP/2: same request, framed and with compressed headers
-                    let mut hs: Vec<(String, String)> = vec![("user-agent".into(), "nova".into()), ("accept".into(), "*/*".into()), ("accept-encoding".into(), "gzip".into())];
-                    let mut has_type = false;
-                    for (k, v) in headers.keys.iter().zip(headers.vals.iter()) {
-                        if k.as_str().eq_ignore_ascii_case("content-type") { has_type = true; }
-                        hs.retain(|(n, _)| !n.eq_ignore_ascii_case(k.as_str()));
-                        hs.push((k.as_str().to_string(), v.as_str().replace(['\r', '\n'], " ")));
-                    }
-                    if let Some(b) = &body {
-                        if !has_type { hs.push(("content-type".into(), "text/plain; charset=utf-8".into())); }
-                        hs.push(("content-length".into(), b.len().to_string()));
-                    }
+                    let hs = h2_headers(&headers, body.as_deref());
                     let mut st: &TlsStream = &t;
                     crate::stdh2::request(&mut st, &method, &host_hdr, &u.target, &hs, body.as_deref())
                         .map_err(|e| s(format!("{}: {}", u.host, e)))
@@ -1017,10 +1039,15 @@ impl NHttp {
             };
             if [301, 302, 303, 307, 308].contains(&status) {
                 if let Some(loc) = find(&hdrs, "location") {
-                    url = if loc.starts_with("http") { loc.to_string() }
-                          else if loc.starts_with('/') { format!("{}://{}{}", scheme, host_hdr, loc) }
-                          else { format!("{}://{}/{}", scheme, host_hdr, loc) };
-                    if status == 303 || ((status == 301 || status == 302) && method == "POST") { method = "GET".into(); body = None; }
+                    let to = redirect_to(&url, &u, loc)?;
+                    // what lets us in here is nobody else's business, and stays off when the way leads back
+                    if !parse_url(&to)?.same_server(&u) { without(&mut headers, &CREDENTIALS); }
+                    url = to;
+                    if (status == 303 && method != "HEAD") || ((status == 301 || status == 302) && method == "POST") {
+                        method = "GET".into();
+                        body = None;
+                        without(&mut headers, &ABOUT_BODY);
+                    }
                     continue;
                 }
             }
@@ -1379,9 +1406,7 @@ impl NWebSocket {
         let sock = connect_any(&p.host, p.port as i64, Some(timeout))?;
         let _ = sock.set_nodelay(true);
         let key = crate::NBase64::encodeBytes(&crate::stdcrypto::random_bytes(16)).as_str().to_string();
-        let default_port = if tls { 443 } else { 80 };
-        let host_hdr = if p.port == default_port { p.host.clone() } else { format!("{}:{}", p.host, p.port) };
-        let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nova\r\n", p.target, host_hdr, key);
+        let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nova\r\n", p.target, p.authority(), key);
         if let Some(h) = &headers {
             for (k, v) in h.keys.iter().zip(h.vals.iter()) { req += &format!("{}: {}\r\n", k.as_str(), v.as_str().replace(['\r', '\n'], " ")); }
         }
@@ -2366,6 +2391,37 @@ mod tests {
             let (pongs, _) = frames(&writer.join().unwrap());
             assert_eq!(pongs.iter().filter(|(kind, _)| *kind == 10).count(), 20_000);
         });
+    }
+
+    #[test] fn where_redirects_lead() {
+        let to = |from: &str, location: &str| redirect_to(from, &parse_url(from).ok().unwrap(), location).map_err(|e| e.as_str().to_string()).map(|t| {
+            let (a, b) = (parse_url(from).ok().unwrap(), parse_url(&t).ok().unwrap());
+            (t, a.same_server(&b))
+        });
+        let ok = |t: &str, same: bool| Ok((t.to_string(), same));
+        assert_eq!(to("http://a:81/x", "/y"), ok("http://a:81/y", true));
+        assert_eq!(to("http://a/x", "y"), ok("http://a/y", true));
+        assert_eq!(to("http://a/x", "http.html"), ok("http://a/http.html", true));
+        assert_eq!(to("https://[::1]/x", "/y"), ok("https://[::1]/y", true));
+        assert_eq!(to("https://[::1]:81/x", "/y"), ok("https://[::1]:81/y", true));
+        assert_eq!(to("https://a/x", "HTTPS://A:443/y"), ok("https://A:443/y", true));
+        assert_eq!(to("https://a/x", "//b/y"), ok("https://b/y", false));              // the same scheme, another host
+        assert_eq!(to("http://a/x", "https://a/y"), ok("https://a/y", false));
+        assert_eq!(to("http://a/x", "http://a:81/y"), ok("http://a:81/y", false));
+        assert_eq!(to("https://a/x", "https://a.b/y"), ok("https://a.b/y", false));
+        assert_eq!(to("http://a/x", "?u=http://b/"), ok("http://a/?u=http://b/", true));
+        for (from, location, why) in [
+            ("https://a/x", "http://a/y", "redirects to 'http://a/y', which isn't encrypted"),
+            ("https://a/x", "Http://b:8080/y", "isn't encrypted"),
+            ("http://a/x", "ftp://b/y", "redirects to 'ftp://b/y', which is not an http:// or https:// URL"),
+            ("http://a/x", "file:///etc/passwd", "not an http://"),
+            ("https://a/x", "javascript:alert(1)", "not an http://"),
+            ("https://a/x", "http:/b", "not an http://"),
+            ("http://a/x", "http://b/y HTTP/1.1\r\nX: 1", "isn't a valid address"),
+        ] {
+            let error = to(from, location).unwrap_err();
+            assert!(error.starts_with(from) && error.contains(why), "{error}");
+        }
     }
 
     // ------------------------------------------------ the other side says nothing, or a byte now and then

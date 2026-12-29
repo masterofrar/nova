@@ -145,6 +145,18 @@ a connection that has ended already. What the limits don't do: a client that kee
 connections still takes up to 1,024 threads of an HTTPS server, each for up to 10 seconds, and a
 client may send a request's body as slowly as it likes, as long as something comes every 15 seconds.
 
+**Redirects took credentials to other servers.** The HTTP client sent all headers of a request again
+wherever a redirect led: `Authorization` and `Cookie` went to other hosts and ports, and from
+https:// to http:// without encryption. Whoever runs a server that a program sends a token to, or
+finds a page there that redirects to an address of their choice, could collect the token; on the
+way to an http:// address everyone in between could. This affected every program that sends such
+headers with `Http`, on every system and over HTTP/1.1, HTTP/2 and HTTP/3, up to 1.3. When the
+scheme, host or port changes, `Authorization`, `Cookie` and `Proxy-Authorization` now stay behind
+for the rest of the way, also when it leads back. A redirect from https:// to http:// is refused, as
+is one to anything that isn't http or https, and one with control characters in the address, which could
+have put lines into the next request. Headers with other names (`X-Api-Key`) still go along, because
+Nova can't know what they mean, and the body goes along at 307 and 308, as the standard says.
+
 **A long certificate chain could end an app on Android 7.** Each certificate left Java objects
 behind until the check was over, and Android 7 ends an app that holds more than 512. The server
 chooses the length before anyone trusts it. Chains are now limited to 16 certificates and the

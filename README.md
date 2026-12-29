@@ -1614,6 +1614,11 @@ val ws = WebSocket.connect("wss://chat.example.com/chat")!!
 ws.send("hi")!!
 ```
 
+`Http` follows up to five redirects. When one leads to another server (another scheme, host or
+port), the `Authorization`, `Cookie` and `Proxy-Authorization` headers stay behind, for good;
+headers with names of your own go along. A redirect from https:// to http://, or to anything that
+is neither, is an error that names the address.
+
 TLS uses each operating system's own TLS stack: OpenSSL on Linux (loaded when a program first
 uses TLS), SChannel on Windows and the Security framework on macOS. Certificates are checked
 against the system's trusted roots and the host name. `TlsOptions.create().trust(pem)` adds
