@@ -1048,8 +1048,9 @@ impl Conn {
 
     pub fn is_closed(&self) -> bool { self.state == State::Closed }
     pub fn is_open(&self) -> bool { self.state == State::Open }
-    /// When something last came from the other side that nobody else could have sent.
-    pub fn last_heard(&self) -> Instant { self.last_rx }
+    /// The number of the next (1-RTT) packet, and whether the other side has got one from `number` on.
+    pub fn next_packet(&self) -> u64 { self.spaces[2].next_pn }
+    pub fn has_got(&self, number: u64) -> bool { self.spaces[2].largest_acked.is_some_and(|n| n >= number) }
 
     // ------------------------------------------------------------ receiving
 

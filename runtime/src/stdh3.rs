@@ -276,8 +276,9 @@ pub fn close_all() {
 /// (so HTTP/1.1 or HTTP/2 over TCP may still work).
 pub struct H3Error { pub no_answer: bool, pub message: String }
 
-/// How long a kept connection may say nothing at all, not even that a packet arrived, before it
-/// counts as dead: the server may have been restarted, or a phone be in another network.
+/// How long a kept connection has to say that a packet of a new request arrived, before it counts as
+/// dead: the server may have been restarted, or a phone be in another network. (Whatever else comes
+/// may have been on its way since before that.)
 const KEPT_SILENT: Duration = Duration::from_secs(3);
 
 /// One HTTP/3 request. Connections are kept and reused per host, port and trust options.
@@ -291,6 +292,7 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
     if let Some(c) = guard.as_mut() { c.catch_up(); }
     if guard.as_ref().is_some_and(|c| !c.conn.is_open()) { *guard = None; }
     let reused = guard.is_some();
+    let first_packet = guard.as_ref().map_or(0, |c| c.conn.next_packet());
     let started = Instant::now();
     let hs_deadline = deadline.min(started + Duration::from_secs(3));
     // these change nothing, so they can be sent again
@@ -352,7 +354,7 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
     };
     let mut r = c.drive(if reused { deadline.min(started + KEPT_SILENT) } else { deadline }, &mut answer);
     if reused && Instant::now() < deadline && matches!(&r, Err(m) if m == "timed out") {
-        if c.conn.last_heard() <= started {
+        if !c.conn.has_got(first_packet) {
             *guard = None;
             drop(guard);
             if safe { return request(host, port, method, authority, path, headers, body, opts, deadline.saturating_duration_since(Instant::now()), verify); }
@@ -706,31 +708,44 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    /// Passes datagrams on between clients and the server on `to`. Once `cut` is set, everything from
-    /// and to the clients that it knows by then is lost, as after a restart of the server or in a new network.
-    fn network(to: u16, cut: Arc<AtomicBool>) -> u16 {
+    /// Passes datagrams on between clients and the server on `to`. After a call of what it returns,
+    /// everything from the clients that it knows by then is lost, as after a restart of the server or in a
+    /// new network; only what the server had sent already still arrives, just when they send something.
+    fn network(to: u16) -> (u16, impl Fn()) {
+        type Held = Arc<Mutex<Option<Vec<Vec<u8>>>>>;                    // (None: it all goes through)
+        let clients: Arc<Mutex<HashMap<SocketAddr, (Arc<UdpSocket>, Held)>>> = Default::default();
         let front = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let port = front.local_addr().unwrap().port();
+        let known = clients.clone();
         std::thread::spawn(move || {
-            let mut clients: HashMap<SocketAddr, (Arc<UdpSocket>, Arc<AtomicBool>)> = HashMap::new();
             let mut buf = vec![0; 65536];
             while let Ok((n, from)) = front.recv_from(&mut buf) {
-                if cut.swap(false, Ordering::SeqCst) { for c in clients.values() { c.1.store(true, Ordering::SeqCst); } }
-                let (back, lost) = clients.entry(from).or_insert_with(|| {
-                    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                let mut clients = known.lock().unwrap();
+                let (back, held) = clients.entry(from).or_insert_with(|| {
+                    let (back, held) = (Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()), Held::default());
                     back.connect(("127.0.0.1", to)).unwrap();
-                    let lost = Arc::new(AtomicBool::new(false));
-                    let (front, back2, lost2) = (front.clone(), back.clone(), lost.clone());
+                    let (front, back2, held2) = (front.clone(), back.clone(), held.clone());
                     std::thread::spawn(move || {
                         let mut buf = vec![0; 65536];
-                        while let Ok(n) = back2.recv(&mut buf) { if !lost2.load(Ordering::SeqCst) { let _ = front.send_to(&buf[..n], from); } }
+                        while let Ok(n) = back2.recv(&mut buf) {
+                            match held2.lock().unwrap().as_mut() { Some(held) => held.push(buf[..n].to_vec()), None => { let _ = front.send_to(&buf[..n], from); } }
+                        }
                     });
-                    (back, lost)
+                    (back, held)
                 });
-                if !lost.load(Ordering::SeqCst) { let _ = back.send(&buf[..n]); }
+                match held.lock().unwrap().as_mut() {
+                    Some(held) => for d in held.drain(..) { let _ = front.send_to(&d, from); },
+                    None => { let _ = back.send(&buf[..n]); }
+                }
             }
         });
-        port
+        let cut = move || for (_, held) in clients.lock().unwrap().values() {
+            if held.lock().unwrap().is_some() { continue; }
+            *held.lock().unwrap() = Some(Vec::new());
+            // (the server sends again what the client hasn't acknowledged)
+            while held.lock().unwrap().as_ref().unwrap().is_empty() { std::thread::sleep(Duration::from_millis(5)); }
+        };
+        (port, cut)
     }
 
     #[test]
@@ -747,8 +762,7 @@ mod tests {
                 H3Response { status: 200, headers: vec![], body: vec![] }
             }) };
             let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20, false));
-            let cut = Arc::new(AtomicBool::new(false));
-            let port = network(to, cut.clone());
+            let (port, cut) = network(to);
             let opts = ClientOptions::default();
             let ask = |method: &str, path: &str, body: Option<&[u8]>| {
                 let start = Instant::now();
@@ -763,12 +777,12 @@ mod tests {
             let (r, took) = ask("GET", "/slow", None);
             assert!(r == Ok(200) && took > 2 * KEPT_SILENT, "{r:?} after {took:?}");
             assert!(first() == one, "the same connection");
-            cut.store(true, Ordering::SeqCst);
+            cut();
             let (r, took) = ask("GET", "/2", None);
             assert!(r == Ok(200) && took < 2 * KEPT_SILENT, "{r:?} after {took:?}");
             assert!(first() != one, "a new connection");
             // what can change something isn't sent twice
-            cut.store(true, Ordering::SeqCst);
+            cut();
             let (r, took) = ask("POST", "/3", Some(b"x"));
             assert!(matches!(&r, Err((false, m)) if m.contains("may or may not")) && took < 2 * KEPT_SILENT, "{r:?} after {took:?}");
             assert_eq!(ask("POST", "/4", Some(b"x")).0, Ok(200));
