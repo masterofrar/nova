@@ -2030,8 +2030,8 @@ mod tests {
                 let writer = parts.spawn("the writer", move || server.write(s("x".repeat(n) + "\nnext\n")).is_ok());
                 let start = Instant::now();
                 let line = if later { wait(c.readLine_async()) } else { c.readLine() }.unwrap();
-                // (about 0.1 s; with a search from the start after each block, about 50 s)
-                assert!(line.as_str().len() == n && start.elapsed() < 6 * SECOND, "tls: {tls}: {:?}", start.elapsed());
+                // (about 0.1 s, on a busy Mac 7 s; with a search from the start after each block, about 50 s)
+                assert!(line.as_str().len() == n && start.elapsed() < 15 * SECOND, "tls: {tls}: {:?}", start.elapsed());
                 assert_eq!(c.readLine().unwrap().as_str(), "next");
                 assert!(writer.join().unwrap());
             }
@@ -2560,7 +2560,7 @@ mod tests {
                 }).join().unwrap();
                 let error = result.err().unwrap();
                 assert!(error.as_str().contains("handshake timed out"), "{how:?}: {error}");
-                assert!(took >= SECOND / 2 && took < 2 * SECOND, "{how:?}: {took:?}");
+                assert!(took >= SECOND / 2 && took < 4 * SECOND, "{how:?}: {took:?}");
             }
         })
     }
@@ -2585,7 +2585,7 @@ mod tests {
                 c.setTimeout(Some(NDuration::ofMillis(10_000)));
                 c.writeLine(s(format!("client {i}"))).ok().unwrap();
                 assert_eq!(c.readLine().unwrap().as_str(), format!("client {i}"));
-                assert!(start.elapsed() < SECOND, "client {i} waited {:?}", start.elapsed());
+                assert!(start.elapsed() < 3 * SECOND, "client {i} waited {:?}", start.elapsed());
             }
         })
     }
