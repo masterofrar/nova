@@ -116,7 +116,8 @@ static TCP: Says = Says {
 };
 impl Says { fn late(&self) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::TimedOut, self.timed_out) } }
 
-/// One write's turn. Dropping it before `done` means that the write stopped part-way.
+/// One write's turn. Dropping it after the write has `started` and before `done` means that the write
+/// stopped part-way.
 pub(crate) struct Turn<'a> { turns: &'a Turns, started: bool }
 
 /// A writer's place in the line. It leaves the line when this is dropped, for whatever reason: it
@@ -399,8 +400,7 @@ impl TlsStream {
         let timeout = *self.timeout.lock().unwrap();
         let mut turn = self.turns.take(timeout)?;
         while !buf.is_empty() {
-            turn.started = true;
-            match self.drive(timeout, |e| self.write_step(e, buf)) {
+            match self.drive(timeout, |e| self.write_step(&mut turn, e, buf)) {
                 Ok(n) => buf = &buf[n..],
                 Err(e) => { self.stopped(turn, &e); return Err(e); }
             }
@@ -425,8 +425,7 @@ impl TlsStream {
         };
         let mut turn = self.turns.take_while(LOOK, || Some(left()))?;
         while !buf.is_empty() {
-            turn.started = true;
-            match self.step(&mut |e: &mut dyn Engine| self.write_step(e, buf))? {
+            match self.step(&mut |e: &mut dyn Engine| self.write_step(&mut turn, e, buf))? {
                 Ok(n) => buf = &buf[n..],
                 Err(ev) => {
                     let left = left();
@@ -447,9 +446,15 @@ impl TlsStream {
 
     /// One step of a write; `close` may have come between two of them. It takes a block at most: the
     /// system may have room for ever more, as the other side reads.
-    fn write_step(&self, e: &mut dyn Engine, buf: &[u8]) -> Result<Io<usize>, String> {
+    ///
+    /// Only here does a write begin: one that ends before does no harm to the connection. Over TCP
+    /// it has begun when the system has taken bytes. Over TLS it has with its first step, whatever
+    /// that says: a record may be ready in the engine, or half sent, and only this write can go on.
+    fn write_step(&self, turn: &mut Turn, e: &mut dyn Engine, buf: &[u8]) -> Result<Io<usize>, String> {
         self.turns.check().map_err(|e| e.to_string())?;
+        turn.started |= std::ptr::eq(self.says, &TLS);
         let r = e.write(&buf[..buf.len().min(1 << 18)])?;
+        turn.started |= matches!(r, Io::Done(n) if n > 0);
         if let Io::Done(n) = r { self.written.fetch_add(n as u64, Ordering::Relaxed); }
         Ok(r)
     }
@@ -462,8 +467,7 @@ impl TlsStream {
         std::future::poll_fn(|cx| crate::conc::poll_turn(cx, 1)).await;      // (an empty write does nothing else)
         let mut turn = self.turns.take_async(timeout).await?;
         while !buf.is_empty() {
-            turn.started = true;
-            match self.drive_async(timeout, |e| self.write_step(e, buf)).await {
+            match self.drive_async(timeout, |e| self.write_step(&mut turn, e, buf)).await {
                 Ok(n) => buf = &buf[n..],
                 Err(e) => { self.stopped(turn, &e); return Err(e); }
             }

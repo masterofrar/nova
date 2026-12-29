@@ -1004,7 +1004,8 @@ val total = taskScope {                       // every task inside finishes befo
 ```
 
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
-`.await` or channel wait. The scope then raises the first real error.
+`.await`, channel wait or, in async code, TCP call (one that waits already notices it when the
+connection moves again). The scope then raises the first real error.
 
 Async code gives its thread back whenever it waits. Inside an `async fun` or `async { }` block,
 `.await`, `sleep`/`delay`, channel `send`/`receive`, `for (x in channel)` and the TCP calls

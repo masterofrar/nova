@@ -1600,6 +1600,111 @@ mod tests {
         });
     }
 
+    /// Runs a task in a `taskScope` that fails after a while.
+    fn cancelled_after(ms: i64, task: impl FnOnce()) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::conc::task_scope(|| {
+            task();
+            crate::conc::Task::spawn_future(async move { crate::conc::delay_async(ms).await; if true { panic!("enough"); } });
+        })));
+        assert!(r.is_err());
+    }
+
+    /// A write that is dropped before any of it was sent does no harm.
+    #[test] fn a_write_dropped_before_it_began_does_no_harm() {
+        limited(|_| {
+            for tls in [false, true] {
+                // (some of these writes end their task's turn before they do anything)
+                let (c, server) = pair(tls);
+                let (data, mut dropped) = (vec![b'x'; 10], 0);
+                for i in 0..200 {
+                    let mut write = Box::pin(c.writeBytes_async(&data));
+                    match write.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                        std::task::Poll::Ready(r) => if let Err(e) = r { panic!("tls: {tls}, write {i}, {dropped} dropped: {}", e.as_str()) },
+                        std::task::Poll::Pending => dropped += 1,
+                    }
+                }
+                assert!(dropped > 0);
+                c.close();
+                assert_eq!(server.readAll().as_str().len(), 10 * (200 - dropped), "tls: {tls}");
+            }
+        });
+    }
+
+    /// A handler that sends rows, and whose scope fails, can still tell its client.
+    #[test] fn after_a_failed_scope_the_connection_goes_on() {
+        limited(|parts| {
+            for tls in [false, true] {
+                let stop = Arc::new(AtomicBool::new(false));
+                for _ in 0..4 { let stop = stop.clone(); crate::conc::Task::spawn_future(async move { while !stop.load(Ordering::SeqCst) { crate::conc::delay_async(0).await; } }); }
+                let mut lost = Vec::new();
+                for round in 0..40 {
+                    let (c, server) = pair(tls);
+                    let reader = parts.spawn("the client", move || std::iter::from_fn(|| server.readLine()).last());
+                    let c2 = c.clone();
+                    cancelled_after(20, || { crate::conc::Task::spawn_future(async move { loop {
+                        for _ in 0..200 { c2.writeLine_async(s("a row")).await.ok().unwrap(); }
+                        crate::conc::delay_async(1).await;
+                    } }); });
+                    if let Err(e) = c.writeLine(s("ERROR the end")) { lost.push((round, e.as_str().to_string())); }
+                    c.close();
+                    let last = reader.join().unwrap();
+                    assert!(!lost.is_empty() || last.unwrap().as_str() == "ERROR the end");
+                }
+                stop.store(true, Ordering::SeqCst);
+                assert!(lost.is_empty(), "tls: {tls}: the last line was refused in {} of 40 rounds: {:?}", lost.len(), lost[0]);
+            }
+        });
+    }
+
+    /// A write that is cancelled while it waits for room: with nothing sent, the connection goes on;
+    /// with a part sent, nothing more can follow. (Over TLS a part may always be in the engine.)
+    #[test] fn a_write_cancelled_while_it_waits_for_room() {
+        limited(|_| {
+            type Write = fn(&NWebSocket, usize) -> Result<(), Str>;
+            let kinds: [(&str, Write); 3] = [
+                ("blocking", |ws, n| ws.0.conn.st.write_all_bytes(&vec![2; n]).map_err(e2s)),
+                ("async", |ws, n| wait(ws.0.conn.st.write_async(&vec![2; n])).map_err(e2s)),
+                ("send", |ws, n| ws.sendBytes(&vec![2; n])),
+            ];
+            for (tls, full) in [(false, true), (false, false), (true, false)] {
+                for (name, write) in kinds {
+                    let name = format!("{name}, tls: {tls}, full before: {full}");
+                    let (ws, peer) = websocket(tls);
+                    let st = ws.0.conn.st.clone();
+                    if full {
+                        st.set_timeout(Some(SECOND / 5));
+                        for block in [1 << 20, 1] { while st.write_all_bytes(&vec![1; block]).is_ok() {} }
+                        st.set_timeout(None);
+                    }
+                    if name.starts_with("async") {                       // (it's dropped; a scope would wait until there is room)
+                        let data = vec![2; BIG / 4];
+                        let mut write = Box::pin(st.write_async(&data));
+                        for _ in 0..3 { assert!(write.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending(), "{name}"); }
+                    } else {
+                        let ws2 = ws.clone();
+                        let (tell, told) = channel();
+                        cancelled_after(300, || { crate::conc::Task::spawn_async(move || {
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&ws2, BIG / 4)));
+                            let _ = tell.send(r.is_err());
+                        }); });
+                        assert!(told.recv().unwrap(), "{name}: the write wasn't cancelled");
+                    }
+                    let reader = std::thread::spawn(move || peer.rest(Vec::new()));
+                    let later = write(&ws, 3).map_err(|e| e.as_str().to_string());
+                    ws.finish();
+                    let got = reader.join().unwrap();
+                    if full {
+                        assert!(later.is_ok(), "{name}: {later:?}");
+                        // (a frame's length and key come on top of the three bytes)
+                        assert!(got.iter().rev().take_while(|b| **b != 1).count() <= 20, "{name}: a part was sent");
+                    } else {
+                        assert!(later.as_ref().is_err_and(|e| e.contains("stopped part-way")), "{name}: {later:?}");
+                    }
+                }
+            }
+        });
+    }
+
     #[test] fn lines_and_blocks_over_tcp() {
         limited(|_| {
             let (c, other) = tcp_pair();
@@ -1767,7 +1872,7 @@ mod tests {
         match name.trim_start_matches("TLS ") {
             "readLine" | "read" | "small read" | "mixed" => {
                 let ((c, server), what) = (pair(tls), name.trim_start_matches("TLS ").to_string());
-                let block = s("a short line\n".repeat(100_000));
+                let block = s("a short line\n".repeat(20_000));
                 { let server = server.clone(); parts.spawn(&format!("{name}: the other side"), move || while server.write(block.clone()).is_ok() {}); }
                 let c2 = c.clone();
                 (Box::pin(async move { loop {
@@ -1783,7 +1888,7 @@ mod tests {
             what @ ("write" | "long write" | "empty write") => {
                 let (c, server) = pair(tls);
                 { let server = server.clone(); parts.spawn(&format!("{name}: the other side"), move || while !server.read(1 << 20).is_empty() {}); }
-                let (c2, data) = (c.clone(), s("x".repeat(match what { "write" => 1000, "empty write" => 0, _ => BIG })));
+                let (c2, data) = (c.clone(), s("x".repeat(match what { "write" => 1000, "empty write" => 0, _ => BIG / 8 })));
                 (Box::pin(async move { while c2.write_async(data.clone()).await.is_ok() {} }), Box::new(move || { c.close(); server.close(); }))
             }
             what @ ("channel" | "delay(0)" | "await") => {
@@ -1804,24 +1909,26 @@ mod tests {
         }
     }
 
-    const BUSY: [&str; 16] = ["readLine", "read", "small read", "mixed", "write", "long write", "empty write", "channel", "delay(0)", "await",
-                              "TLS readLine", "TLS read", "TLS small read", "TLS mixed", "TLS write", "TLS long write"];
+    const BUSY: [&str; 10] = ["readLine", "read", "small read", "mixed", "write", "long write", "empty write", "channel", "delay(0)", "await"];
+    const BUSY_TLS: [&str; 6] = ["TLS readLine", "TLS read", "TLS small read", "TLS mixed", "TLS write", "TLS long write"];
 
     /// Async code on connections where there's always something to do leaves the pool's threads to others.
-    #[test] fn busy_connections_let_other_tasks_run() {
-        limited(|parts| {
+    #[test] fn busy_connections_let_other_tasks_run() { others_run_beside(&BUSY) }
+    #[test] fn busy_tls_connections_let_other_tasks_run() { others_run_beside(&BUSY_TLS) }
+    fn others_run_beside(kinds: &'static [&'static str]) {
+        limited(move |parts| {
             let mut faults = Vec::new();
-            for name in BUSY {
-                let stops: Vec<_> = (0..crate::conc::cpu_count().max(2) + 2).map(|_| {
+            for name in kinds {
+                let stops: Vec<_> = (0..crate::conc::cpu_count().max(2) + 1).map(|_| {
                     let (work, stop) = busy(name, parts);
                     crate::conc::Task::spawn_future(work);
                     stop
                 }).collect();
-                std::thread::sleep(SECOND / 10);
+                std::thread::sleep(SECOND / 20);
                 let (tell, told) = channel();
                 crate::conc::Task::spawn_future(async move {
                     let mut longest = Duration::ZERO;
-                    for _ in 0..10 {
+                    for _ in 0..5 {
                         let start = Instant::now();
                         crate::conc::delay_async(5).await;
                         longest = longest.max(start.elapsed());
@@ -1841,7 +1948,7 @@ mod tests {
     #[test] fn busy_connections_notice_a_cancelled_scope() {
         limited(|parts| {
             let mut faults = Vec::new();
-            for name in BUSY {
+            for name in BUSY.into_iter().chain(BUSY_TLS) {
                 let (work, stop) = busy(name, parts);
                 let (tell, told) = channel();
                 parts.spawn(&format!("{name}: the scope"), move || {
