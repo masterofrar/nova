@@ -34,8 +34,9 @@ At the top it should say "9 of 9 passed".
   second one.
 - If the app closes by itself, open it again: it then says during which check it ended. Send that
   screen.
-- HTTPS and HTTP/3 need the internet. If only HTTP/3 fails, try another network, for example mobile
-  data and not Wi-Fi: some networks block UDP, which HTTP/3 needs.
+- HTTPS and HTTP/3 need the internet: they ask example.com and www.google.com. If only HTTP/3 fails,
+  try another network, for example mobile data and not Wi-Fi: some networks block UDP, which HTTP/3
+  needs.
 - With a cable and `adb`, `adb logcat -d -s NovaSample Nova` gives the same lines and more about each
   error.
 

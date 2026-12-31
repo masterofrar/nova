@@ -12,7 +12,7 @@ import java.util.TimeZone
 class Check(val name: String, val run: () -> String)
 
 private const val PAGE = "https://example.com/"
-private const val HTTP3_PAGE = "https://www.cloudflare.com/cdn-cgi/trace"      // a few lines about the request itself
+private const val HTTP3_SITE = "www.google.com"          // old phones trust its certificate too
 
 /** The checks, in the order in which they run. `filesDir` is the app's own folder. */
 fun checks(filesDir: File): List<Check> {
@@ -40,9 +40,10 @@ fun checks(filesDir: File): List<Check> {
             "$PAGE sent ${page.length} characters"
         },
         Check("HTTP/3") {
-            val trace = Shop.fetchPage(HTTP3_PAGE, http3 = true)
-            if ("http=http/3" !in trace.lines()) error("$HTTP3_PAGE sent something else: ${trace.take(200)}")
-            "www.cloudflare.com answered over HTTP/3"
+            val url = "https://$HTTP3_SITE/robots.txt"
+            val rules = Shop.fetchPage(url, http3 = true)          // an error if the answer came over anything else
+            if ("User-agent: *" !in rules.lines()) error("$url sent something else: ${rules.take(200)}")
+            "$HTTP3_SITE answered over HTTP/3"
         },
         Check("SQLite") {
             val count = Shop.savePage(PAGE, page)

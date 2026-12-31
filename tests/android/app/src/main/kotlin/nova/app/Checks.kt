@@ -122,7 +122,7 @@ object Checks {
         },
         check("tlsOnlyTheseRoots") {
             has("sni=$SHOP", tls("good", trust = "only"))
-            has(UNKNOWN, errorOf { Androidlib.tls("www.cloudflare.com", 443, null, servers.getString("ca"), "only") })
+            has(UNKNOWN, errorOf { Androidlib.tls(PUBLIC, 443, null, servers.getString("ca"), "only") })
         },
         check("tlsInsecure13") { has("TLSv1.3 ", tls("expired", "example.com", null, "all")) },
         check("tlsInsecure12") { has("sslmode=verify-full", errorOf { tls("good12", roots = null, trust = "all") }) },
@@ -161,13 +161,13 @@ object Checks {
             }
         },
         check("publicSites") {                     // with the certificates that Android has, and its own ALPN and HTTP/3
-            has("HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 1))
-            has(if (has13) "HTTP/2 " else "HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 2))
-            has("HTTP/3 ", Androidlib.httpGet("https://www.cloudflare.com/", 3))
+            has("HTTP/1.1 200 ", Androidlib.httpGet("https://$PUBLIC/robots.txt", 1))
+            has(if (has13) "HTTP/2 200 " else "HTTP/1.1 200 ", Androidlib.httpGet("https://$PUBLIC/robots.txt", 2))
+            has("HTTP/3 200 ", Androidlib.httpGet("https://$PUBLIC/robots.txt", 3))
         },
         check("networkSettings") {                 // res/xml/network_security.xml has the wrong key for this host
             for (version in 1L..3L)
-                has("Pin verification failed", errorOf { Androidlib.httpGet("https://www.google.com/robots.txt", version) })
+                has("Pin verification failed", errorOf { Androidlib.httpGet("https://$WRONG_PIN/generate_204", version) })
         },
         check("https") {
             val web = "https://$HOST:${port("web")}/hello"
@@ -177,7 +177,7 @@ object Checks {
             same("HTTP/1.1 200 hello 1", Androidlib.httpGet("$web?name=1", 1))
             same("HTTP/${if (has13) "2" else "1.1"} 200 hello 2", Androidlib.httpGet("$web?name=2", 2))
             has(OTHER_NAME + HOST, errorOf { Androidlib.httpGet("https://$HOST:${port("webOther")}/hello", 2) })
-            has("HTTP/1.1 ", Androidlib.httpGet("https://www.cloudflare.com/", 1))                // still trusted too
+            has("HTTP/1.1 200 ", Androidlib.httpGet("https://$PUBLIC/robots.txt", 1))             // still trusted too
         },
         check("verifyChain") {
             same("HTTP/3 200 hello 3", Androidlib.httpGet("https://$HOST:${port("webUdp")}/hello?name=3", 3))
@@ -239,14 +239,18 @@ object Checks {
     private val offline: Map<String, (Context) -> Unit> = linkedMapOf(
         check("noInternetPermission") { context ->
             Androidlib.init(context)
-            has(NO_PERMISSION, errorOf { Androidlib.lookup("www.cloudflare.com") })
+            has(NO_PERMISSION, errorOf { Androidlib.lookup(PUBLIC) })
             has(NO_PERMISSION, errorOf { Androidlib.sendUdp(HOST, 9) })
-            for (host in listOf("www.cloudflare.com", HOST)) for (version in listOf(1L, 3L))
+            for (host in listOf(PUBLIC, HOST)) for (version in listOf(1L, 3L))
                 has(NO_PERMISSION, errorOf { Androidlib.httpGet("https://$host/", version) })
-            for (host in listOf("www.cloudflare.com", HOST))
+            for (host in listOf(PUBLIC, HOST))
                 has(NO_PERMISSION, errorOf { Androidlib.database("postgres://$host/shop") })
         },
     )
+
+    // a site with HTTP/1.1, 2 and 3 whose certificate Android 7 knows too, and one that the app has the wrong key for
+    private const val PUBLIC = "www.google.com"
+    private const val WRONG_PIN = "www.gstatic.com"
 
     // the servers of tests/android/tls_servers.py, on the machine that runs the emulator
     private const val HOST = "10.0.2.2"

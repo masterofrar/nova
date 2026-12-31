@@ -161,7 +161,7 @@ def main():
     if runs()[-1][-1].endswith(" passed"):
         raise SystemExit("the run was over before the phone was turned")
     lines = finish(run, CHECKS - 2)
-    for name, site in (("HTTPS", "https://example.com/"), ("HTTP/3", "https://www.cloudflare.com/")):
+    for name, site in (("HTTPS", "https://example.com/"), ("HTTP/3", "https://www.google.com/")):
         if not any(line.startswith(f"FAIL {name}: {site}") for line in lines):
             raise SystemExit(f"{name} should fail and name {site}")
     if shell(f"pidof {APP}") != process:

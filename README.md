@@ -1424,6 +1424,11 @@ Good to know:
   Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
   settings. For them the system's certificates are read once each time the app starts, so a later
   change in the phone's settings counts from the next start.
+- **An old phone can refuse a site that a new one accepts**, with "its issuer isn't known". Android 7
+  doesn't know newer certificate issuers, such as the one that www.cloudflare.com used in December
+  2026. If the server is yours, give it a certificate chain from an issuer that old phones know;
+  otherwise pass the issuer's root certificate to `Http.trust(pem)`, which has the effect on pins
+  that the next point describes.
 - **`Http.trust(pem)` is for every request of the library**, not only for the server that needs it:
   from then on none of the library's `Http` requests follows the app's network security settings,
   so one private CA turns off the certificate pins for all hosts. To keep them, use `trust()` on
