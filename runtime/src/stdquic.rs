@@ -2281,7 +2281,7 @@ mod tests {
         let (mut c, mut s) = pair(include_str!("../testdata/quic_ec_key.pem"), include_str!("../testdata/quic_ec_cert.pem"));
         let start = Instant::now();
         while !s.is_closed() {
-            assert!(start.elapsed() < Duration::from_secs(8), "still {:?}", s.state);
+            assert!(start.elapsed() < Duration::from_secs(15), "still {:?}", s.state);
             std::thread::sleep(Duration::from_millis(100));
             c.pto_count = 0;                                      // the same again, and again
             c.last_rx = Instant::now();

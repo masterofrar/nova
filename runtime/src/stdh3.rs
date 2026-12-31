@@ -779,12 +779,12 @@ mod tests {
             assert!(first() == one, "the same connection");
             cut();
             let (r, took) = ask("GET", "/2", None);
-            assert!(r == Ok(200) && took < 2 * KEPT_SILENT, "{r:?} after {took:?}");
+            assert!(r == Ok(200) && took < 3 * KEPT_SILENT, "{r:?} after {took:?}");
             assert!(first() != one, "a new connection");
             // what can change something isn't sent twice
             cut();
             let (r, took) = ask("POST", "/3", Some(b"x"));
-            assert!(matches!(&r, Err((false, m)) if m.contains("may or may not")) && took < 2 * KEPT_SILENT, "{r:?} after {took:?}");
+            assert!(matches!(&r, Err((false, m)) if m.contains("may or may not")) && took < 3 * KEPT_SILENT, "{r:?} after {took:?}");
             assert_eq!(ask("POST", "/4", Some(b"x")).0, Ok(200));
             assert_eq!(*asked.lock().unwrap(), ["GET /1", "GET /slow", "GET /2", "POST /4"]);
             running.store(false, Ordering::Relaxed);

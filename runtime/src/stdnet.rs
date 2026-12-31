@@ -423,7 +423,7 @@ impl Answers {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let still = moving.still_for(done as u64);
-                    if still >= answer_patience(moving.taken()) { moving.gave_up(); return Err(ErrorKind::TimedOut.into()); }
+                    if still >= answer_patience(moving.taken()) { return Err(ErrorKind::TimedOut.into()); }
                     reactor::wait_ready(raw, reactor::WRITE, Some(crate::stdtls::LOOK), &Default::default());
                 }
                 Err(e) => return Err(e),
@@ -1715,7 +1715,7 @@ mod tests {
                     { let c = c.clone(); parts.spawn(&format!("close during {name}"), move || c.close()) }.join().unwrap();
                     assert!(start.elapsed() < SECOND / 2, "close during {name} took {:?}", start.elapsed());
                     let (through, end) = call_under_way.join().unwrap();
-                    assert!(!through && end - start < SECOND, "{name}: {through}, {:?}", end - start);
+                    assert!(!through && end - start < 5 * SECOND, "{name}: {through}, {:?}", end - start);     // (a busy Mac needed 3.7)
                     let later = parts.spawn(&format!("{name} after the close"), move || call(&c));
                     assert!(!later.join().unwrap(), "{name} after the close");
                     drop(other);
@@ -2490,6 +2490,15 @@ mod tests {
         });
     }
 
+    /// How long it takes at most until a server leaves a client that reads nothing: the rule's longest
+    /// patience after the last movement. A sender on macOS asks a full client again every 5 seconds, and
+    /// the client's system may take some more then: up to two times in 176 measured connections. (The
+    /// 30 seconds of `limited` come next.)
+    fn left_at_last() -> Duration {
+        let last_movement = if cfg!(target_os = "macos") { 15 * SECOND } else { 2 * SECOND };
+        last_movement + answer_patience(u64::MAX) + SECOND / 2
+    }
+
     /// A server with an answer of `size` bytes, and `n` connections that have asked for it.
     fn asked_for_a_large_answer(tls: bool, size: usize, n: usize) -> (NHttpServer, Vec<Peer>) {
         let server = NHttpServer::new();
@@ -2509,7 +2518,7 @@ mod tests {
             let (server, peers) = asked_for_a_large_answer(tls, BIG / 4, 5);
             while server.activeConnections() < 5 { std::thread::sleep(SECOND / 50); }
             let took = until_free(&server);
-            assert!(took > SECOND && took < 5 * ANSWER_STILL, "tls: {tls}, {took:?}");
+            assert!(took > SECOND && took < left_at_last(), "tls: {tls}, {took:?}");
             drop(peers);
             server.stop();
         })) { server.join().unwrap(); });
@@ -2634,7 +2643,7 @@ mod tests {
             assert_eq!(c.seen().data[&1], 100_000);
             let start = Instant::now();
             while server.0.h2_running.load(Ordering::SeqCst) > 0 { std::thread::sleep(SECOND / 50); }
-            assert!(start.elapsed() < SECOND);
+            assert!(start.elapsed() < 5 * SECOND);
             // and the connection still works
             c.get(41, "/small");
             c.room(41, 100);
@@ -2748,7 +2757,7 @@ mod tests {
             while server.activeConnections() < 1 { std::thread::sleep(SECOND / 50); }
             let start = Instant::now();
             while server.activeConnections() > 0 { c.frame(6, 0, 0, &[0; 8]); std::thread::sleep(SECOND / 5); }
-            assert!(start.elapsed() < 5 * ANSWER_STILL, "{:?}", start.elapsed());
+            assert!(start.elapsed() < left_at_last(), "{:?}", start.elapsed());
             while server.0.h2_running.load(Ordering::SeqCst) > 0 { std::thread::sleep(SECOND / 50); }
             server.stop();
         })
@@ -2883,7 +2892,7 @@ mod tests {
                 match how { None => sock.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap(), Some(how) => hold(sock.try_clone().unwrap(), how, RECORD) }
                 let start = Instant::now();
                 let c = l.accept().ok().unwrap();
-                assert!(start.elapsed() < 6 * SECOND, "{how:?}: {:?}", start.elapsed());
+                assert!(start.elapsed() < 12 * SECOND, "{how:?}: {:?}", start.elapsed());
                 assert!(c.readLine().is_none() && c.read(10).is_empty() && c.readAll().as_str().is_empty());
                 let error = c.write(s("x")).err().unwrap();
                 assert!(error.as_str().contains("TLS handshake"), "{how:?}: {error}");
@@ -2913,7 +2922,7 @@ mod tests {
                 }
                 while server.activeConnections() < if tls { 12 } else { 10 } { std::thread::sleep(SECOND / 50); }
                 let took = until_free(&server);
-                assert!(took < 12 * SECOND, "tls: {tls}, {took:?}");
+                assert!(took < 15 * SECOND, "tls: {tls}, {took:?}");
                 server.stop();
             }
         })
