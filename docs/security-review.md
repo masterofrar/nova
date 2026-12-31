@@ -173,7 +173,8 @@ window, reads slowly, and makes no new room for two minutes. A connection on whi
 same time, and one that is idle, with no request running, after about 120 seconds. A server runs at most 1,024 requests over HTTP/2 at once. When it is full,
 each connection may still run two, so that a few hostile clients can't shut out the others; the rest are
 refused in the way that tells a client to ask again. What stays: a client that opens its room by a few
-bytes now and then keeps its threads, as a slow reader does.
+bytes now and then keeps its threads, as a slow reader does. One connection can hold 200 of them this
+way, so six can fill the limit; other clients over HTTP/2 then get two requests at a time.
 
 **Redirects took credentials to other servers.** The HTTP client sent all headers of a request again
 wherever a redirect led: `Authorization` and `Cookie` went to other hosts and ports, and from
