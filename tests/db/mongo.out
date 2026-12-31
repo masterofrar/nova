@@ -1,0 +1,18 @@
+id is an ObjectId: true
+inserted 2
+count 3
+[ana, cy]
+1
+"سلام 👋" 31 true
+null
+big: 1099511627776
+updated 1
+updated 3
+27
+{"$date":"2024-05-06T07:08:09.500Z"}
+deleted 1 then 3
+count 0
+1.0
+true
+wrong password: true
+cursor: 250

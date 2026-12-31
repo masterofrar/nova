@@ -1,0 +1,5 @@
+// expect: `?` can only be used in a lambda whose type says it returns a Result
+fun parse(s: String): Result<Int, String> = Ok(1)
+fun main() {
+    listOf("1").forEach { s -> println(parse(s)?) }
+}

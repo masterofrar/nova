@@ -1,0 +1,35 @@
+// Redis: run by tests/run_tests.py when NOVA_TEST_REDIS is a URL (or a local redis-server can start)
+fun main() {
+    val url = Os.env("NOVA_TEST_REDIS")!!
+    val r = Redis.connect(url)!!
+    r.delete("nova:k", "nova:n", "nova:h", "nova:l", "nova:ttl")!!
+    r.set("nova:k", "سلام 👋")!!
+    println(r.get("nova:k")!!)
+    println(r.get("nova:missing")!!)
+    println("exists: ${r.exists("nova:k")!!} ${r.exists("nova:missing")!!}")
+    println("counter: ${r.increment("nova:n")!!} ${r.increment("nova:n", 10)!!}")
+    r.set("nova:ttl", "soon gone", 300.ms)!!
+    println("before: ${r.get("nova:ttl")!!}")
+    sleep(700)
+    println("after: ${r.get("nova:ttl")!!}")
+    r.hashSet("nova:h", "name", "ana")!!
+    r.hashSet("nova:h", "city", "Baghdad")!!
+    println(r.hashGet("nova:h", "city")!!)
+    println(r.hashGetAll("nova:h")!!.size)
+    println("list: ${r.listPush("nova:l", "a")!!} ${r.listPush("nova:l", "b")!!} ${r.listPop("nova:l")!!}")
+    println(r.command("PING")!!)
+    println(r.command("NOVA-NOT-A-COMMAND").errorOrNull()!!.startsWith("redis: ERR unknown command"))
+    println("deleted ${r.delete("nova:k", "nova:n", "nova:h", "nova:l", "nova:missing")!!}")
+    val at = url.indexOf("@")
+    val bad = Redis.connect("redis://:not-the-password" + url.substring(at))
+    println("wrong password: ${bad.errorOrNull()!!.contains("WRONGPASS") || bad.errorOrNull()!!.contains("invalid password")}")
+    var threads: List<Thread<Unit>> = []
+    for (k in 1..8) {
+        threads.add(spawn {
+            val _ = r.increment("nova:shared")!!
+        })
+    }
+    threads.joinAll()
+    println("from 8 threads: ${r.get("nova:shared")!!}")
+    r.delete("nova:shared")!!
+}

@@ -1,0 +1,42 @@
+// MongoDB: run by tests/run_tests.py when NOVA_TEST_MONGO is a URL (CI starts a mongo:7 container)
+fun j(text: String): Json = Json.parse(text)!!
+
+fun main() {
+    val url = Os.env("NOVA_TEST_MONGO")!!
+    val m = Mongo.connect(url)!!
+    val people = m.collection("nova", "people")
+    people.drop()!!
+    val id = people.insertOne(j("""{"name": "ana", "age": 31, "city": "Baghdad", "note": "سلام 👋"}"""))!!
+    println("id is an ObjectId: ${id.get("\$oid") != null}")
+    println("inserted ${people.insertMany([j("""{"name": "bob", "age": 25}"""), j("""{"name": "cy", "age": 40, "big": 1099511627776}""")])!!}")
+    println("count ${people.count()!!}")
+    val older = people.find(j("""{"age": {"$gte": 30}}"""))!!
+    println(older.map { it.get("name")!!.asString()!! }.sorted())
+    println(people.find(limit = 1)!!.size)
+    val ana = people.findOne(j("""{"name": "ana"}"""))!!!!
+    println("${ana.get("note")} ${ana.get("age")} ${ana.get("_id") == id}")
+    println(people.findOne(j("""{"name": "nobody"}"""))!!)
+    println("big: ${people.findOne(j("""{"name": "cy"}"""))!!!!.get("big")}")
+    println("updated ${people.updateOne(j("""{"name": "bob"}"""), j("""{"$set": {"age": 26}}"""))!!}")
+    println("updated ${people.updateMany(j("{}"), j("""{"$inc": {"age": 1}}"""))!!}")
+    println(people.findOne(j("""{"name": "bob"}"""))!!!!.get("age"))
+    people.insertOne(j("""{"name": "when", "at": {"$date": "2024-05-06T07:08:09.5Z"}}"""))!!
+    println(people.findOne(j("""{"name": "when"}"""))!!!!.get("at"))
+    println("deleted ${people.deleteOne(j("""{"name": "when"}"""))!!} then ${people.deleteMany(j("""{"age": {"$lt": 100}}"""))!!}")
+    println("count ${people.count()!!}")
+    println(m.command("admin", j("""{"ping": 1}"""))!!.get("ok"))
+    println(people.find(j("""{"$bad": 1}""")).errorOrNull()!!.startsWith("mongo: "))
+    val at = url.indexOf("@")
+    val colon = url.substring(0, at).lastIndexOf(":")
+    val bad = Mongo.connect(url.substring(0, colon + 1) + "not-the-password" + url.substring(at))
+    println("wrong password: ${bad.errorOrNull()!!.contains("Authentication failed")}")
+    // many results: the client follows the cursor (getMore)
+    val many = m.collection("nova", "many")
+    many.drop()!!
+    var docs: List<Json> = []
+    for (i in 1..250) docs.add(Json.obj().set("i", i))
+    many.insertMany(docs)!!
+    println("cursor: ${many.find()!!.size}")
+    many.drop()!!
+    people.drop()!!
+}

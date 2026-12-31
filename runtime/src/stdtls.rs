@@ -52,6 +52,8 @@ pub struct ClientOptions {
     pub insecure: bool,                  // don't check the certificate at all (testing only)
     pub alpn: Vec<String>,
     pub server_name: Option<String>,     // check the certificate against this name instead of the host
+    pub system_tls: bool,                // always the system's TLS (never Nova's own TLS 1.3 client)
+    pub max_tls12: bool,                 // TLS 1.2 at most (SQL Server's TLS inside TDS 7.4)
 }
 
 /// A server's certificate chain and private key.
@@ -90,7 +92,7 @@ impl TlsStream {
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
         let mut sock = sock;
-        if use_tls13() {
+        if use_tls13() && !opts.system_tls {
             // Nova's own TLS 1.3 client (macOS: Apple's SecureTransport has no TLS 1.3)
             match crate::stdtls13::client(&sock, host, opts, verify13) {
                 Ok(engine) => {
@@ -456,6 +458,7 @@ pub mod openssl {
             let ctx = Ctx(ctx);
             unsafe {
                 (a.SSL_CTX_ctrl)(ctx.0, 123, 0x0303, std::ptr::null_mut());     // at least TLS 1.2
+                if opts.max_tls12 { (a.SSL_CTX_ctrl)(ctx.0, 124, 0x0303, std::ptr::null_mut()); }   // and at most
                 (a.SSL_CTX_set_options)(ctx.0, 1 << 7);                         // a missing close_notify is EOF
                 if !opts.only_these_roots { (a.SSL_CTX_set_default_verify_paths)(ctx.0); }
                 (a.SSL_CTX_set_verify)(ctx.0, if opts.insecure { 0 } else { 1 }, std::ptr::null_mut());
@@ -467,7 +470,7 @@ pub mod openssl {
             }
             Ok(ctx)
         };
-        if opts.roots_pem.is_empty() && !opts.insecure && opts.alpn.is_empty() && !opts.only_these_roots {
+        if opts.roots_pem.is_empty() && !opts.insecure && opts.alpn.is_empty() && !opts.only_these_roots && !opts.max_tls12 {
             static DEFAULT: std::sync::OnceLock<Result<Arc<Ctx>, String>> = std::sync::OnceLock::new();
             return DEFAULT.get_or_init(|| make(opts).map(Arc::new)).clone();
         }
@@ -784,12 +787,15 @@ pub mod schannel {
     unsafe impl Sync for Cred {}
     impl Drop for Cred { fn drop(&mut self) { unsafe { FreeCredentialsHandle(&mut self.0) }; } }
 
-    fn acquire(outbound: bool, certs: &[P], flags: u32) -> Result<Cred, String> {
+    fn acquire(outbound: bool, certs: &[P], flags: u32) -> Result<Cred, String> { acquire_with(outbound, certs, flags, 0) }
+
+    /// `protocols`: SP_PROT_* bits to allow (0: the system's choice).
+    fn acquire_with(outbound: bool, certs: &[P], flags: u32, protocols: u32) -> Result<Cred, String> {
         let package = wide("Microsoft Unified Security Protocol Provider");
         let cred = SchannelCred {
             dwVersion: 4, cCreds: certs.len() as u32, paCred: if certs.is_empty() { std::ptr::null() } else { certs.as_ptr() },
             hRootStore: std::ptr::null_mut(), cMappers: 0, aphMappers: std::ptr::null_mut(), cSupportedAlgs: 0,
-            palgSupportedAlgs: std::ptr::null_mut(), grbitEnabledProtocols: 0, dwMinimumCipherStrength: 0,
+            palgSupportedAlgs: std::ptr::null_mut(), grbitEnabledProtocols: protocols, dwMinimumCipherStrength: 0,
             dwMaximumCipherStrength: 0, dwSessionLifespan: 0, dwFlags: flags, dwCredFormat: 0,
         };
         let mut h = SecHandle { lower: 0, upper: 0 };
@@ -991,7 +997,8 @@ pub mod schannel {
         let manual = opts.insecure || !opts.roots_pem.is_empty();
         // SCH_CRED_NO_DEFAULT_CREDS | (manual: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK)
         let flags = 0x10 | if manual { 0x8 | 0x4 } else { 0 };
-        let cred = Arc::new(acquire(true, &[], flags)?);
+        // SP_PROT_TLS1_2_CLIENT when the caller wants TLS 1.2 at most
+        let cred = Arc::new(acquire_with(true, &[], flags, if opts.max_tls12 { 0x800 } else { 0 })?);
         let name = opts.server_name.as_deref().unwrap_or(host).to_string();
         let target = wide(&name);
         let mut ctx = SecHandle { lower: 0, upper: 0 };
@@ -1211,6 +1218,7 @@ pub mod apple {
         fn SSLSetConnection(ctx: P, conn: CP) -> i32;
         fn SSLSetPeerDomainName(ctx: P, name: *const u8, len: usize) -> i32;
         fn SSLSetProtocolVersionMin(ctx: P, v: i32) -> i32;
+        fn SSLSetProtocolVersionMax(ctx: P, v: i32) -> i32;
         fn SSLSetSessionOption(ctx: P, opt: i32, v: u8) -> i32;
         fn SSLHandshake(ctx: P) -> i32;
         fn SSLRead(ctx: P, data: P, len: usize, done: *mut usize) -> i32;
@@ -1404,6 +1412,7 @@ pub mod apple {
             SSLSetConnection(ctx, &*st.io as *const IoState as CP);
             if name.parse::<std::net::IpAddr>().is_err() || !manual { SSLSetPeerDomainName(ctx, name.as_ptr(), name.len()); }
             SSLSetProtocolVersionMin(ctx, 8);                    // TLS 1.2
+            if opts.max_tls12 { SSLSetProtocolVersionMax(ctx, 8); }
             if manual { SSLSetSessionOption(ctx, 0, 1); }        // stop after the server's certificate: we check it
             if !opts.alpn.is_empty() {
                 let strs: Vec<P> = opts.alpn.iter().map(|p| cfstr(p)).collect();

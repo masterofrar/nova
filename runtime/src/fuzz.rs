@@ -256,7 +256,7 @@ fn fuzz_quic_and_http3() {
     use crate::stdquic::{Conn, ServerIdentity, route};
     use crate::stdtls::ClientOptions;
     fn accept_any(_: &[Vec<u8>], _: &str, _: &ClientOptions) -> Result<(), String> { Ok(()) }
-    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None };
+    let opts = ClientOptions { roots_pem: vec![], only_these_roots: false, insecure: false, alpn: vec!["h3".into()], server_name: None, system_tls: false, max_tls12: false };
     let id = std::sync::Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
     // datagrams of a real handshake, and the TLS messages in them
     let mut c = Conn::client("localhost", opts.clone(), accept_any, None);
@@ -330,4 +330,218 @@ fn fuzz_pkcs12() {
     let seeds = vec![include_bytes!("../testdata/p12_aes.p12").to_vec(), include_bytes!("../testdata/p12_legacy.p12").to_vec(),
                      include_bytes!("../testdata/p12_3des.p12").to_vec(), include_bytes!("../testdata/p12_nomac.p12").to_vec()];
     fuzz("pkcs12", &seeds, |b| { let _ = crate::stdpkcs12::parse(b, "nova"); });
+}
+
+/// Each input is what a made-up database server sends (all at once, then it hangs up);
+/// `client(port)` connects to it and runs a few calls. It may fail, but never panic or hang.
+fn fuzz_server(name: &str, seeds: &[Vec<u8>], client: impl Fn(u16)) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for reply in rx {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(&reply);
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+        }
+    });
+    let n = (iterations() / 10).max(50);
+    let mut rng = Rng::new(name.len() as u64 * 977);
+    for i in 0..n + seeds.len() {
+        let input = if i < seeds.len() { seeds[i].clone() } else { mutate(&mut rng, &seeds[i % seeds.len()]) };
+        tx.send(input.clone()).unwrap();
+        if catch_unwind(AssertUnwindSafe(|| client(port))).is_err() {
+            let hex: String = input.iter().take(512).map(|b| format!("{:02x}", b)).collect();
+            panic!("{}: panicked on input #{} ({} bytes): {}", name, i, input.len(), hex);
+        }
+    }
+}
+
+fn pg_msg(t: u8, body: &[u8]) -> Vec<u8> { let mut m = vec![t]; m.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes()); m.extend_from_slice(body); m }
+
+#[test]
+fn fuzz_postgres() {
+    let mut start = pg_msg(b'R', &[0, 0, 0, 0]);
+    start.extend(pg_msg(b'S', b"server_version\x0016.1\x00"));
+    start.extend(pg_msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+    start.extend(pg_msg(b'Z', b"I"));
+    let mut q = start.clone();
+    q.extend(pg_msg(b'1', &[]));
+    q.extend(pg_msg(b'2', &[]));
+    let mut desc = vec![0, 2];
+    for (name, oid) in [("id", 23u32), ("name", 25)] {
+        desc.extend_from_slice(name.as_bytes()); desc.push(0);
+        desc.extend_from_slice(&[0, 0, 0, 0, 0, 0]); desc.extend_from_slice(&oid.to_be_bytes()); desc.extend_from_slice(&[0, 4, 255, 255, 255, 255, 0, 0]);
+    }
+    q.extend(pg_msg(b'T', &desc));
+    q.extend(pg_msg(b'D', &[0, 2, 0, 0, 0, 2, b'4', b'2', 255, 255, 255, 255]));
+    q.extend(pg_msg(b'C', b"SELECT 1\x00"));
+    q.extend(pg_msg(b'Z', b"I"));
+    let mut err = start.clone();
+    err.extend(pg_msg(b'E', b"SERROR\x00C42601\x00Msyntax error\x00\x00"));
+    err.extend(pg_msg(b'Z', b"I"));
+    let mut sasl = pg_msg(b'R', b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+    sasl.extend(pg_msg(b'R', b"\x00\x00\x00\x0br=abc,s=QSXCR+Q6sek8bf92,i=4096"));
+    // the first seed is a whole good conversation
+    let ok = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("postgres", &[q.clone(), q.clone()], |port| {
+        let url = format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if ok.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"id":42,"name":null}"#);     // the seed itself works
+        }
+    });
+    fuzz_server("postgres", &[q, err, sasl], |port| {
+        let url = format!("postgres://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1&connectTimeout=1", port);
+        if let Ok(mut c) = crate::stdsql::open_driver(&url) {
+            let _ = c.query("select ?", &[crate::NJson::ofInt(1)]);
+            let _ = c.execute("x", &[]);
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![b"SERROR\x00C42601\x00Msyntax\x00\x00".to_vec(), b"r=abc,s=QSXCR+Q6sek8bf92,i=4096".to_vec(), b"2024-01-02 03:04:05+03".to_vec()];
+    fuzz("postgres values", &seeds, crate::stdpg::fuzz_messages);
+}
+
+fn my_pkt(seq: u8, body: &[u8]) -> Vec<u8> { let mut m = (body.len() as u32).to_le_bytes()[..3].to_vec(); m.push(seq); m.extend_from_slice(body); m }
+fn my_col(name: &str, charset: u16, ty: u8, length: u32) -> Vec<u8> {
+    let mut c = vec![];
+    for s in ["def", "db", "t", "t", name, name] { c.push(s.len() as u8); c.extend_from_slice(s.as_bytes()); }
+    c.push(0x0c); c.extend_from_slice(&charset.to_le_bytes()); c.extend_from_slice(&length.to_le_bytes()); c.push(ty); c.extend_from_slice(&[0, 0, 0, 0, 0]);
+    c
+}
+
+#[test]
+fn fuzz_mysql() {
+    let mut hs = vec![10];
+    hs.extend_from_slice(b"8.4.0\0");
+    hs.extend_from_slice(&7u32.to_le_bytes());
+    hs.extend_from_slice(b"abcdefgh\0");
+    hs.extend_from_slice(&0xf7ffu16.to_le_bytes()); hs.push(45); hs.extend_from_slice(&2u16.to_le_bytes());
+    hs.extend_from_slice(&0x81ffu16.to_le_bytes()); hs.push(21); hs.extend_from_slice(&[0; 10]);
+    hs.extend_from_slice(b"ijklmnopqrst\0mysql_native_password\0");
+    let eof = |seq| my_pkt(seq, &[0xfe, 0, 0, 2, 0]);
+    let mut conv = my_pkt(0, &hs);
+    conv.extend(my_pkt(2, &[0, 0, 0, 2, 0, 0, 0]));
+    // prepare: statement 1, one column, one parameter
+    conv.extend(my_pkt(1, &[0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]));
+    conv.extend(my_pkt(2, &my_col("?", 63, 0x08, 21)));
+    conv.extend(eof(3));
+    conv.extend(my_pkt(4, &my_col("n", 63, 0x08, 21)));
+    conv.extend(eof(5));
+    // execute: a result set with one row
+    conv.extend(my_pkt(1, &[2]));
+    conv.extend(my_pkt(2, &my_col("n", 63, 0x08, 21)));
+    conv.extend(my_pkt(3, &my_col("s", 45, 0xfd, 400)));
+    conv.extend(eof(4));
+    let mut row = vec![0, 0];
+    row.extend_from_slice(&42i64.to_le_bytes());
+    row.push(2); row.extend_from_slice(b"hi");
+    conv.extend(my_pkt(5, &row));
+    conv.extend(eof(6));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let mut switch = my_pkt(0, &hs);
+    switch.extend(my_pkt(2, b"\xfecaching_sha2_password\0abcdefghijklmnopqrst\0"));
+    switch.extend(my_pkt(4, b"\x01\x04"));
+    switch.extend(my_pkt(6, b"\x01-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----\n"));
+    let mut err = my_pkt(0, &hs);
+    err.extend(my_pkt(2, b"\xff\x15\x04#28000Access denied for user"));
+    fuzz_server("mysql", &[conv.clone(), conv, switch, err], |port| {
+        let url = format!("mysql://u:p@127.0.0.1:{}/d?sslmode=disable&timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"n":42,"s":"hi"}"#);     // the seed itself works
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![my_col("x", 45, 0xfd, 10), vec![11, 0xe8, 7, 5, 6, 7, 8, 9, 0x20, 0xa1, 7, 0], b"\x0512.50".to_vec()];
+    fuzz("mysql values", &seeds, crate::stdmysql::fuzz_values);
+}
+
+fn tds_pkt(body: &[u8]) -> Vec<u8> { let mut m = vec![0x04, 1]; m.extend_from_slice(&((body.len() + 8) as u16).to_be_bytes()); m.extend_from_slice(&[0, 0, 1, 0]); m.extend_from_slice(body); m }
+fn u16s(s: &str) -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() }
+
+#[test]
+fn fuzz_sqlserver() {
+    // PRELOGIN answer: version, then encryption "not supported"
+    let pre = tds_pkt(&[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+    let done = |count: u64| { let mut d = vec![0xfd, 0x10, 0, 0xc1, 0]; d.extend_from_slice(&count.to_le_bytes()); d };
+    let mut login = vec![0xad, 4, 0, 1, 2, 3, 4];      // LOGINACK (contents skipped)
+    login.extend(done(0));
+    let mut rows = vec![0x81, 2, 0];
+    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x26, 8]);
+    rows.push(1); rows.extend(u16s("n"));
+    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xe7, 0x40, 0x1f, 0x09, 0x04, 0xd0, 0x00, 0x34]);
+    rows.push(1); rows.extend(u16s("s"));
+    rows.extend_from_slice(&[0xd1, 8]); rows.extend_from_slice(&42i64.to_le_bytes());
+    rows.extend_from_slice(&4u16.to_le_bytes()); rows.extend(u16s("hi"));
+    rows.extend(done(1));
+    let mut conv = pre.clone();
+    conv.extend(tds_pkt(&login));
+    conv.extend(tds_pkt(&rows));
+    let mut err = vec![0xaa];
+    let msg = u16s("Login failed for user 'sa'.");
+    let mut e = 18456u32.to_le_bytes().to_vec(); e.extend_from_slice(&[1, 14]); e.extend_from_slice(&((msg.len() / 2) as u16).to_le_bytes()); e.extend(msg);
+    e.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    err.extend_from_slice(&(e.len() as u16).to_le_bytes()); err.extend(e); err.extend(done(0));
+    let mut bad = pre.clone();
+    bad.extend(tds_pkt(&err));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("sqlserver", &[conv.clone(), conv, bad], |port| {
+        let url = format!("sqlserver://sa:p@127.0.0.1:{}/master?timeout=1", port);
+        let r = crate::stdsql::open_driver(&url).and_then(|mut c| c.query("select ?", &[crate::NJson::ofInt(1)]));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"n":42,"s":"hi"}"#);     // the seed itself works
+        }
+    });
+    fuzz("sqlserver tokens", &[rows, err, login], crate::stdtds::fuzz_reply);
+}
+
+#[test]
+fn fuzz_redis() {
+    let conv = b"+OK\r\n$5\r\nhello\r\n".to_vec();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("redis", &[conv.clone(), conv, b"-WRONGPASS invalid\r\n".to_vec()], |port| {
+        let r = crate::NRedis::connect(Str::from(format!("redis://:pw@127.0.0.1:{}/0?timeout=1", port)))
+            .and_then(|c| c.get(Str::from("k")));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(r.unwrap().unwrap().as_str(), "hello");     // the seed itself works
+        }
+    });
+    let seeds: Vec<Vec<u8>> = vec![b"*3\r\n$3\r\nfoo\r\n:42\r\n_\r\n".to_vec(), b"%1\r\n+a\r\n#t\r\n".to_vec(), b"=8\r\ntxt:abcd\r\n".to_vec(), b"|1\r\n+k\r\n+v\r\n,1.5\r\n".to_vec()];
+    fuzz("redis replies", &seeds, crate::stdredis::fuzz_reply);
+}
+
+fn op_msg(doc: Vec<u8>) -> Vec<u8> {
+    let mut m = ((doc.len() + 21) as i32).to_le_bytes().to_vec();
+    m.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0]);
+    m.extend_from_slice(&2013i32.to_le_bytes());
+    m.extend_from_slice(&[0, 0, 0, 0, 0]);
+    m.extend(doc);
+    m
+}
+
+#[test]
+fn fuzz_mongo() {
+    use crate::stdmongo::Doc;
+    let hello = op_msg(Doc::new().bool("isWritablePrimary", true).i32("maxWireVersion", 21).i32("ok", 1).end());
+    let row = Doc::new().str("name", "ana").i64("n", 1 << 40).end();
+    let cursor = Doc::new().arr("firstBatch", vec![row.clone()]).i64("id", 0).str("ns", "d.c").end();
+    let mut conv = hello.clone();
+    conv.extend(op_msg(Doc::new().doc("cursor", cursor).i32("ok", 1).end()));
+    let mut err = hello.clone();
+    err.extend(op_msg(Doc::new().i32("ok", 0).str("errmsg", "unknown operator: $bad").i32("code", 2).end()));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    fuzz_server("mongo", &[conv.clone(), conv, err], |port| {
+        let r = crate::NMongo::connect(Str::from(format!("mongodb://127.0.0.1:{}/?timeout=1", port)))
+            .and_then(|m| m.collection(Str::from("d"), Str::from("c")).find(crate::NJson::parse(Str::from("{}")).unwrap(), 0));
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(crate::Show::show(&r.unwrap()[0]), r#"{"name":"ana","n":1099511627776}"#);     // the seed itself works
+        }
+    });
+    let seeds = vec![row, Doc::new().json("x", &crate::NJson::parse(Str::from(r#"{"a": [1, {"$oid": "65f0c0ffee0123456789abcd"}], "d": {"$date": "2024-01-02T03:04:05Z"}}"#)).unwrap()).end()];
+    fuzz("bson", &seeds, crate::stdmongo::fuzz_bson);
 }

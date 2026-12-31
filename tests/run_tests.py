@@ -53,6 +53,29 @@ def main():
     if os.environ.get("NOVA_NET_TESTS") == "1":      # tests that need the internet (CI sets this)
         net = os.path.join(HERE, "net")
         run_files += [os.path.join(net, n) for n in sorted(os.listdir(net))]
+    # tests/db/<name>.nv: run when NOVA_TEST_<NAME> holds a database URL (CI's service containers),
+    # or when a throwaway server can be started here (PostgreSQL, Redis)
+    dbdir = os.path.join(HERE, "db")
+    db_files = [os.path.join(dbdir, n) for n in sorted(os.listdir(dbdir)) if n.endswith(".nv")]
+    db_wanted = {os.path.basename(f)[:-3].upper() for f in db_files if flt in os.path.relpath(f, os.path.dirname(HERE))}
+    if db_wanted and not TARGET:
+        import db_servers
+        import atexit
+        atexit.register(db_servers.stop)
+        os.environ.update(db_servers.start(db_wanted))
+    require = os.environ.get("NOVA_DB_REQUIRE") == "1"      # the CI database job: a skip is a failure
+    for f in db_files:
+        rel = os.path.relpath(f, os.path.dirname(HERE))
+        if require and os.path.basename(f)[:-3].upper() in db_wanted and \
+                (not os.environ.get("NOVA_TEST_" + os.path.basename(f)[:-3].upper()) or not os.path.exists(f[:-3] + ".out")):
+            failed.append(rel)
+            print(f"  FAIL  {rel} (NOVA_DB_REQUIRE=1, but there's no server URL or no .out file)")
+            continue
+        if os.environ.get("NOVA_TEST_" + os.path.basename(f)[:-3].upper()):
+            run_files.append(f)
+        elif os.path.basename(f)[:-3].upper() in db_wanted:
+            skipped.append(os.path.relpath(f, os.path.dirname(HERE)))
+            print(f"  skip  {os.path.relpath(f, os.path.dirname(HERE))} (no {os.path.basename(f)[:-3]} server; set NOVA_TEST_{os.path.basename(f)[:-3].upper()} to a URL)")
     for path in run_files:
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
@@ -77,7 +100,7 @@ def main():
             failed.append(name)
             print(f"  FAIL  {name}")
             print("    --- expected ---\n" + "\n".join("    " + l for l in want.splitlines()))
-            print("    --- got (stdout) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
+            print(f"    --- got (stdout, exit code {p.returncode}) ---\n" + "\n".join("    " + l for l in p.stdout.splitlines()))
             if p.stderr.strip():
                 print("    --- stderr ---\n" + "\n".join("    " + l for l in p.stderr.splitlines()[:40]))
     for name in sorted(os.listdir(os.path.join(HERE, "fail"))):
@@ -238,6 +261,16 @@ def main():
         else:
             failed.append("zip/interop")
             print("  FAIL  zip/interop\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # SQL Server's TLS inside TDS packets, against a made-up server (Python's ssl module)
+    if not TARGET and (flt == "" or flt in "sqlserver/tls"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tds_fake.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1200)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    sqlserver/tls ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("sqlserver/tls")
+            print("  FAIL  sqlserver/tls\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
     # HTTP/3 against a real browser (skipped when Chrome isn't installed)
     if not TARGET and (flt == "" or flt in "http3/browser"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,

@@ -3474,7 +3474,8 @@ class Gen:
             if getattr(e.callee, "safe", False):
                 return self.safe_call(e, lambda recv: f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})")
             recv = self.recv_code(e.recv, m.is_mut)
-            return f"{recv}.{rid(m.name)}({self.gen_args(e.resolved, dyn)})"
+            fish = "" if dyn else self.native_fish(m, e)
+            return f"{recv}.{rid(m.name)}{fish}({self.gen_args(e.resolved, dyn)})"
         if k == "super" and m_owner_ref_dyn(e):
             m = e.fun
             args = self.gen_args(e.resolved)

@@ -1,0 +1,27 @@
+// ODBC: run by tests/run_tests.py when NOVA_TEST_ODBC is an odbc: URL (CI uses unixODBC with the SQLite driver)
+@derive(Json)
+data class Row(val id: Int, val name: String)
+
+fun main() {
+    val db = Db.connect(Os.env("NOVA_TEST_ODBC")!!)!!
+    println("kind: ${db.kind()}")
+    db.executeScript("drop table if exists nova_t; create table nova_t (id integer primary key, name text, f real, maybe text)")!!
+    println("inserted ${db.execute("insert into nova_t (id, name, f, maybe) values (?, ?, ?, ?)", Json.of(1), Json.of("سلام 👋 'quoted' ?"), Json.of(1.5), Json.ofNull())!!}")
+    println(db.queryOne("select id, name, f, maybe from nova_t")!!)
+    val tx = db.transaction { t ->
+        t.execute("insert into nova_t (id, name) values (?, ?)", Json.of(2), Json.of("gone"))?
+        Err("undo")
+    }
+    println("transaction: ${tx.errorOrNull()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    val kept = db.transaction { t ->
+        t.execute("insert into nova_t (id, name) values (?, ?)", Json.of(3), Json.of("kept"))?
+        Ok(1)
+    }
+    println("committed: ${kept.isOk()}, rows ${db.queryOne("select count(*) as c from nova_t")!!!!.get("c")}")
+    println(db.queryAs<Row>("select id, name from nova_t order by id")!!)
+    println("long text: ${db.queryOne("select length(?) as n", Json.of("x".repeat(20000)))!!}")
+    println(db.query("selec 1").errorOrNull()!!.startsWith("odbc: "))
+    println(db.execute("select ?", Json.of(1), Json.of(2)).errorOrNull())
+    println(Db.connect("odbc:Driver={No Such Driver}").errorOrNull()!!.startsWith("odbc: "))
+    db.executeScript("drop table nova_t")!!
+}

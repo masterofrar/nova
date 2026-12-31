@@ -14,11 +14,16 @@ class State:
     def __init__(self, moved=None, partial=None):
         self.moved = dict(moved or {})       # VarInfo -> loc of the move
         self.partial = dict(partial or {})   # (VarInfo, field path) -> loc: a field moved out
+        self.dead = False                    # control returned: nothing here flows on
 
     def copy(self):
-        return State(self.moved, self.partial)
+        st = State(self.moved, self.partial)
+        st.dead = self.dead
+        return st
 
     def merge(self, other):
+        if other.dead:
+            return                           # that branch returned, so its moves don't reach here
         for k, v in other.moved.items():
             self.moved.setdefault(k, v)
         for k, v in other.partial.items():
@@ -43,6 +48,7 @@ class Ownership:
         self.loop_vars = []    # stack of sets: vars declared inside the current loop body
         self.in_lambda = 0
         self.lambda_vars = []
+        self.defer_stack = []  # the defer blocks seen so far in each enclosing block (they run on return)
 
     def err(self, msg, loc, hint=None, note=None):
         e = NovaError(msg, loc, hint)
@@ -69,6 +75,7 @@ class Ownership:
         if d is None or d.body is None:
             return
         st = State()
+        self.defer_stack = []
         if isinstance(d.body, A.Block):
             self.block(d.body, st)
         else:
@@ -77,11 +84,15 @@ class Ownership:
     # ------------------------------------------------------------ statements
     def block(self, b, st):
         defers = []
-        for s in b.stmts:
-            if isinstance(s, A.Defer):
-                defers.append(s)
-                continue
-            self.stmt(s, st)
+        self.defer_stack.append(defers)
+        try:
+            for s in b.stmts:
+                if isinstance(s, A.Defer):
+                    defers.append(s)
+                    continue
+                self.stmt(s, st)
+        finally:
+            self.defer_stack.pop()
         for d in reversed(defers):
             # a defer block runs when the block is left, after everything else in it
             self.block(d.body, st)
@@ -126,6 +137,11 @@ class Ownership:
         elif isinstance(s, A.Return):
             if s.value is not None:
                 self.expr(s.value, st, move=True)
+            # the defer blocks registered so far run on the way out, after the moves above
+            for defers in reversed(self.defer_stack):
+                for d in reversed(defers):
+                    self.block(d.body, st.copy())
+            st.dead = True
         elif isinstance(s, A.While):
             self.loop(s.body, st, cond=s.cond)
         elif isinstance(s, A.For):
@@ -261,6 +277,8 @@ class Ownership:
                 self.block(e.els, b)
             elif e.els is not None:
                 self.expr(e.els, b, move)
+            if a.dead and b.dead:
+                st.dead = True
             st.merge(a)
             st.merge(b)
             return
@@ -287,7 +305,9 @@ class Ownership:
             self.in_lambda, self.lambda_vars = 0, []
             saved_loops = self.loop_vars
             self.loop_vars = []
+            saved_defers, self.defer_stack = self.defer_stack, []
             self.block(e.body, State())
+            self.defer_stack = saved_defers
             self.loop_vars = saved_loops
             self.in_lambda, self.lambda_vars = saved
             return
@@ -298,7 +318,11 @@ class Ownership:
             self.in_lambda += 1
             self.lambda_vars.append(set())
             inner = st.copy()
-            self.block(e.body, inner)
+            saved_defers, self.defer_stack = self.defer_stack, []     # a return in a lambda leaves only the lambda
+            try:
+                self.block(e.body, inner)
+            finally:
+                self.defer_stack = saved_defers
             self.lambda_vars.pop()
             self.in_lambda -= 1
             return

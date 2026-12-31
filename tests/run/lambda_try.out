@@ -1,0 +1,5 @@
+Ok(9)
+Err('x' isn't a number)
+Ok(big)
+Ok([1, 2])
+Ok([1, 2, 3])
