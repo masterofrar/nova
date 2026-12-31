@@ -403,6 +403,8 @@ impl TlsStream {
     }
     pub(crate) fn timeout(&self) -> Option<Duration> { *self.timeout.lock().unwrap() }
     pub fn raw(&self) -> Raw { self.raw }
+    /// How much of what was written the system (or the TLS engine) has taken so far.
+    pub(crate) fn written(&self) -> u64 { self.written.load(Ordering::Relaxed) }
 
     /// Runs a step until it's done; each wait for the socket may take as long as `timeout` says.
     pub(crate) fn drive<T>(&self, timeout: Option<Duration>, mut step: impl FnMut(&mut dyn Engine) -> Result<Io<T>, String>) -> std::io::Result<T> {
@@ -471,10 +473,9 @@ impl TlsStream {
     /// other side has taken nothing for the time that `patience` gives, knowing how much it had taken.
     pub fn write_while_it_moves(&self, mut buf: &[u8], patience: impl Fn(u64) -> Duration, all: Option<Duration>) -> std::io::Result<()> {
         let start = Instant::now();
-        let written = || self.written.load(Ordering::Relaxed);
-        let mut moving = Moving::new(self.raw, written());
+        let mut moving = Moving::new(self.raw, self.written());
         let mut left = || {
-            let still = moving.still_for(written());
+            let still = moving.still_for(self.written());
             let left = patience(moving.taken()).saturating_sub(still);
             all.map_or(left, |all| left.min(all.saturating_sub(start.elapsed())))
         };

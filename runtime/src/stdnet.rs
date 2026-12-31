@@ -379,6 +379,9 @@ const REQUEST_HEAD: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30
 /// the client that it may ask again. (Connections, and requests over HTTP/1.1, have the same limit.)
 const H2_REQUESTS: usize = if cfg!(test) { 40 } else { 1024 };
 
+/// How long an open HTTP/2 connection may be quiet.
+const H2_QUIET: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 120 });
+
 /// How long a server waits for a client that takes nothing of an answer. There's no limit for all of it.
 const ANSWER_STILL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// A client that reads this many bytes a second isn't cut off, whatever its system does.
@@ -441,6 +444,27 @@ impl Write for SharedAnswers {
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// Where HTTP/2 requests come from. The connection may be quiet for `H2_QUIET`, and it isn't quiet while
+/// requests run on it or the client takes what has been written.
+struct SharedRequests { t: Arc<TlsStream>, running: Arc<AtomicUsize>, moving: crate::stdtls::Moving }
+impl Read for SharedRequests {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut quiet_since = Instant::now();
+        loop {
+            match self.t.read_some(buf) {                       // (it looks around several times in H2_QUIET)
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    let still = self.moving.still_for(self.t.written());
+                    let now = Instant::now();
+                    if self.running.load(Ordering::SeqCst) > 0 { quiet_since = now; }
+                    if still < now - quiet_since { quiet_since = now - still; }
+                    if now - quiet_since >= H2_QUIET { return Err(e); }
+                }
+                r => return r,
+            }
+        }
+    }
 }
 
 /// A stream where each read has a time limit, `each`, and all reads between `begin` and `end` have
@@ -702,7 +726,7 @@ impl NHttpServer {
         let mut first = Timely::new(ArcTls(t.clone()), REQUEST_STEP);
         first.begin(REQUEST_HEAD);
         if first.read_exact(&mut greeting).is_err() { return t.close(); }
-        t.set_timeout(Some(Duration::from_secs(120)));
+        t.set_timeout(Some(H2_QUIET / 24));
         let me = self.clone();
         let handler: Arc<dyn Fn(crate::stdh2::H2Request) -> crate::stdh2::H2Response + Send + Sync> = Arc::new(move |r| {
             let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
@@ -714,8 +738,9 @@ impl NHttpServer {
             let resp = me.finish(me.dispatch(req), &method, &path, started, gzip_ok);
             crate::stdh2::H2Response { status: resp.0.status as u16, headers: resp.0.headers.clone(), body: resp.0.body.clone() }
         });
-        let limits = crate::stdh2::Limits { patience: answer_patience, running: self.0.h2_running.clone(), most: H2_REQUESTS };
-        crate::stdh2::serve(greeting.chain(ArcTls(t.clone())), SharedAnswers { t: t.clone(), sent: 0 }, self.0.max_body.load(Ordering::Relaxed), limits, handler);
+        let limits = crate::stdh2::Limits { patience: answer_patience, running: self.0.h2_running.clone(), most: H2_REQUESTS, own: Default::default() };
+        let requests = SharedRequests { t: t.clone(), running: limits.own.clone(), moving: crate::stdtls::Moving::new(t.raw(), t.written()) };
+        crate::stdh2::serve(greeting.chain(requests), SharedAnswers { t: t.clone(), sent: 0 }, self.0.max_body.load(Ordering::Relaxed), limits, handler);
         t.close();
     }
     pub fn port(&self) -> i64 { self.0.port.load(Ordering::Relaxed) }
@@ -2533,12 +2558,20 @@ mod tests {
         let server = NHttpServer::new();
         server.get(s("/big"), NFn(Arc::new(move |_| NHttpResponse::text(s("x".repeat(size)), 200))));
         server.get(s("/small"), NFn(Arc::new(|_| NHttpResponse::text(s("hello"), 200))));
+        server.get(s("/late"), NFn(Arc::new(|_| { std::thread::sleep(2 * H2_QUIET + SECOND); NHttpResponse::text(s("at last"), 200) })));
         let port = server.startTls(0, certificate(), s("127.0.0.1")).ok().unwrap();
         (server, port)
     }
     impl H2Client {
         /// `each`: the window of each new stream. With `gives`, it opens the windows again as it reads.
         fn new(port: i64, each: u32, reads: bool, gives: bool) -> H2Client {
+            Self::with(port, each, reads, move |conn, id, n| if gives { Self::give(conn, id, n) })
+        }
+        fn give(conn: &NTlsConnection, id: u32, n: usize) {
+            for id in [0, id] { let _ = conn.writeBytes(&crate::stdh2::frame(8, 0, id, &(n as u32).to_be_bytes())); }
+        }
+        /// `took`: what it does when it has read so much of a stream's data.
+        fn with(port: i64, each: u32, reads: bool, mut took: impl FnMut(&NTlsConnection, u32, usize) + Send + 'static) -> H2Client {
             let options = NTlsOptions(ClientOptions { alpn: vec!["h2".into()], ..unchecked().0 });
             let conn = NTlsConnection::connect(s("127.0.0.1"), port, Some(options), None).ok().unwrap();
             let seen = Arc::new(Mutex::new(H2Seen::default()));
@@ -2556,9 +2589,7 @@ mod tests {
                             if kind == 3 { seen.reset.push((id, number(&data))); }
                             if (kind == 0 || kind == 1) && flags & 1 != 0 { seen.whole.push(id); }
                         }
-                        if kind == 0 && gives && !data.is_empty() {
-                            for id in [0, id] { let _ = conn.writeBytes(&crate::stdh2::frame(8, 0, id, &(data.len() as u32).to_be_bytes())); }
-                        }
+                        if kind == 0 && !data.is_empty() { took(&conn, id, data.len()); }
                     }
                     seen.lock().unwrap().ended = true;
                 });
@@ -2635,6 +2666,74 @@ mod tests {
             c.until(|seen| seen.whole.len() + seen.reset.len() >= 12);
             assert_eq!(c.seen().reset, []);
             assert!(c.seen().data.values().copied().eq([5_000_000; 12]));
+            server.stop();
+        })
+    }
+
+    /// Many answers at once to a client that uses up what it gets slowly, in the order in which it came, and
+    /// only then makes room for more: each waits long for the data of the others.
+    #[test] fn http2_answers_wait_behind_each_other() {
+        limited(|_| {
+            const EACH: u32 = 100_000;
+            const N: u32 = 40;
+            let (server, port) = h2_server(2 * EACH as usize);
+            let (work, todo) = channel::<(NTlsConnection, u32, usize)>();
+            std::thread::spawn(move || {
+                let (start, mut used) = (Instant::now(), 0);
+                for (conn, id, n) in todo {
+                    used += n;                                         // all windows in two times the limit
+                    let due = (2 * ANSWER_STILL).mul_f64(used as f64 / (N * EACH) as f64);
+                    std::thread::sleep(due.saturating_sub(start.elapsed()));
+                    H2Client::give(&conn, id, n);
+                }
+            });
+            let c = H2Client::with(port, EACH, true, move |conn, id, n| { let _ = work.send((conn.clone(), id, n)); });
+            c.room(0, 1 << 30);
+            let start = Instant::now();
+            for i in 0..N { c.get(2 * i + 1, "/big"); }
+            c.until(|seen| seen.whole.len() + seen.reset.len() >= N as usize);
+            assert_eq!(c.seen().reset, []);
+            assert!(c.seen().data.values().all(|n| *n == 2 * EACH as usize));
+            assert!(start.elapsed() > ANSWER_STILL + SECOND, "{:?}", start.elapsed());
+            server.stop();
+        })
+    }
+
+    /// A client that has made much room may have nothing to say while a long answer is on its way.
+    #[test] fn an_http2_answer_that_moves_goes_on() {
+        limited(|_| {
+            const SIZE: usize = 40 << 20;
+            let (server, port) = h2_server(SIZE);
+            let (start, mut got, mut slowly) = (Instant::now(), 0, 0);
+            // quickly at first, then about 400 KB a second, and the rest quickly
+            let c = H2Client::with(port, 1 << 30, true, move |_, _, n| {
+                got += n;
+                if got < SIZE / 4 || start.elapsed() > 2 * H2_QUIET + SECOND { return; }
+                slowly += n as u64;
+                std::thread::sleep(Duration::from_micros(slowly * 1_000_000 / SLOW_CLIENT).saturating_sub(start.elapsed()));
+            });
+            c.room(0, 1 << 30);
+            c.get(1, "/big");
+            while { let seen = c.seen(); seen.whole.is_empty() && !seen.ended } { std::thread::sleep(SECOND / 50); }
+            assert_eq!(c.seen().data[&1], SIZE);
+            assert!(start.elapsed() > 2 * H2_QUIET, "{:?}", start.elapsed());
+            server.stop();
+        })
+    }
+
+    /// Nor has it while the server works on an answer. But a connection on which nothing happens ends.
+    #[test] fn only_a_quiet_http2_connection_ends() {
+        limited(|_| {
+            let (server, port) = h2_server(1);
+            let c = H2Client::new(port, 65535, true, false);
+            c.get(1, "/late");
+            while { let seen = c.seen(); seen.whole.is_empty() && !seen.ended } { std::thread::sleep(SECOND / 50); }
+            assert_eq!(c.seen().whole, [1]);
+            let start = Instant::now();
+            while !c.seen().ended { std::thread::sleep(SECOND / 50); }
+            let took = start.elapsed();
+            assert!(took > H2_QUIET / 2 && took < 3 * H2_QUIET, "{took:?}");
+            while server.activeConnections() > 0 { std::thread::sleep(SECOND / 50); }
             server.stop();
         })
     }

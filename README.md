@@ -293,7 +293,8 @@ val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 out o
 println(r.errorOrNull())
 ```
 
-While the error travels out, `deinit` and `defer` blocks run as usual.
+While the error travels out, `deinit` and `defer` blocks run as usual, except for `defer` blocks that
+use the object itself (`this` or its properties).
 
 ### Classes and inheritance
 
@@ -2032,8 +2033,10 @@ Standard library limits:
 - A server gives a client 10 seconds for the TLS handshake (over QUIC too), and 30 seconds for the
   first line and the headers of a request. It ends an answer when the client has taken nothing of
   it for 30 seconds (up to 120 when its system holds much that it may still have to read); as long as
-  something moves, an answer may take any time. Over HTTP/2 the same limit holds for each answer that
-  the client gives no room for, and for the whole connection when nothing moves on it. A server runs
+  something moves, an answer may take any time. Over HTTP/2 the same holds for the connection, but each
+  answer is also given up when the client makes no room for it for 30 seconds, or up to two minutes
+  while it takes other data: a client that opens a very large window and then reads slowly can lose
+  one. An HTTP/2 connection ends after about two minutes in which nothing happens on it. A server runs
   up to 1,024 HTTP/2 requests at once and asks clients to try more of them again later, but each
   connection may always run two.
 - `TlsListener.accept()` runs up to 200 handshakes side by side, so a slow client doesn't hold up the

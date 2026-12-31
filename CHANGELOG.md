@@ -51,9 +51,13 @@
   `HttpServer`, on all systems, up to 1.3.
 - An HTTP/2 client that gave no room for its answers held a thread for each of up to 100 requests on
   one connection, for as long as it sent a ping now and then. Such an answer is given up after 30
-  seconds, and so is a connection on which nothing moves. Requests over HTTP/2 now have a limit of
+  seconds, or up to 120 when the client takes other data meanwhile, and so is a connection on which
+  nothing moves. Requests over HTTP/2 now have a limit of
   1,024 at once, like the others. Affected: HTTPS servers, on all systems, 1.0 to 1.3 (HTTP/2 is on by
   default).
+- An HTTP/2 connection ended when the client had sent nothing for 120 seconds, also in the middle of
+  an answer or while a handler still worked on one. It now ends only when nothing happens on it for
+  that long. Affected: HTTPS servers, on all systems, 1.0 to 1.3.
 - `Http` sent the `Authorization`, `Cookie` and `Proxy-Authorization` headers of a request to
   whatever server a redirect led to, also from https:// to http://, where anyone on the way can
   read them. They now stay behind when the scheme, host or port changes (also from http:// to

@@ -452,6 +452,8 @@ pub struct Limits {
     /// The requests that run on all of the server's connections, each on a thread, and how many may.
     pub running: Arc<AtomicUsize>,
     pub most: usize,
+    /// The requests that run on this connection.
+    pub own: Arc<AtomicUsize>,
 }
 /// So many requests a client may always run on one connection, however busy the others keep the server.
 const ALWAYS: usize = 2;
@@ -462,11 +464,11 @@ const STREAMS: usize = 100;
 /// Counts a request for as long as it runs.
 struct Running([Arc<AtomicUsize>; 2]);
 impl Running {
-    fn start(own: &Arc<AtomicUsize>, limits: &Limits) -> Option<Running> {
-        let (mine, all) = (own.load(Ordering::SeqCst), limits.running.load(Ordering::SeqCst));
+    fn start(limits: &Limits) -> Option<Running> {
+        let (mine, all) = (limits.own.load(Ordering::SeqCst), limits.running.load(Ordering::SeqCst));
         if mine >= 2 * STREAMS || all >= limits.most && mine >= ALWAYS { return None; }
-        for n in [own, &limits.running] { n.fetch_add(1, Ordering::SeqCst); }
-        Some(Running([own.clone(), limits.running.clone()]))
+        for n in [&limits.own, &limits.running] { n.fetch_add(1, Ordering::SeqCst); }
+        Some(Running([limits.own.clone(), limits.running.clone()]))
     }
 }
 impl Drop for Running { fn drop(&mut self) { for n in &self.0 { n.fetch_sub(1, Ordering::SeqCst); } } }
@@ -532,8 +534,9 @@ impl<W: Write> Out<W> {
                     }
                     // Only room for this stream counts. But when the connection's window is what holds it
                     // up, other streams may have been quicker to take what the client gave.
-                    let (since, taken) = if sw > 0 { (start.max(win.conn_opened), win.conn_sent) } else { (start, sent as u64) };
-                    let left = patience(taken).saturating_sub(since.elapsed());
+                    let since = if sw > 0 { start.max(win.conn_opened) } else { start };
+                    // (what the client has to read before it gets to this stream's data is all streams')
+                    let left = patience(win.conn_sent).saturating_sub(since.elapsed());
                     if left.is_zero() { break None; }
                     win = self.cv.wait_timeout(win, left).unwrap().0;
                 }
@@ -565,7 +568,6 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize
         win: std::sync::Mutex::new(Windows { conn: 65535, conn_opened: Instant::now(), conn_sent: 0, streams: Default::default(), initial: 65535, max_frame: 16384, closed: false }),
         cv: std::sync::Condvar::new(),
     });
-    let own = Arc::new(AtomicUsize::new(0));                         // requests of this connection that run
     // our settings: 100 streams at once, a 1 MB window per stream; and a bigger connection window
     let mut settings = Vec::new();
     for (id, v) in [(3u16, STREAMS as u32), (4, 1 << 20)] { settings.extend_from_slice(&id.to_be_bytes()); settings.extend_from_slice(&v.to_be_bytes()); }
@@ -691,7 +693,7 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut r: R, w: W, max_body: usize
             if let Some(a) = authority {
                 if !req.headers.iter().any(|(n, _)| n == "host") { req.headers.push(("host".into(), a)); }
             }
-            let Some(running) = Running::start(&own, &limits) else { out.forget(sid); out.reset(sid, REFUSED_STREAM); continue };
+            let Some(running) = Running::start(&limits) else { out.forget(sid); out.reset(sid, REFUSED_STREAM); continue };
             let (out2, patience) = (out.clone(), limits.patience);
             let h = handle.clone();
             let head = req.method == "HEAD";

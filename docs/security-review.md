@@ -165,9 +165,12 @@ each answer it has room for. A server thread that had an answer and no room wait
 long as the connection lived, and a ping every two minutes kept it alive. One connection could hold a
 thread for each of 100 requests, and nothing kept a client to these 100. The threads weren't counted in the
 server's limit of 1,024 either. This affected HTTPS servers on every system up to 1.3, as HTTP/2 is on by
-default. An answer that gets no room for 30 seconds (up to 120, by the rule above) is now given up, and
-its stream reset; neither pings nor the progress of other answers count. A connection on which nothing
-moves ends in the same time. A server runs at most 1,024 requests over HTTP/2 at once. When it is full,
+default. An answer that gets no room for 30 seconds is now given up, and its stream reset. The time grows by
+the rule above to 120 seconds at most, counted by what the client has taken on the whole connection, as it
+may have to read the data of other answers first. That is the bound for an answer without room: neither
+pings nor other answers that move can extend it. It also hits an honest client that opens a very large
+window, reads slowly, and makes no new room for two minutes. A connection on which nothing moves ends in the
+same time, and one that is idle, with no request running, after about 120 seconds. A server runs at most 1,024 requests over HTTP/2 at once. When it is full,
 each connection may still run two, so that a few hostile clients can't shut out the others; the rest are
 refused in the way that tells a client to ask again. What stays: a client that opens its room by a few
 bytes now and then keeps its threads, as a slow reader does.
