@@ -113,21 +113,27 @@ pub enum ServerCert {
 
 /// Notices whether what is written to a socket moves: the system takes more of it, or the other side
 /// takes some of what the system holds.
-pub(crate) struct Moving { raw: Raw, first: u64, last: Option<((u64, i32), Instant)> }
+pub(crate) struct Moving { raw: Raw, first: u64, last: Option<((u64, i32), Instant)>, begun: Instant, log: Vec<String> }
 /// How often to look.
 pub(crate) const LOOK: Duration = Duration::from_millis(100);
 impl Moving {
     /// `written`: how much the system had taken before.
-    pub(crate) fn new(raw: Raw, written: u64) -> Moving { Moving { raw, first: written, last: None } }
+    pub(crate) fn new(raw: Raw, written: u64) -> Moving { Moving { raw, first: written, last: None, begun: Instant::now(), log: vec![] } }
     /// For how long nothing has moved, `written` bytes having been taken by the system. (The first
     /// call starts the clock.)
     pub(crate) fn still_for(&mut self, written: u64) -> Duration {
         let (now, seen) = (Instant::now(), (written, reactor::unsent(self.raw)));
         match self.last {
             Some((last, since)) if last == seen => now - since,
-            _ => { self.last = Some((seen, now)); Duration::ZERO }
+            _ => {
+                self.last = Some((seen, now));
+                let line = format!("{:.1}s:{}+{}", (now - self.begun).as_secs_f64(), self.taken() / 1000, seen.1 / 1000);
+                if self.log.len() < 200 { self.log.push(line); }
+                Duration::ZERO
+            }
         }
     }
+    pub(crate) fn gave_up(&self) { eprintln!("GAVE UP after {:.1} s; moves (at s: KB taken + KB unsent): {}", self.begun.elapsed().as_secs_f64(), self.log[self.log.len().saturating_sub(14)..].join(" ")); }
     /// How much the other side's system had taken when something last moved.
     pub(crate) fn taken(&self) -> u64 {
         self.last.map_or(0, |((written, unsent), _)| (written - self.first).saturating_sub(unsent.max(0) as u64))
@@ -477,6 +483,7 @@ impl TlsStream {
         let mut left = || {
             let still = moving.still_for(self.written());
             let left = patience(moving.taken()).saturating_sub(still);
+            if left.is_zero() && still > Duration::from_secs(2) { moving.gave_up(); }
             all.map_or(left, |all| left.min(all.saturating_sub(start.elapsed())))
         };
         let mut turn = self.turns.take_while(LOOK, || Some(left()))?;

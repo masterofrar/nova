@@ -423,7 +423,7 @@ impl Answers {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let still = moving.still_for(done as u64);
-                    if still >= answer_patience(moving.taken()) { return Err(ErrorKind::TimedOut.into()); }
+                    if still >= answer_patience(moving.taken()) { moving.gave_up(); return Err(ErrorKind::TimedOut.into()); }
                     reactor::wait_ready(raw, reactor::WRITE, Some(crate::stdtls::LOOK), &Default::default());
                 }
                 Err(e) => return Err(e),
