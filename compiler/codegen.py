@@ -1611,8 +1611,10 @@ class Gen:
         """The code of the defer blocks in these frames, innermost and latest first."""
         out = []
         for fr in reversed(frames):
-            for body in reversed(fr["items"]):
-                out.append(self.block_expr(body, None) + ";")
+            for body, guard in reversed(fr["items"]):
+                # from here on the block has run: if it fails itself, its guard mustn't run it again
+                off = f"{guard}.0 = None; " if guard else ""
+                out.append(off + self.block_expr(body, None) + ";")
         return out
 
     def frames_until(self, stop):
@@ -1657,8 +1659,7 @@ class Gen:
         for i, s in enumerate(b.stmts):
             last = i == len(b.stmts) - 1
             if isinstance(s, A.Defer):
-                frame["items"].append(s.body)
-                self.defer_panic_guard(s, pad)
+                frame["items"].append((s.body, self.defer_panic_guard(s, pad)))
                 continue
             if last and value_ty is not None and isinstance(s, A.ExprStmt) and getattr(s, "is_value", False):
                 self.emit(pad + self.marker(s.loc))
@@ -1686,7 +1687,8 @@ class Gen:
     def defer_panic_guard(self, s, pad):
         """Normal exits run a defer block inline; this guard runs it if an error (panic) leaves the
         scope instead. It reaches the block's variables through raw pointers: the guard is declared
-        after them, so it is dropped (and runs) while they still exist."""
+        after them, so it is dropped (and runs) while they still exist. Returns the guard's name, or
+        None when the block has no guard."""
         used, writes, blocked = {}, set(), []
 
         def root(t):
@@ -1716,7 +1718,7 @@ class Gen:
                     writes.add(id(v))
         self.c.walk(s.body, visit)
         if blocked or getattr(self.ctx, "ctor", False):
-            return            # uses the object itself: runs on normal exits only
+            return None       # uses the object itself: runs on normal exits only
         ptrs = {}
         for k, v in used.items():
             p = self.tmp("dp")
@@ -1738,7 +1740,9 @@ class Gen:
         finally:
             self.ptr_vars = saved
             self.ctx.async_ = saved_async
-        self.emit(f"{pad}let {self.tmp('dg')} = NDeferGuard(Some(move || unsafe {{ {body}; }}));")
+        guard = self.tmp("dg")
+        self.emit(f"{pad}let mut {guard} = NDeferGuard(Some(move || unsafe {{ {body}; }}));")
+        return guard
 
     def block_expr(self, b, value_ty, extra_bind=None):
         """Generate a block as a Rust expression `{ ... }` with value."""

@@ -1,0 +1,99 @@
+// A defer block that fails runs once, and the ones before it still run.
+fun end() {
+    defer { println("end: first") }
+    defer {
+        println("end: cleaning up")
+        panic("end")
+    }
+    println("end: working")
+}
+
+fun early(n: Int): Int {
+    defer { println("early: first") }
+    defer {
+        println("early: cleaning up")
+        panic("early")
+    }
+    if (n > 0) {
+        return n
+    }
+    return 2
+}
+
+fun loops() {
+    for (i in 1..4) {
+        defer {
+            println("loop: ${i}")
+            if (i == 3) {
+                panic("loop")
+            }
+        }
+        if (i == 1) {
+            continue
+        }
+        println("loop: body ${i}")
+    }
+}
+
+fun nothing(): Result<Int, String> = Err("nothing")
+
+fun question(): Result<Int, String> {
+    defer {
+        println("question: cleaning up")
+        panic("question")
+    }
+    val n = nothing()?
+    return Ok(n + 1)
+}
+
+fun value(): Int {
+    val v = {
+        defer {
+            println("value: cleaning up")
+            panic("value")
+        }
+        5
+    }()
+    return v
+}
+
+async fun waits() {
+    defer {
+        println("async: cleaning up")
+        panic("async")
+    }
+    delay(1)
+}
+
+fun changes(): Int {
+    var n = 0
+    val _ = catchPanic {
+        defer {
+            n += 1
+            panic("changes")
+        }
+        n += 10
+    }
+    return n
+}
+
+// an error in the body: the block runs once as well, and the first error counts
+fun both() {
+    defer {
+        println("both: cleaning up")
+        panic("second")
+    }
+    panic("first")
+}
+
+fun main() {
+    println(catchPanic { end() })
+    println(catchPanic { early(1) })
+    println(catchPanic { early(0) })
+    println(catchPanic { loops() })
+    println(catchPanic { question() })
+    println(catchPanic { value() })
+    println(changes())
+    println(catchPanic { both() })
+    println(catchPanic { waits().await })
+}

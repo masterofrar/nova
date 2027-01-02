@@ -1,0 +1,25 @@
+end: working
+end: cleaning up
+end: first
+Err(end)
+early: cleaning up
+early: first
+Err(early)
+early: cleaning up
+early: first
+Err(early)
+loop: 1
+loop: body 2
+loop: 2
+loop: body 3
+loop: 3
+Err(loop)
+question: cleaning up
+Err(question)
+value: cleaning up
+Err(value)
+11
+both: cleaning up
+Err(first)
+async: cleaning up
+Err(async)
