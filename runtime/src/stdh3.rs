@@ -2,7 +2,7 @@
 //! asks peers not to use a dynamic table, which RFC 9204 allows, so no QPACK streams are needed.
 
 use crate::stdquic::{initial_token, new_cid, put_var, retry_packet, route, version_negotiation, Conn, Rd, ServerIdentity};
-use crate::stdtls::ClientOptions;
+use crate::stdtls::{ClientOptions, TrustKey};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,6 +205,15 @@ fn drain_uni(c: &mut Conn, uni: &mut Vec<u64>) {
 struct Client { conn: Conn, sock: UdpSocket, control: bool, uni: Vec<u64> }
 
 impl Client {
+    /// For a connection that was kept: takes in what came meanwhile, and notices when it's too old.
+    fn catch_up(&mut self) {
+        let mut buf = vec![0u8; 65536];
+        let _ = self.sock.set_nonblocking(true);
+        while let Ok(n) = self.sock.recv(&mut buf) { self.conn.recv(&buf[..n]); }
+        let _ = self.sock.set_nonblocking(false);
+        if self.conn.timeout().is_some_and(|t| t <= Instant::now()) { self.conn.on_timeout(); }
+    }
+
     /// Send what is ready, then wait for packets until `done` says so (or the deadline).
     fn drive(&mut self, deadline: Instant, mut done: impl FnMut(&mut Conn) -> R<bool>) -> R<()> {
         let mut buf = vec![0u8; 65536];
@@ -239,9 +248,17 @@ impl Client {
     }
 }
 
-fn pool() -> &'static Mutex<HashMap<(String, u16), Arc<Mutex<Option<Client>>>>> {
-    static P: std::sync::OnceLock<Mutex<HashMap<(String, u16), Arc<Mutex<Option<Client>>>>>> = std::sync::OnceLock::new();
+type Slot = Arc<Mutex<Option<Client>>>;
+type Pool = Mutex<HashMap<(String, u16, TrustKey), Slot>>;
+
+fn pool() -> &'static Pool {
+    static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
     P.get_or_init(Default::default)
+}
+
+/// The kept connection to a server, if there is one, for requests that trust it by the same rules.
+fn slot(host: &str, port: u16, opts: &ClientOptions) -> Slot {
+    pool().lock().unwrap().entry((host.to_string(), port, opts.trust_key())).or_default().clone()
 }
 
 /// Close the kept HTTP/3 connections (the next request starts a new one, resuming the session).
@@ -259,29 +276,39 @@ pub fn close_all() {
 /// (so HTTP/1.1 or HTTP/2 over TCP may still work).
 pub struct H3Error { pub no_answer: bool, pub message: String }
 
-/// One HTTP/3 request. Connections are kept and reused per host and port.
+/// How long a kept connection has to say that a packet of a new request arrived, before it counts as
+/// dead: the server may have been restarted, or a phone be in another network. (Whatever else comes
+/// may have been on its way since before that.)
+const KEPT_SILENT: Duration = Duration::from_secs(3);
+
+/// One HTTP/3 request. Connections are kept and reused per host, port and trust options.
 #[allow(clippy::too_many_arguments)]
 pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>,
                opts: &ClientOptions, timeout: Duration, verify: crate::stdtls13::Verifier)
                -> Result<(u16, Vec<(String, String)>, Vec<u8>), H3Error> {
-    let slot = pool().lock().unwrap().entry((host.to_string(), port)).or_default().clone();
+    let slot = slot(host, port, opts);
     let mut guard = slot.lock().unwrap();
     let deadline = Instant::now() + timeout;
+    if let Some(c) = guard.as_mut() { c.catch_up(); }
     if guard.as_ref().is_some_and(|c| !c.conn.is_open()) { *guard = None; }
     let reused = guard.is_some();
-    let hs_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let first_packet = guard.as_ref().map_or(0, |c| c.conn.next_packet());
+    let started = Instant::now();
+    let hs_deadline = deadline.min(started + Duration::from_secs(3));
+    // these change nothing, so they can be sent again
+    let safe = matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
     if guard.is_none() {
         let addr = crate::stdnet::resolve_any(host, port).map_err(|m| H3Error { no_answer: true, message: m })?;
         let local = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let sock = UdpSocket::bind(local).and_then(|s| { s.connect(addr)?; Ok(s) })
-            .map_err(|e| H3Error { no_answer: true, message: format!("can't open a UDP socket: {}", e) })?;
+            .map_err(|e| H3Error { no_answer: true, message: format!("can't open a UDP socket: {}", crate::stdnet::net_error(&e, false)) })?;
         let mut o = opts.clone();
         o.alpn = vec!["h3".into()];
-        let name = opts.server_name.clone().unwrap_or_else(|| host.to_string());
-        let mut c = Client { conn: Conn::client(&name, o, verify, Some(format!("{}:{}", name, port))), sock, control: false, uni: vec![] };
+        let name = opts.name_of(host).map_err(|m| H3Error { no_answer: false, message: m })?;
+        let mut c = Client { conn: Conn::client(name, o, verify, Some(format!("{}:{}", name, port))), sock, control: false, uni: vec![] };
         // the handshake: give up quickly if nobody answers, so the caller can use TCP instead. A
         // resumed connection sends a safe request at once, in 0-RTT.
-        let early = c.conn.can_send_early() && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
+        let early = c.conn.can_send_early() && safe;
         let r = if early { Ok(()) } else { c.drive(hs_deadline, |conn| Ok(conn.is_open())) };
         if let Err(m) = r {
             let quiet = m == "timed out" && c.conn.error.is_none();
@@ -318,13 +345,23 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
     c.conn.write(id, &out, true);
     let mut msg = Message::default();
     let head = method.eq_ignore_ascii_case("HEAD");
-    let r = c.drive(deadline, |conn| {
+    let mut answer = |conn: &mut Conn| {
         if !conn.is_open() && Instant::now() > hs_deadline { return Err("no handshake".into()); }
         let (data, fin) = conn.read(id);
         if let Some(code) = conn.stream_error(id) { return Err(format!("the server reset the request (HTTP/3 error {:#x})", code)); }
         msg.feed(&data, fin, 1 << 30)?;
         Ok(msg.done)
-    });
+    };
+    let mut r = c.drive(if reused { deadline.min(started + KEPT_SILENT) } else { deadline }, &mut answer);
+    if reused && Instant::now() < deadline && matches!(&r, Err(m) if m == "timed out") {
+        if !c.conn.has_got(first_packet) {
+            *guard = None;
+            drop(guard);
+            if safe { return request(host, port, method, authority, path, headers, body, opts, deadline.saturating_duration_since(Instant::now()), verify); }
+            return Err(H3Error { no_answer: false, message: format!("no answer for {} seconds on the HTTP/3 connection from before; the server may or may not have got the request", KEPT_SILENT.as_secs()) });
+        }
+        r = c.drive(deadline, &mut answer);
+    }
     if let Err(m) = r {
         let open = c.conn.is_open();
         *guard = None;
@@ -621,7 +658,7 @@ mod tests {
         for i in 0..3 {
             if retry && i == 2 {
                 // the client's address changes (as with NAT rebinding): same connection, new socket
-                let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+                let slot = slot("127.0.0.1", port, &opts);
                 let mut g = slot.lock().unwrap();
                 let c = g.as_mut().unwrap();
                 let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -634,7 +671,7 @@ mod tests {
             assert_eq!(status, 200);
             assert!(hdrs.iter().any(|(k, v)| k == "x-method" && v == "POST"));
             assert_eq!(String::from_utf8(b).unwrap(), format!("POST /p{} {}", i, 100_000 * i));
-            let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+            let slot = slot("127.0.0.1", port, &opts);
             let g = slot.lock().unwrap();
             let c = g.as_ref().unwrap();
             assert_eq!(c.conn.was_retried(), retry);
@@ -643,7 +680,7 @@ mod tests {
         assert!(ids.iter().all(|x| *x == ids[0]), "one connection throughout");
         if !retry {
             // a new connection resumes with the ticket from the last one: the GET goes out in 0-RTT
-            let slot = pool().lock().unwrap().get(&("127.0.0.1".to_string(), port)).cloned().unwrap();
+            let slot = slot("127.0.0.1", port, &opts);
             *slot.lock().unwrap() = None;
             let (status, _, b) = request("127.0.0.1", port, "GET", "localhost", "/again", &[], None, &opts, Duration::from_secs(10), accept_any)
                 .map_err(|e| e.message).unwrap();
@@ -670,5 +707,146 @@ mod tests {
         assert!(e.no_answer, "{}", e.message);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
-}
 
+    /// Passes datagrams on between clients and the server on `to`. After a call of what it returns,
+    /// everything from the clients that it knows by then is lost, as after a restart of the server or in a
+    /// new network; only what the server had sent already still arrives, just when they send something.
+    fn network(to: u16) -> (u16, impl Fn()) {
+        type Held = Arc<Mutex<Option<Vec<Vec<u8>>>>>;                    // (None: it all goes through)
+        let clients: Arc<Mutex<HashMap<SocketAddr, (Arc<UdpSocket>, Held)>>> = Default::default();
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let port = front.local_addr().unwrap().port();
+        let known = clients.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 65536];
+            while let Ok((n, from)) = front.recv_from(&mut buf) {
+                let mut clients = known.lock().unwrap();
+                let (back, held) = clients.entry(from).or_insert_with(|| {
+                    let (back, held) = (Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()), Held::default());
+                    back.connect(("127.0.0.1", to)).unwrap();
+                    let (front, back2, held2) = (front.clone(), back.clone(), held.clone());
+                    std::thread::spawn(move || {
+                        let mut buf = vec![0; 65536];
+                        while let Ok(n) = back2.recv(&mut buf) {
+                            match held2.lock().unwrap().as_mut() { Some(held) => held.push(buf[..n].to_vec()), None => { let _ = front.send_to(&buf[..n], from); } }
+                        }
+                    });
+                    (back, held)
+                });
+                match held.lock().unwrap().as_mut() {
+                    Some(held) => for d in held.drain(..) { let _ = front.send_to(&d, from); },
+                    None => { let _ = back.send(&buf[..n]); }
+                }
+            }
+        });
+        let cut = move || for (_, held) in clients.lock().unwrap().values() {
+            if held.lock().unwrap().is_some() { continue; }
+            *held.lock().unwrap() = Some(Vec::new());
+            // (the server sends again what the client hasn't acknowledged)
+            while held.lock().unwrap().as_ref().unwrap().is_empty() { std::thread::sleep(Duration::from_millis(5)); }
+        };
+        (port, cut)
+    }
+
+    #[test]
+    fn a_kept_connection_that_is_dead_is_left_soon() {
+        crate::conc::limited::limited(|_| {
+            let id = Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = sock.local_addr().unwrap().port();
+            let running = Arc::new(AtomicBool::new(true));
+            let (r2, asked) = (running.clone(), Arc::new(Mutex::new(Vec::new())));
+            let handler: Handler = { let asked = asked.clone(); Arc::new(move |r| {
+                asked.lock().unwrap().push(format!("{} {}", r.method, r.path));
+                if r.path == "/slow" { std::thread::sleep(2 * KEPT_SILENT); }
+                H3Response { status: 200, headers: vec![], body: vec![] }
+            }) };
+            let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20, false));
+            let (port, cut) = network(to);
+            let opts = ClientOptions::default();
+            let ask = |method: &str, path: &str, body: Option<&[u8]>| {
+                let start = Instant::now();
+                let r = request("127.0.0.1", port, method, "localhost", path, &[], body, &opts, Duration::from_secs(12), accept_any).map(|r| r.0).map_err(|e| (e.no_answer, e.message));
+                std::thread::sleep(Duration::from_millis(200));         // for what the server still sends
+                (r, start.elapsed())
+            };
+            let first = || slot("127.0.0.1", port, &opts).lock().unwrap().as_ref().unwrap().conn.scid.clone();
+            assert_eq!(ask("GET", "/1", None).0, Ok(200));
+            let one = first();
+            // slow, but it says that the request has arrived
+            let (r, took) = ask("GET", "/slow", None);
+            assert!(r == Ok(200) && took > 2 * KEPT_SILENT, "{r:?} after {took:?}");
+            assert!(first() == one, "the same connection");
+            cut();
+            let (r, took) = ask("GET", "/2", None);
+            assert!(r == Ok(200) && took < 3 * KEPT_SILENT, "{r:?} after {took:?}");
+            assert!(first() != one, "a new connection");
+            // what can change something isn't sent twice
+            cut();
+            let (r, took) = ask("POST", "/3", Some(b"x"));
+            assert!(matches!(&r, Err((false, m)) if m.contains("may or may not")) && took < 3 * KEPT_SILENT, "{r:?} after {took:?}");
+            assert_eq!(ask("POST", "/4", Some(b"x")).0, Ok(200));
+            assert_eq!(*asked.lock().unwrap(), ["GET /1", "GET /slow", "GET /2", "POST /4"]);
+            running.store(false, Ordering::Relaxed);
+            t.join().unwrap();
+        })
+    }
+
+    /// Trusts a server only with `roots_pem`, as the system's check does with a private CA.
+    fn needs_a_root(_: &[Vec<u8>], _: &str, opts: &ClientOptions) -> Result<(), String> {
+        if opts.roots_pem.is_empty() { Err("not trusted".into()) } else { Ok(()) }
+    }
+
+    #[test]
+    fn kept_connections_and_tickets_follow_the_trust_options() {
+        let id = Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let r2 = running.clone();
+        let handler: Handler = Arc::new(|_| H3Response { status: 200, headers: vec![], body: vec![] });
+        let t = std::thread::spawn(move || serve(sock, id, handler, Box::new(move || r2.load(Ordering::Relaxed)), 1 << 20, false));
+        let get = |opts: &ClientOptions| request("127.0.0.1", port, "GET", "localhost", "/", &[], None, opts, Duration::from_secs(10), needs_a_root)
+            .map(|r| r.0).map_err(|e| e.message);
+        let close = |opts: &ClientOptions| *slot("127.0.0.1", port, opts).lock().unwrap() = None;
+        let kept = |opts: &ClientOptions| slot("127.0.0.1", port, opts).lock().unwrap().as_ref().map(|c| (c.conn.scid.clone(), c.conn.resumed())).unwrap();
+
+        let plain = ClientOptions::default();
+        let unchecked = ClientOptions { insecure: true, ..Default::default() };
+        let root = |pem: &str| ClientOptions { roots_pem: vec![pem.to_string()], ..Default::default() };
+        let (ours, others) = (root("ours"), root("others"));
+        let only = ClientOptions { only_these_roots: true, ..ours.clone() };
+        let named = ClientOptions { server_name: Some("shop.example".into()), ..ours.clone() };
+        let mut wrong = Vec::new();
+        for (name, first) in [("unchecked", &unchecked), ("an extra root", &ours)] {
+            assert_eq!(get(first), Ok(200));
+            if get(&plain).is_ok() { wrong.push(format!("the kept connection, after {name}")); }
+            close(first);
+            if get(&plain).is_ok() { wrong.push(format!("a new connection, after {name}")); }
+        }
+        // an unchecked connection leaves no ticket, not even for the next unchecked one
+        assert_eq!(get(&unchecked), Ok(200));
+        if kept(&unchecked).1 { wrong.push("a ticket from an unchecked connection".into()); }
+        // the same options share; the order of the roots, or one given twice, makes no difference
+        assert_eq!(get(&ours), Ok(200));
+        let one = kept(&ours);
+        assert_eq!(get(&ours), Ok(200));
+        let twice = ClientOptions { roots_pem: vec!["ours".into(), "ours".into()], ..Default::default() };
+        assert_eq!(get(&twice), Ok(200));
+        assert_eq!((kept(&ours).0, kept(&twice).0), (one.0.clone(), one.0.clone()), "one connection for the same options");
+        close(&ours);
+        assert_eq!(get(&ours), Ok(200));
+        let two = kept(&ours);
+        assert!(two.0 != one.0 && two.1, "a new connection that resumes the session");
+        // each of these decides trust as well
+        for (name, other) in [("other roots", &others), ("only these roots", &only), ("another name", &named)] {
+            assert_eq!(get(other), Ok(200));
+            let k = kept(other);
+            if k.0 == two.0 { wrong.push(format!("the kept connection, for {name}")); }
+            if k.1 { wrong.push(format!("the ticket, for {name}")); }
+        }
+        running.store(false, Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(wrong.is_empty(), "reused although the options differ: {wrong:#?}");
+    }
+}

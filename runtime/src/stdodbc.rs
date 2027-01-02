@@ -1,6 +1,6 @@
 //! std.db: ODBC, for any database with an ODBC driver (Oracle, DB2, Snowflake, Access, ...).
 //! The driver manager is loaded when the first ODBC connection opens: unixODBC on Linux,
-//! iODBC (or Homebrew's unixODBC) on macOS, odbc32.dll on Windows.
+//! iODBC (or Homebrew's unixODBC) on macOS, odbc32.dll on Windows. Android has none.
 use crate::dynlib::{Lib, P};
 use crate::stdsql::*;
 use crate::{NJson, J};
@@ -106,6 +106,7 @@ struct Stmt<'a> { o: &'a Odbc, h: H }
 impl Drop for Stmt<'_> { fn drop(&mut self) { unsafe { (self.o.api.SQLFreeHandle)(STMT, self.h); } } }
 
 pub fn connect_odbc(conn_str: &str) -> Result<Box<dyn SqlDriver>, String> {
+    if cfg!(target_os = "android") { return Err("ODBC isn't available on Android".into()); }
     let o = load()?;
     let a = &o.api;
     let mut env: H = std::ptr::null_mut();

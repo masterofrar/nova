@@ -1,0 +1,28 @@
+// Run by tests/tls_exit.py: a TLS server that ends after three clients, whoever else is connecting.
+import std.net
+import std.os
+
+fun main() {
+    val cert = TlsCertificate.fromFiles(Os.args()[1], Os.args()[2])!!
+    if (Os.args()[0] == "listener") {
+        val l = TlsListener.bind("127.0.0.1", 0, cert)!!
+        println(l.localPort)
+        var served = 0
+        while (served < 3) {
+            val c = l.accept()!!
+            if (c.readLine() != null) {
+                val _ = c.writeLine("hello")
+                served += 1
+            }
+        }
+    } else {
+        val served = AtomicInt(0)
+        val web = HttpServer()
+        web.get("/") { req ->
+            served.incrementAndGet()
+            HttpResponse.text("hello")
+        }
+        println(web.startTls(0, cert)!!)
+        while (served.get() < 3) { sleep(1) }
+    }
+}

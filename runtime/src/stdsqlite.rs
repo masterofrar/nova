@@ -1,4 +1,5 @@
-//! std.db: a SQLite driver over the system libsqlite3, loaded when the first database opens.
+//! std.db: a SQLite driver over the system libsqlite3, loaded when the first database opens. Apps on
+//! Android can't load that, so Nova compiles SQLite and links it in there (the feature `sqlite`).
 //! Values go in and come out as `Json` (null, bool, integer, float, text); BLOBs come out as Base64 text.
 use crate::{NJson, Show, Str, J};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -41,7 +42,10 @@ pub const MISSING: &str = "the SQLite library (libsqlite3) isn't installed (Debi
 
 fn try_api() -> Result<&'static Api, Str> {
     static A: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
-    A.get_or_init(|| {
+    #[cfg(all(target_os = "android", feature = "sqlite"))]
+    let load = || Ok(Api::linked());
+    #[cfg(not(all(target_os = "android", feature = "sqlite")))]
+    let load = || {
         #[cfg(target_os = "linux")]
         let names = ["libsqlite3.so.0", "libsqlite3.so"];
         #[cfg(target_os = "macos")]
@@ -52,7 +56,8 @@ fn try_api() -> Result<&'static Api, Str> {
         let names = ["libsqlite3.so"];
         let lib = crate::dynlib::Lib::open(&names).ok_or_else(|| MISSING.to_string())?;
         Api::load(&lib)
-    }).as_ref().map_err(|e| Str::from(e.as_str()))
+    };
+    A.get_or_init(load).as_ref().map_err(|e| Str::from(e.as_str()))
 }
 fn a() -> &'static Api { try_api().unwrap_or_else(|e| panic!("{}", e.as_str())) }
 const OK: c_int = 0;

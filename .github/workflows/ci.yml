@@ -1,5 +1,6 @@
 # Nova CI: the whole test suite on real x86-64 and ARM64 machines for Linux, Windows and macOS,
-# plus cross builds (x86-64 -> ARM64 under QEMU, Windows ARM64, macOS universal) and tier-2 RISC-V.
+# plus cross builds (x86-64 -> ARM64 under QEMU, Windows ARM64, macOS universal), Android on an
+# emulator, and tier-2 RISC-V.
 name: CI
 
 on:
@@ -23,6 +24,7 @@ jobs:
   test:
     name: ${{ matrix.target }} (native)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +96,7 @@ jobs:
   cross-linux-arm64:
     name: linux-arm64 (cross from x86-64, run under QEMU)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -118,6 +121,7 @@ jobs:
   cross-windows-arm64:
     name: windows-arm64 (cross from x86-64)
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -138,10 +142,176 @@ jobs:
           name: hello-windows-arm64
           path: hello-windows-arm64.exe
 
+  # ---------------------------------------------------------------- cross: Linux -> Android
+  android:
+    name: android (x86-64 on the emulator; ARM64 and ARMv7 built)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+      - name: The Android SDK and NDKs on this machine
+        run: |
+          env | grep ANDROID
+          ls "$ANDROID_HOME" "$ANDROID_HOME/ndk"
+          python nova targets
+      - name: Keep the download of SQLite's source between runs (Nova checks its fingerprint)
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/nova/sqlite/*/*.zip
+          key: sqlite-${{ hashFiles('compiler/sqlitelib.py') }}
+      - name: Programs and libraries for ARM64 and ARMv7
+        run: |
+          python nova build examples/hello.nv --target android-arm64
+          python tools/exe_arch.py hello-android-arm64 --expect ARM64
+          python nova build examples/hello.nv --target android-armv7
+          python tools/exe_arch.py hello-android-armv7 --expect ARM32
+          test -z "$(ls -d ~/.cache/nova/sqlite/*/arm* 2> /dev/null)"      # no database, no SQLite
+          cd tests/android/app
+          python ../../../nova build ../androidlib.nv --lib --target android
+          python ../../../nova build ../2nd_lib.nv --lib --target android
+          cd androidlib-android/jniLibs
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" arm64-v8a/libandroidlib.so --expect ARM64
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" x86_64/libandroidlib.so --expect x86-64
+          python "$GITHUB_WORKSPACE/tools/exe_arch.py" armeabi-v7a/libandroidlib.so --expect ARM32
+          for lib in arm64-v8a/libandroidlib.so x86_64/libandroidlib.so; do      # ready for 16 KB memory pages
+            test "$(readelf -lW $lib | awk '$1 == "LOAD" { print $NF }' | sort -u)" = 0x4000
+          done
+          for abi in arm64-v8a x86_64 armeabi-v7a; do      # SQLite is only where a database is used, and stays inside
+            grep -q "SQLite format 3" $abi/libandroidlib.so
+            test "$(grep -c "SQLite format 3" ../../2nd_lib-android/jniLibs/$abi/lib2nd_lib.so)" = 0
+            readelf --dyn-syms -W $abi/libandroidlib.so > "$RUNNER_TEMP/symbols"
+            grep -q Java_nova_androidlib "$RUNNER_TEMP/symbols"
+            test "$(grep -c sqlite3 "$RUNNER_TEMP/symbols")" = 0
+          done
+      - name: Gradle (a fixed version, which the test app's plugins go with)
+        run: |
+          curl -fsSLo gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip" | sha256sum --check
+          unzip -q gradle.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+      - name: The sample app, in one file for every kind of phone
+        working-directory: examples/android
+        run: |
+          python ../../nova build shop.nv --lib --target android --package com.example.shop --release
+          gradle assembleDebug
+          apk=app/build/outputs/apk/debug/nova-sample-debug.apk
+          for abi in arm64-v8a x86_64 armeabi-v7a; do unzip -l $apk | grep "lib/$abi/libshop.so"; done
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/zipalign" -c -v -P 16 4 $apk      # 16 KB pages, in the APK too
+      - uses: actions/upload-artifact@v7
+        with:
+          path: examples/android/app/build/outputs/apk/debug/nova-sample-debug.apk
+          archive: false                  # the APK itself, not in a zip: a phone can install it right away
+          if-no-files-found: error
+      - name: The app in the README, from the code and the commands that it gives
+        run: |
+          python tests/android/readme_app.py "$RUNNER_TEMP/readme_app"
+          cd "$RUNNER_TEMP/readme_app"
+          gradle assembleDebug
+      - name: Allow the emulator to use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: TLS servers for the app to connect to
+        run: |
+          nohup python tests/android/tls_servers.py > tls_servers.log 2>&1 &
+          for i in $(seq 120); do curl -fsS http://127.0.0.1:47100/ > /dev/null 2>&1 && break; sleep 1; done
+          cat tls_servers.log
+          curl -fsS http://127.0.0.1:47100/ > /dev/null
+      - name: Start an Android 14 emulator
+        run: tests/android/emulator.sh 34 && tests/android/user_ca.sh
+      - name: The library in an app, on Android 14
+        working-directory: tests/android/app
+        run: gradle connectedCheck
+      - name: The sample app, on Android 14
+        run: python tests/android/run_sample.py examples/android/app/build/outputs/apk/debug/nova-sample-debug.apk screens
+      - name: The app in the README, on Android 14
+        run: |
+          adb() { "$ANDROID_HOME/platform-tools/adb" "$@"; }
+          adb install "$RUNNER_TEMP/readme_app/app/build/outputs/apk/debug/nova-sample-debug.apk"
+          adb shell am start -W -n com.example.myapp/.MainActivity
+          for i in $(seq 20); do
+            adb shell "uiautomator dump /data/local/tmp/screen.xml; cat /data/local/tmp/screen.xml" | grep "tea costs 2.5" && exit
+          done
+          exit 1
+      - name: Test suite, every program run on the emulator
+        run: python tests/run_tests.py --target android-x64
+      - name: Start an Android 7 emulator (the oldest that Nova supports)
+        run: tests/android/emulator.sh 24 && tests/android/user_ca.sh
+      - name: The library in an app, on Android 7
+        working-directory: tests/android/app
+        run: gradle connectedCheck
+      - name: The sample app, on Android 7
+        run: python tests/android/run_sample.py examples/android/app/build/outputs/apk/debug/nova-sample-debug.apk screens
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: sample-app-screens
+          path: screens
+      - name: Time zones on Android 7, which keeps them in an older place
+        run: python tests/run_tests.py run/timezones --target android-x64
+      - name: What the app test said, and Logcat
+        if: failure()
+        run: |
+          find tests/android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + || true
+          timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d | tail -300
+          cat tls_servers.log
+
+  # ---------------------------------------------------------------- cross: Windows -> Android
+  android-windows:
+    name: android (libraries built on Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/nova/sqlite/*/*.zip
+          key: sqlite-${{ hashFiles('compiler/sqlitelib.py') }}
+          enableCrossOsArchive: true
+      - name: The sample app's library, with the NDK found where Android Studio puts it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Android" | Out-Null
+          New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\Android\Sdk" -Target $env:ANDROID_HOME | Out-Null
+          Get-ChildItem env:ANDROID* | Remove-Item
+          rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
+          python nova targets
+          cd examples/android
+          python ../../nova build shop.nv --lib --target android --package com.example.shop
+          Get-ChildItem -Recurse -File shop-android | Select-Object Length, FullName
+          python ../../tools/exe_arch.py shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
+          $ndk = (Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk" | Sort-Object { [version]$_.Name } | Select-Object -Last 1).FullName
+          New-Item -ItemType Junction -Path "$env:RUNNER_TEMP\my ndk" -Target $ndk | Out-Null
+      - name: The same with spaces in the paths of the NDK and of Nova's build folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-ChildItem env:ANDROID* | Remove-Item
+          $env:ANDROID_NDK_HOME = "$env:RUNNER_TEMP\my ndk"
+          $env:NOVA_BUILD_DIR = "$env:RUNNER_TEMP\my build"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\my app" | Out-Null
+          cd "$env:RUNNER_TEMP\my app"
+          python "$env:GITHUB_WORKSPACE\nova" build "$env:GITHUB_WORKSPACE\examples\android\shop.nv" --lib --target android-arm64
+          python "$env:GITHUB_WORKSPACE\tools\exe_arch.py" shop-android/jniLibs/arm64-v8a/libshop.so --expect ARM64
+
   # ---------------------------------------------------------------- databases (real servers in containers)
   databases:
     name: databases (PostgreSQL, MySQL, MariaDB, SQL Server, Redis, MongoDB, ODBC)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       mysql:
         image: mysql:8.4
@@ -185,6 +355,7 @@ jobs:
   macos-universal:
     name: macos-universal (lipo)
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -208,6 +379,7 @@ jobs:
   tier2:
     name: ${{ matrix.target }} (tier 2, QEMU)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     continue-on-error: true
     strategy:
       fail-fast: false

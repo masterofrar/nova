@@ -7,7 +7,7 @@ fn s(x: impl Into<String>) -> Str { Str::from(x.into()) }
 
 // ---------------------------------------------------------------- secure random (the OS's generator)
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn os_random(buf: &mut [u8]) {
     unsafe extern "C" { fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize; }
     let mut done = 0;
@@ -36,7 +36,8 @@ fn os_random(buf: &mut [u8]) {
     unsafe { ProcessPrng(buf.as_mut_ptr(), buf.len()); }   // documented never to fail
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+// Android too: its C library has getrandom only from Android 9
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
 fn os_random(buf: &mut [u8]) {
     use std::io::Read;
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf))

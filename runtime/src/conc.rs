@@ -56,6 +56,15 @@ pub fn check_cancelled() {
     }
 }
 
+/// Runs `f` as if nothing had been cancelled: for what has to happen at the end in any case, such as
+/// closing a connection. It mustn't wait for long.
+pub(crate) fn uncancelled<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(Vec<Arc<ScopeInner>>);
+    impl Drop for Back { fn drop(&mut self) { SCOPES.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0)); } }
+    let _back = Back(SCOPES.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    f()
+}
+
 /// Run `body`; every task started inside (directly or by its tasks) must finish before this returns.
 /// If any task fails, the others are cancelled and the first error is raised here.
 pub fn task_scope<T>(body: impl FnOnce() -> T) -> T {
@@ -90,7 +99,11 @@ struct Pool {
     target: i64,            // workers kept when idle (one per CPU)
 }
 
-thread_local! { static IS_WORKER: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread only helps out: it waits for something itself, and has to look for it after each job.
+    static HELPS: Cell<bool> = const { Cell::new(false) };
+}
 
 fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
@@ -134,7 +147,11 @@ fn submit(job: Job) {
 /// Run one queued task on this thread, if there is one (used while waiting).
 fn help_one() -> bool {
     let job = lock(&pool().queue).pop_front();
-    match job { Some(j) => { j(); true } None => false }
+    let Some(job) = job else { return false };
+    let helped = HELPS.with(|h| h.replace(true));
+    job();                                    // (never panics: each job catches what its task throws)
+    HELPS.with(|h| h.set(helped));
+    true
 }
 
 /// Mark a blocking wait (sleep, channel, join): the pool may add a worker meanwhile.
@@ -159,7 +176,7 @@ pub fn pool_threads() -> i64 { pool().workers.load(Ordering::SeqCst) }
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU8;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{ready, Context, Poll, Wake, Waker};
 
 thread_local! { static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
@@ -199,8 +216,41 @@ fn schedule(t: Arc<FutTask>) {
     }
 }
 
+/// What an async task may do before it lets others have its thread: so many small things. A call to
+/// the system for a socket counts as several, and the bytes that it moves count too (`moved`).
+const TURN: u32 = 128;
+pub(crate) const SOCKET_CALL: u32 = TURN / 8;
+thread_local! { static TURN_LEFT: Cell<u32> = const { Cell::new(TURN) }; }
+
+/// Every async operation goes through here before it does something, also when it needn't wait. It
+/// notices a cancelled task, and ends the task's turn when that has done enough. Without it, a task
+/// that always finds something to do would keep its thread for ever. Nothing gets lost: a task whose
+/// turn ends is woken at once, to go on where it is with a new turn.
+pub(crate) fn poll_turn(cx: &mut Context<'_>, cost: u32) -> Poll<()> {
+    check_cancelled();
+    let left = TURN_LEFT.with(|t| t.get());
+    TURN_LEFT.with(|t| t.set(if left < cost { TURN } else { left - cost }));
+    if left >= cost { return Poll::Ready(()); }
+    cx.waker().wake_by_ref();
+    Poll::Pending
+}
+
+/// So many bytes went through a socket: half a megabyte is a turn.
+pub(crate) fn moved(bytes: usize) { TURN_LEFT.with(|t| t.set(t.get().saturating_sub((bytes >> 12).min(TURN as usize) as u32))); }
+
 fn run_fut(t: Arc<FutTask>) {
+    while run_turn(&t) {
+        // It goes on at once, but behind all that waits for a thread.
+        if !IS_WORKER.with(|w| w.get()) || HELPS.with(|h| h.get()) || !lock(&pool().queue).is_empty() {
+            return submit(Box::new(move || run_fut(t)));
+        }
+    }
+}
+
+/// One turn of a task. -> does it want to go on already?
+fn run_turn(t: &Arc<FutTask>) -> bool {
     t.state.store(RUNNING, Ordering::SeqCst);
+    TURN_LEFT.with(|left| left.set(TURN));
     let was_task = IN_TASK.with(|c| c.replace(true));
     let saved = SCOPES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     if let Some(s) = &t.scope { SCOPES.with(|v| v.borrow_mut().push(s.clone())); }
@@ -231,12 +281,11 @@ fn run_fut(t: Arc<FutTask>) {
     IN_TASK.with(|c| c.set(was_task));
     if done {
         t.state.store(DONE, Ordering::SeqCst);
-    } else if t.state.compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        // woken while it ran: run it again
-        t.state.store(SCHEDULED, Ordering::SeqCst);
-        let t2 = t.clone();
-        submit(Box::new(move || run_fut(t2)));
+        return false;
     }
+    let woken = t.state.compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_err();
+    if woken { t.state.store(SCHEDULED, Ordering::SeqCst); }
+    woken
 }
 
 /// The future behind `.await` in async code.
@@ -244,7 +293,7 @@ pub struct TaskWait<T>(Arc<TaskState<T>>);
 impl<T: Clone> Future for TaskWait<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let st = &self.0;
         let take = |g: &(bool, Option<Result<T, String>>)| -> T {
             match g.1.as_ref().expect("task has no result") {
@@ -296,7 +345,7 @@ impl Future for Delay {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         check_cancelled();
-        if std::time::Instant::now() >= self.at { return Poll::Ready(()); }
+        if std::time::Instant::now() >= self.at { return poll_turn(cx, 1); }
         let t = timers();
         if self.id == 0 { self.id = t.next.fetch_add(1, Ordering::SeqCst) as u64; }
         lock(&t.wakers).insert(self.id, cx.waker().clone());
@@ -330,6 +379,22 @@ pub mod reactor {
         pub fn fired(p: &PollFd) -> bool { p.revents != 0 }
         pub fn wait(fds: &mut [PollFd], ms: i32) { unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, ms); } }
         pub fn raw_udp(s: &std::net::UdpSocket) -> Raw { use std::os::fd::AsRawFd; s.as_raw_fd() }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn unsent(fd: Raw) -> i32 {
+            #[cfg(target_os = "linux")] type Request = std::ffi::c_ulong;
+            #[cfg(target_os = "android")] type Request = std::ffi::c_int;
+            unsafe extern "C" { fn ioctl(fd: i32, request: Request, ...) -> i32; }
+            let mut n = 0i32;
+            unsafe { ioctl(fd, 0x5411, &mut n as *mut i32); }            // SIOCOUTQ
+            n
+        }
+        #[cfg(target_os = "macos")]
+        pub fn unsent(fd: Raw) -> i32 {
+            unsafe extern "C" { fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32; }
+            let (mut n, mut len) = (0i32, 4u32);
+            unsafe { getsockopt(fd, 0xffff, 0x1024, &mut n, &mut len); }  // SO_NWRITE
+            n
+        }
     }
     #[cfg(windows)]
     mod sys {
@@ -343,34 +408,69 @@ pub mod reactor {
         pub fn fired(p: &PollFd) -> bool { p.revents != 0 }
         pub fn wait(fds: &mut [PollFd], ms: i32) { unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, ms); } }
         pub fn raw_udp(s: &std::net::UdpSocket) -> Raw { use std::os::windows::io::AsRawSocket; s.as_raw_socket() as usize }
+        pub fn unsent(_: Raw) -> i32 { 0 }                                // Windows doesn't say
     }
     pub use sys::Raw;
+    /// How much of what was written to a TCP connection the other side hasn't taken yet.
+    pub fn unsent(fd: Raw) -> i32 { sys::unsent(fd) }
 
-    /// Block this thread until the socket is ready (READ or WRITE) or the timeout passes.
-    /// Returns false on timeout.
-    pub fn wait_ready(fd: Raw, ev: i16, timeout: Option<std::time::Duration>) -> bool {
+    /// Whether this side has closed a socket. Those who wait for the socket have to be told: Unix's
+    /// `poll` notices a `shutdown`, but Windows' WSAPoll says nothing of it, neither to a call that
+    /// waits already nor to a new one, though reading and writing would both return at once.
+    #[derive(Default)]
+    pub struct Closed(AtomicBool);
+    impl Closed {
+        pub fn is_set(&self) -> bool { self.0.load(Ordering::SeqCst) }
+        /// Ends every wait on the socket. Call it after `shutdown`, so that whoever wakes finds it closed.
+        pub fn set(&self, fd: Raw) {
+            self.0.store(true, Ordering::SeqCst);
+            let Some(r) = REACTOR.get() else { return };
+            let mut regs = lock(&r.regs);
+            let (mine, others): (Vec<Reg>, Vec<Reg>) = std::mem::take(&mut *regs).into_iter().partition(|reg| reg.0 == fd);
+            *regs = others;
+            drop(regs);
+            for reg in mine { reg.3.store(true, Ordering::SeqCst); reg.2.wake(); }
+        }
+    }
+
+    /// How long a thread waits before it looks around: for a cancelled task, and on Windows also
+    /// whether the socket was closed, which nothing else would tell it.
+    const LOOK_AROUND: i32 = if cfg!(windows) { 100 } else { 1000 };
+
+    /// Block this thread until the socket is ready (READ or WRITE), or closed by this side, or the
+    /// timeout passes. Returns false on timeout.
+    pub fn wait_ready(fd: Raw, ev: i16, timeout: Option<std::time::Duration>, closed: &Closed) -> bool {
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         loop {
             let ms = match deadline {
-                None => 1000,
+                None => LOOK_AROUND,
                 Some(d) => {
                     let left = d.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() { return false; }
-                    left.as_millis().min(1000).max(1) as i32
+                    left.as_millis().min(LOOK_AROUND as u128).max(1) as i32
                 }
             };
             let mut fds = [sys::new(fd, ev)];
             super::blocking(|| sys::wait(&mut fds, ms));
-            if sys::fired(&fds[0]) { return true; }
+            if sys::fired(&fds[0]) || closed.is_set() { return true; }
             super::check_cancelled();
         }
     }
 
-    struct Reactor { regs: Mutex<Vec<(Raw, i16, Waker, Arc<AtomicBool>)>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }
+    /// Block this thread until one of these can be read, or for a while.
+    pub(crate) fn wait_for_any(all: [Raw; 2], ms: i32) -> [bool; 2] {
+        let mut fds = all.map(|fd| sys::new(fd, READ));
+        super::blocking(|| sys::wait(&mut fds, ms));
+        [sys::fired(&fds[0]), sys::fired(&fds[1])]
+    }
+    pub(crate) fn raw_udp(s: &std::net::UdpSocket) -> Raw { sys::raw_udp(s) }
+
+    type Reg = (Raw, i16, Waker, Arc<AtomicBool>);
+    static REACTOR: std::sync::OnceLock<Reactor> = std::sync::OnceLock::new();
+    struct Reactor { regs: Mutex<Vec<Reg>>, wake: std::net::UdpSocket, wake_to: std::net::SocketAddr }
 
     fn reactor() -> &'static Reactor {
-        static R: std::sync::OnceLock<Reactor> = std::sync::OnceLock::new();
-        R.get_or_init(|| {
+        REACTOR.get_or_init(|| {
             let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("can't start the I/O reactor");
             let addr = rx.local_addr().expect("reactor address");
             let _ = rx.set_nonblocking(true);
@@ -403,9 +503,21 @@ pub mod reactor {
     }
 
     /// Resolves when the socket can be read (READ) or written (WRITE) without blocking.
-    pub struct Ready { fd: Raw, ev: i16, fired: Option<Arc<AtomicBool>> }
-    pub fn ready(fd: Raw, ev: i16) -> Ready { Ready { fd, ev, fired: None } }
-    impl Future for Ready {
+    pub struct Ready<'a> { fd: Raw, ev: i16, fired: Option<Arc<AtomicBool>>, closed: Option<&'a Closed> }
+    pub fn ready(fd: Raw, ev: i16) -> Ready<'static> { Ready { fd, ev, fired: None, closed: None } }
+    /// The same for a socket that this side can close meanwhile, which ends the wait too.
+    pub fn ready_or_closed(fd: Raw, ev: i16, closed: &Closed) -> Ready<'_> { Ready { fd, ev, fired: None, closed: Some(closed) } }
+    /// The same, for as long as `timeout` says. -> false when it passed first
+    pub async fn ready_within(fd: Raw, ev: i16, timeout: Option<std::time::Duration>, closed: &Closed) -> bool {
+        let mut ready = ready_or_closed(fd, ev, closed);
+        let Some(timeout) = timeout else { ready.await; return true };
+        let mut late = super::delay_async(timeout.as_millis().clamp(1, i64::MAX as u128) as i64);
+        std::future::poll_fn(|cx| {
+            if Pin::new(&mut ready).poll(cx).is_ready() { return Poll::Ready(true); }
+            Pin::new(&mut late).poll(cx).map(|_| false)
+        }).await
+    }
+    impl Future for Ready<'_> {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             check_cancelled();
@@ -415,6 +527,8 @@ pub mod reactor {
             lock(&r.regs).push((self.fd, self.ev, cx.waker().clone(), flag.clone()));
             let _ = r.wake.send_to(&[1], r.wake_to);
             self.fired = Some(flag);
+            // closed before that was on the list: `set` has missed it
+            if self.closed.is_some_and(|c| c.is_set()) { return Poll::Ready(()); }
             Poll::Pending
         }
     }
@@ -650,7 +764,7 @@ impl<T> Unpin for ChanSend<T> {}
 impl<T> Future for ChanSend<T> {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let ch = self.0.clone();
         let mut g = lock(&ch.0.st);
         if g.closed { drop(g); panic!("send on a closed channel"); }
@@ -669,7 +783,7 @@ pub struct ChanRecv<T>(Channel<T>);
 impl<T> Future for ChanRecv<T> {
     type Output = Option<T>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        check_cancelled();
+        ready!(poll_turn(cx, 1));
         let mut g = lock(&self.0.0.st);
         if let Some(v) = g.queue.pop_front() { g.wake_tx(); self.0.0.not_full.notify_one(); return Poll::Ready(Some(v)); }
         if g.closed { return Poll::Ready(None); }
@@ -951,4 +1065,64 @@ pub fn show_object(id: usize, name: &str, body: impl FnOnce() -> String) -> Stri
     impl Drop for Pop { fn drop(&mut self) { SHOWING.with(|s| { s.borrow_mut().pop(); }); } }
     let _p = Pop;
     body()
+}
+
+/// A limit for tests whose threads wait for each other: one that hangs fails, and says what hung,
+/// instead of holding up everything after it.
+#[cfg(test)]
+pub(crate) mod limited {
+    use super::*;
+    use std::thread::JoinHandle;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The named parts of a test that are running.
+    #[derive(Clone, Default)]
+    pub(crate) struct Parts(Arc<Mutex<Vec<String>>>);
+    struct Running(Parts, String);
+    impl Drop for Running {
+        fn drop(&mut self) { let mut parts = lock(&self.0.0); if let Some(i) = parts.iter().position(|p| *p == self.1) { parts.remove(i); } }
+    }
+    impl Parts {
+        pub(crate) fn spawn<T: Send + 'static>(&self, name: &str, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+            lock(&self.0).push(name.to_string());
+            let running = Running(self.clone(), name.to_string());
+            std::thread::spawn(move || { let _running = running; f() })
+        }
+    }
+
+    /// Tests with a limit run beside each other, but none beside one that keeps every core busy: many
+    /// of them measure how long something takes.
+    static ALONE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(crate) fn limited(test: impl FnOnce(&Parts) + Send + 'static) {
+        let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
+        run(test)
+    }
+    /// For a test that keeps every core busy.
+    pub(crate) fn limited_alone(test: impl FnOnce(&Parts) + Send + 'static) {
+        let _alone = ALONE.write().unwrap_or_else(|e| e.into_inner());
+        run(test)
+    }
+    fn run(test: impl FnOnce(&Parts) + Send + 'static) {
+        let parts = Parts::default();
+        let (inner, (done, ended)) = (parts.clone(), std::sync::mpsc::channel::<()>());
+        let thread = std::thread::spawn(move || { let _done = done; test(&inner) });
+        match ended.recv_timeout(LIMIT) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => if let Err(e) = thread.join() { resume_unwind(e) },
+            _ => panic!("the test hangs: it hasn't ended after {LIMIT:?}, nor have its threads {:?}", lock(&parts.0)),
+        }
+    }
+
+    /// Waits for a future on this thread.
+    pub(crate) fn wait<T>(f: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark() } }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { return v; }
+            std::thread::park();
+        }
+    }
 }

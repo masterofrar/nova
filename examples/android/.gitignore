@@ -1,0 +1,6 @@
+shop-android/
+build/
+.gradle/
+.kotlin/
+.idea/
+local.properties

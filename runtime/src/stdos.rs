@@ -92,8 +92,16 @@ impl NFs {
         let ms = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         Ok(NDateTime(ms))
     }
-    pub fn tempDir() -> Str { s(std::env::temp_dir().to_string_lossy()) }
+    pub fn tempDir() -> Str {
+        #[cfg(any(target_os = "android", feature = "jvm"))]
+        if crate::jni::loaded() { return app_folder(crate::jni::cache_dir()); }
+        s(std::env::temp_dir().to_string_lossy())
+    }
 }
+
+/// A folder that Android gives the app. Without `init`, the error that says to call it.
+#[cfg(any(target_os = "android", feature = "jvm"))]
+fn app_folder(path: Result<String, String>) -> Str { s(path.unwrap_or_else(|e| panic!("{}", e))) }
 
 // ---------------------------------------------------------------- Path
 
@@ -170,6 +178,8 @@ impl NOs {
     pub fn arch() -> Str { s(std::env::consts::ARCH) }
     pub fn pid() -> i64 { std::process::id() as i64 }
     pub fn homeDir() -> Option<Str> {
+        #[cfg(any(target_os = "android", feature = "jvm"))]
+        if crate::jni::loaded() { return Some(app_folder(crate::jni::files_dir())); }
         std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(Str::from)
     }
     pub fn lineSeparator() -> Str { s(if cfg!(windows) { "\r\n" } else { "\n" }) }

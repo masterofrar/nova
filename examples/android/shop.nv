@@ -1,0 +1,113 @@
+// The Nova half of the sample app. The screen is Kotlin (app/); what happens behind it is here. In this folder:
+//   nova build shop.nv --lib --target android --package com.example.shop
+
+/// Which of Nova's libraries this phone uses: android-arm64, android-armv7, or android-x64 on the emulator.
+@export
+fun target(): String = Platform.target()
+
+@export
+fun total(price: Float, count: Int, member: Bool): Float {
+    val full = price * count.toFloat()
+    return if (member) full * 0.9 else full
+}
+
+@export
+fun greet(name: String): String = "أهلاً $name 👋"
+
+/// An Err arrives in Kotlin as a NovaException with this text.
+@export
+fun findPrice(item: String): Result<Float, String> {
+    val prices = mapOf("tea" to 2.5, "coffee" to 4.0)
+    val price = prices.get(item)
+    if (price == null) return Err("there is no $item in this shop")
+    return Ok(price)
+}
+
+/// So does an error that ends an ordinary program, such as an index that isn't in the list. The app goes on.
+@export
+fun itemAt(index: Int): String = listOf("tea", "coffee", "honey")[index]
+
+/// A page from the web. A site or the phone's connection can be away for a moment, so it tries three times.
+@export
+fun fetchPage(url: String, http3: Bool): Result<String, String> {
+    Http.setTimeout(10.sec)
+    Http.setHttp3(http3)
+    var problem = ""
+    for (seconds in listOf(0, 1, 3)) {
+        sleep(seconds.sec)
+        val answer = Http.get(url)
+        val page = answer.getOrNull()
+        if (page == null) {
+            problem = answer.errorOrNull() ?: ""
+        } else if (!page.isOk()) {
+            problem = "the site answered with status ${page.status}"
+        } else if (http3 && page.header("x-nova-http-version") != "3") {
+            problem = "the site answered, but not over HTTP/3 (some networks block UDP, which it needs)"
+        } else {
+            return Ok(page.body)
+        }
+    }
+    return Err("$url: $problem")
+}
+
+/// Keeps a page in the app's database. -> how many pages are in it now
+@export
+fun savePage(url: String, body: String): Result<Int, String> {
+    val db = openDatabase()?
+    defer { db.close() }
+    db.execute("insert into pages (url, body) values (?, ?)", Json.of(url), Json.of(body))?
+    println("saved $url")                    // println writes to Logcat, under the tag Nova
+    val row = db.queryOne("select count(*) as n from pages")?
+    return Ok(row?.get("n")?.asInt() ?: 0)
+}
+
+/// The page that was saved last, or null.
+@export
+fun lastPage(): Result<String?, String> {
+    val db = openDatabase()?
+    defer { db.close() }
+    val row = db.queryOne("select body from pages order by id desc limit 1")?
+    return Ok(row?.get("body")?.asString())
+}
+
+fun openDatabase(): Result<SqlDatabase, String> {
+    val db = Db.connect("sqlite:${appFolder()}/shop.db")?
+    db.executeScript("create table if not exists pages (id integer primary key, url text, body text)")?
+    return Ok(db)
+}
+
+/// Threads that all add to one number, and each ask Android for the app's cache folder. -> the number
+@export
+fun countTogether(threads: Int, times: Int): Result<Int, String> {
+    val counter = Shared(0)
+    val folders = (1..threads).map {
+        spawn {
+            repeat(times) { counter.lock() += 1 }
+            Fs.tempDir()
+        }
+    }.map { it.join() }
+    if (folders.distinct().size != 1) return Err("the threads got different folders: $folders")
+    return Ok(counter.get())
+}
+
+/// A moment as the clock on this phone shows it.
+@export
+fun clock(epochMillis: Int): String {
+    val zone = TimeZone.local()
+    return ZonedDateTime.at(DateTime.fromEpochMillis(epochMillis), zone).format("yyyy-MM-dd HH:mm") + " " + zone.id
+}
+
+/// Writes a file in the app's own folder and adds a line to it. -> its path
+@export
+fun saveNote(first: String, second: String): Result<String, String> {
+    val path = Path.join(appFolder(), "note.txt")
+    Fs.writeText(path, first + "\n")?
+    Fs.appendText(path, second + "\n")?
+    return Ok(path)
+}
+
+@export
+fun readNote(): Result<String, String> = Fs.readText(Path.join(appFolder(), "note.txt"))
+
+/// The folder that only this app can read. Shop.init(context) tells Nova where it is.
+fun appFolder(): String = Os.homeDir()!!

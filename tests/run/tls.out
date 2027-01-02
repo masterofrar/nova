@@ -6,7 +6,15 @@ server: alpn=echo/1 lines=2
 pem: ok
 true
 true
+check: false, connected: true
+check: true, connected: false
+check: true, connected: false
 true
+true
+unchecked: true
+checked again: true
+unchecked: true
+checked again: true
 200 hello nova
 5000 null
 404

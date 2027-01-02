@@ -1,0 +1,8 @@
+// A second library in the test app, with the names that need care: a file name that starts with a
+// digit, an underscore, and Kotlin keywords.
+
+@export
+fun get_it(): Int = 41
+
+@export
+fun `when`(`object`: Int): Int = `object` + 1

@@ -44,6 +44,11 @@ pub mod seq;
 pub use seq::*;
 pub mod template;
 pub use template::*;
+pub mod android;
+#[cfg(any(target_os = "android", feature = "jvm", test))]
+pub mod jni;
+#[cfg(any(target_os = "android", feature = "jvm", test))]
+pub mod tls_java;
 pub mod platform;
 pub mod delegate;
 pub mod flow;
@@ -802,6 +807,30 @@ thread_local! {
     pub static DROPPING_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Runs a `deinit` block. While another error travels out, an error in the block ends there: Rust
+/// stops the whole program when a destructor fails then. The first error is the one that arrives.
+#[inline]
+pub fn run_deinit(body: impl FnOnce()) {
+    if !std::thread::panicking() && !DROPPING_FAILED.with(|c| c.get()) { return body(); }
+    let caught = CAUGHT.with(|c| c.borrow_mut().take());
+    let captured = stdsys::swap_captured(None);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    CAUGHT.with(|c| *c.borrow_mut() = caught);
+    stdsys::swap_captured(captured);
+}
+
+/// A global of a Kotlin library, made when it's first used. Unlike LazyLock it can be tried again
+/// after an error: the app goes on, and may call `init` and then use the global again.
+pub struct NRetryLock<T> { value: std::sync::OnceLock<T>, make: fn() -> T }
+impl<T> NRetryLock<T> {
+    pub const fn new(make: fn() -> T) -> Self { NRetryLock { value: std::sync::OnceLock::new(), make } }
+}
+impl<T> std::ops::Deref for NRetryLock<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { self.value.get_or_init(self.make) }
+}
+
 /// A raw pointer a defer guard may carry into async code (it only runs on the owning task).
 pub struct NSendPtr<T: ?Sized>(pub *mut T);
 unsafe impl<T: ?Sized> Send for NSendPtr<T> {}
@@ -816,9 +845,7 @@ pub struct NDeferGuard<F: FnMut()>(pub Option<F>);
 impl<F: FnMut()> Drop for NDeferGuard<F> {
     fn drop(&mut self) {
         if std::thread::panicking() || DROPPING_FAILED.with(|c| c.get()) {
-            if let Some(mut f) = self.0.take() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f()));
-            }
+            if let Some(f) = self.0.take() { run_deinit(f); }       // its own error doesn't replace the first one
         }
     }
 }

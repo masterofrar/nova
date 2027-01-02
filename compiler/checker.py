@@ -11,6 +11,7 @@ from . import derive as D
 from . import consteval as CE
 from . import targets as TG
 from . import modules as MOD
+from . import androidgen
 
 
 @dataclass(eq=False)
@@ -94,10 +95,14 @@ class Checker:
         self.expr_lambdas = []
         self.aliases = {}
         self.used_features = set()
+        self.calls = {}          # FunInfo of the standard library (None: the program) -> the functions it calls
+        self.in_fun = None       # the function whose body is being checked
         self.local_fun_list = []
         self.local_outer = None
         self.fn_ok = set()       # ids of Name nodes where a closure may appear (callee / argument)
         self.local_funs = 0
+        self.exports_to = None       # who calls the @export functions: "C", "Kotlin" (Android), or None: either could
+        self.kotlin_lib = False      # building a library for Kotlin
 
     # ------------------------------------------------------------ errors
     def err(self, msg, loc, hint=None):
@@ -275,14 +280,21 @@ class Checker:
                 self.check_enum_bodies(self.enums[d.name])
         self.finish_lambdas()
         self.check_thread_captures()
+        self.note_features()
+        if self.exports_to == "Kotlin":
+            self.check_kotlin_exports()
         mode = getattr(self, "run_mode", None)
         if mode in ("test", "bench"):
             self.collect_tests(decls, mode)
         elif getattr(self, "lib_mode", False):
             if not any(getattr(f, "is_export", False) for f in self.funs.values()):
-                self.err("a library needs at least one `@export fun` for C to call", self.prog.loc)
+                self.err(f"a library needs at least one `@export fun` for {self.exports_to or 'C'} to call",
+                         self.prog.loc)
         elif "main" not in self.funs and mode != "module":
-            self.err("the program has no `fun main()`", self.prog.loc)
+            library = any(getattr(f, "is_export", False) for f in self.funs.values())
+            if not (library and (mode == "check" or getattr(self, "editor", False))):       # looked at, not built
+                self.err("the program has no `fun main()`", self.prog.loc,
+                         hint="it has `@export` functions: build it as a library, with --lib" if library else None)
         elif "main" in self.funs and mode != "module":
             mf = self.funs["main"]
             if mf.ret not in (UNIT, INT) and not "async" in getattr(mf.decl, "modifiers", []):
@@ -301,6 +313,15 @@ class Checker:
         if self.errors:
             raise NovaErrors(self.errors)
         return self
+
+    def check_kotlin_exports(self):
+        """What can only be checked once every function's return type is known."""
+        androidgen.check_names(self)
+        for f in androidgen.exports(self):
+            ret = self.fun_ret(f, f.decl.loc)
+            if ret is not ERROR and not androidgen.ret_ok(ret):
+                self.err(f"a {ret} can't be returned to Kotlin; {androidgen.USE}, or a Result<T, String> of them "
+                         f"(for anything else, return JSON text)", f.decl.loc)
 
     def collect_tests(self, decls, mode):
         """`nova test` / `nova bench`: find the @Test (or @Bench) functions of the file."""
@@ -1572,10 +1593,16 @@ class Checker:
             if owner is not None or d.receiver is not None or d.type_params or "async" in mods or "unsafe" in mods:
                 self.err("@export functions must be top-level, not generic, async or unsafe", d.loc)
             for p in params:
-                if not (self.ffi_type_ok(p.ty) or p.ty is STRING):
+                kotlin_ok = self.exports_to != "C" and androidgen.param_ok(p.ty)
+                if self.exports_to == "Kotlin":
+                    if p.ty is not ERROR and not kotlin_ok:
+                        self.err(f"'{p.name}': a {p.ty} can't be passed from Kotlin; {androidgen.USE} "
+                                 f"(for anything else, pass JSON text)", d.loc)
+                elif not (self.c_type_ok(p.ty) or kotlin_ok):
                     self.err(f"'{p.name}': a {p.ty} can't be passed from C; use Int, Int32, Float, Bool, String, "
                              f"Ptr<T> or a @repr(C) class", d.loc)
-            if ret is not None and not (self.ffi_type_ok(ret, ret=True) or ret is STRING):
+            kotlin_ok = self.exports_to != "C" and ret is not None and androidgen.ret_ok(ret)
+            if ret is not None and self.exports_to != "Kotlin" and not (self.c_type_ok(ret, ret=True) or kotlin_ok):
                 self.err(f"an exported function can't return a {ret} to C", d.loc)
         tf = [a for n, a in (getattr(d, "annotations", None) or []) if n == "targetFeature"]
         f.target_features = []
@@ -2378,7 +2405,8 @@ class Checker:
 
     def check_fun_body_inner(self, f: FunInfo):
         d = f.decl
-        saved_ctx, saved_scope = self.ctx, self.scope
+        saved_ctx, saved_scope, saved_fun = self.ctx, self.scope, self.in_fun
+        self.in_fun = f
         cls = f.owner
         this_ty = cls.self_ty() if cls else None
         if getattr(f, "enum_of", None) is not None:
@@ -2404,7 +2432,7 @@ class Checker:
             self.check_fun_body_rest(f, d)
         finally:
             self.ctx_frames = saved_frames
-            self.ctx, self.scope = saved_ctx, saved_scope
+            self.ctx, self.scope, self.in_fun = saved_ctx, saved_scope, saved_fun
 
     def check_fun_body_rest(self, f, d):
         for p, pd in zip(f.params, d.params):
@@ -3944,6 +3972,10 @@ class Checker:
             return True
         return False
 
+    def c_type_ok(self, t, ret=False):
+        """Can an @export function called from C have this type?"""
+        return self.ffi_type_ok(t, ret) or t is STRING
+
     def need_unsafe(self, what, loc, hint=None):
         if not getattr(self.ctx, "unsafe", False):
             self.err(f"{what} is unsafe; put it inside `unsafe {{ }}` or an `unsafe fun`", loc,
@@ -4995,6 +5027,7 @@ class Checker:
                      f"wrap it in a lambda", e.loc)
             return ERROR
         e.fun = f
+        self.note_use(e, f)
         return FnTy([p.ty for p in f.params], self.fun_ret(f, e.loc))
 
     def check_local_fun(self, s):
@@ -5932,6 +5965,7 @@ class Checker:
         if m.is_mut and implicit and not self.ctx.mut_this and self.ctx.fun is not None:
             self.err(f"'{m.name}' changes the object; declare '{self.ctx.fun.name}' as `mut fun`", e.loc)
         e.fun = m
+        self.note_use(e, m)
         subst = dict(self.inst(recv_ty, m.owner)) if isinstance(strip_ref(recv_ty), ClassTy) else {}
         if m.receiver is not None and m.type_params:
             self.unify(m.receiver, recv_ty, subst)
@@ -5967,8 +6001,7 @@ class Checker:
             if not self.errors or True:
                 self.fold_const_call(e, f)
             return t
-        if e.loc is not None and not str(e.loc.file).startswith("<"):
-            self.note_feature(f)        # only calls in the program itself turn on optional features
+        self.note_use(e, f)
         if getattr(f, "native", None) is not None:
             saved = getattr(self, "_native_call", False)
             self._native_call = True
@@ -5978,11 +6011,22 @@ class Checker:
                 self._native_call = saved
         return self.call_fun_inner(e, f, expected)
 
-    def note_feature(self, f):
-        owner = getattr(f, "static_of", None) or f.owner
-        feat = getattr(owner, "feature", None) if owner is not None else None
-        if feat:
-            self.used_features.add(feat)
+    def note_use(self, e, f):
+        """The function that is checked now calls f, or passes it on."""
+        by_std = e.loc is not None and str(e.loc.file).startswith("<std/")
+        self.calls.setdefault(self.in_fun if by_std else None, set()).add(f)
+
+    def note_features(self):
+        """Optional features of the runtime (@feature on a native class) that the program needs: those of
+        the functions it calls, itself or through the standard library."""
+        seen, todo = set(), [None]
+        while todo:
+            for f in self.calls.get(todo.pop(), set()) - seen:
+                seen.add(f)
+                todo.append(f)
+                feat = getattr(getattr(f, "static_of", None) or f.owner, "feature", None)
+                if feat:
+                    self.used_features.add(feat)
 
     def call_fun_inner(self, e, f: FunInfo, expected):
         if getattr(f, "target_features", None):

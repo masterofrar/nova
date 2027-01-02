@@ -13,7 +13,7 @@ pub struct NPlatform;
 impl NPlatform {
     pub fn os() -> Str { s(if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "linux") { "linux" } else { std::env::consts::OS }) }
     pub fn arch() -> Str { s(std::env::consts::ARCH) }
-    pub fn osName() -> Str { s(if cfg!(target_os = "windows") { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else { "Linux" }) }
+    pub fn osName() -> Str { s(if cfg!(target_os = "windows") { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else if cfg!(target_os = "android") { "Android" } else { "Linux" }) }
     pub fn archName() -> Str {
         s(if cfg!(target_arch = "x86_64") { "X86_64" } else if cfg!(target_arch = "aarch64") { "Arm64" }
           else if cfg!(target_arch = "riscv64") { "RiscV64" } else if cfg!(target_arch = "arm") { "Arm32" } else { "X86" })

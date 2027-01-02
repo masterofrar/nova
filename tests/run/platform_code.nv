@@ -4,7 +4,7 @@ expect fun configDir(): String
 @platform(Windows)
 actual fun configDir(): String = (Os.env("APPDATA") ?: "C:\\") + "\\nova"
 
-@platform(Linux, MacOS)
+@platform(Linux, MacOS, Android)
 actual fun configDir(): String = (Os.env("HOME") ?: "/tmp") + "/.config/nova"
 
 @arch(Arm64)
@@ -19,7 +19,7 @@ fun vectorUnit(): String = "scalar"
 @platform(Windows)
 fun pathSep(): String = "\\"
 
-@platform(Linux, MacOS)
+@platform(Linux, MacOS, Android)
 fun pathSep(): String = "/"
 
 fun main() {
@@ -27,6 +27,7 @@ fun main() {
         Windows -> "Windows"
         MacOS -> "MacOS"
         Linux -> "Linux"
+        Android -> "Android"
     }
     println(osName == Platform.osName())
     val unit = when (arch) {

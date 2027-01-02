@@ -38,6 +38,49 @@ def read(path):
         return f.read()
 
 
+def android_skips():
+    """tests/android/skip.txt: the tests that can't pass on Android -> why."""
+    lines = [l for l in read(os.path.join(HERE, "android", "skip.txt")).splitlines() if l and not l.startswith("#")]
+    return {name: reason.strip() for name, _, reason in (l.partition(": ") for l in lines)}
+
+
+JVM_CHECKS = ["jniStrings", "bytes", "nullable", "resultThrows", "panicThrows", "afterPanic", "deinitErrors",
+              "tempDirBeforeInit", "tempDirAfterInit", "manyThreads", "tlsGood12", "tlsGood13", "tlsServerName",
+              "tlsUnknownCa", "tlsWrongHost", "tlsExpired", "tlsExtraRoot", "tlsOnlyTheseRoots", "tlsInsecure13",
+              "tlsInsecure12", "tlsMax12", "tlsBigBody", "tlsWriters", "tlsPeerCloses", "tlsSilentServer", "https", "verifyChain",
+              "httpsServer", "noInternetPermission", "tlsManyThreads"]
+
+
+def android_jvm():
+    """Build tests/android/androidlib.nv for this machine's Java and call it from there, with
+    Java's own checks of JNI calls on. -> what went wrong, or None."""
+    sys.path.insert(0, os.path.join(HERE, "android"))
+    import tls_servers
+    env = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}      # they add output
+    with tempfile.TemporaryDirectory() as tmp, tls_servers.running(tmp) as servers:
+        trusted = os.path.join(tmp, "trusted.p12")                      # what this Java trusts from the start
+        ports = [f"-Dport.{name}={port}" for name, port in servers.items() if isinstance(port, int)]
+        libs = os.path.join(tmp, "androidlib-android", "jniLibs")
+        for cmd in ([sys.executable, NOVA, "build", os.path.join(HERE, "android", "androidlib.nv"), "--lib", "--jvm"],
+                    ["javac", "-encoding", "UTF-8", "-d", tmp, os.path.join(HERE, "android", "jvm", "NovaJvmTest.java")],
+                    ["keytool", "-importcert", "-noprompt", "-file", os.path.join(tmp, "system.pem"), "-keystore", trusted,
+                     "-storepass", "nova-test"],
+                    ["java", "-Xcheck:jni", "-Djavax.net.ssl.trustStore=" + trusted, "-Djavax.net.ssl.trustStorePassword=nova-test",
+                     "-Dcertificates=" + tmp, *ports, "-cp", tmp, "LIBS", "nova.androidlib.NovaJvmTest"]):
+            if "LIBS" in cmd:
+                cmd[cmd.index("LIBS")] = "-Djava.library.path=" + os.path.join(libs, os.listdir(libs)[0])
+            r = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=900)
+            if r.returncode != 0:
+                return f"$ {' '.join(cmd)}\n{r.stdout}{r.stderr}"
+        if not os.path.isfile(os.path.join(tmp, "androidlib-android", "kotlin", "nova", "androidlib", "Androidlib.kt")):
+            return "there is no Kotlin file"
+    # nothing but the ok lines: Java prints its warnings about JNI calls among them
+    if r.stdout.splitlines() != [f"ok {name}" for name in JVM_CHECKS] or r.stderr:
+        return r.stdout + r.stderr
+    return None
+
+
 def main():
     args = sys.argv[1:]
     if "--target" in args:
@@ -45,6 +88,8 @@ def main():
         TARGET.extend(["--target", args[i + 1]])
         del args[i:i + 2]
         print(f"target: {args and args[0] or 'all tests'} for {TARGET[1]}")
+    android = bool(TARGET) and TARGET[1].startswith("android")
+    cant = android_skips() if android else {}
     flt = args[0] if args else ""
     passed, failed, skipped = 0, [], []
     examples = os.path.join(os.path.dirname(HERE), "examples")
@@ -80,6 +125,11 @@ def main():
         name = os.path.relpath(path, os.path.dirname(HERE))
         if not name.endswith(".nv") or flt not in name or not os.path.exists(path[:-3] + ".out"):
             continue
+        why = cant.get(name.replace(os.sep, "/"))
+        if why:
+            skipped.append(name)
+            print(f"  skip  {name} ({why})")
+            continue
         want = read(path[:-3] + ".out")
         stdin_path = path[:-3] + ".in"
         stdin = read(stdin_path) if os.path.exists(stdin_path) else None
@@ -90,10 +140,10 @@ def main():
         if p.returncode == 0 and p.stdout == want:
             passed += 1
             print(f"  ok    {name}")
-        elif "SQLite library (libsqlite3) isn't installed" in p.stderr:
+        elif "SQLite library (libsqlite3) isn't installed" in p.stderr and not android:
             skipped.append(name)
             print(f"  skip  {name} (SQLite isn't installed on this machine)")
-        elif "TLS needs OpenSSL, which isn't installed" in p.stderr:
+        elif "TLS needs OpenSSL, which isn't installed" in p.stderr and not android:
             skipped.append(name)
             print(f"  skip  {name} (OpenSSL isn't installed for this target)")
         else:
@@ -162,8 +212,8 @@ def main():
         r = subprocess.run([sys.executable, NOVA, "test", os.path.join(unitdir, fn)] + TARGET,
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         if fn == "failing_expected.nv":
-            ok = r.returncode == 1 and "1 passed, 3 failed: badEq, badIndex, noFailure" in r.stdout \
-                and "expected: [1, 3]" in r.stdout
+            ok = r.returncode == 1 and "1 passed, 4 failed: badEq, badIndex, noFailure, firstError" in r.stdout \
+                and "expected: [1, 3]" in r.stdout and "the test's error" in r.stdout and "the deinit's error" not in r.stdout
         else:
             ok = r.returncode == 0 and " passed in " in r.stdout
         if ok:
@@ -195,7 +245,7 @@ def main():
         top = os.path.dirname(HERE)
         r = subprocess.run([sys.executable, NOVA, "fmt", "--check"] +
                            [os.path.join(top, d) for d in ("examples", "stdlib", "benchmarks")] +
-                           [os.path.join(HERE, d) for d in ("run", "unit", "panic", "fail")],
+                           [os.path.join(HERE, d) for d in ("run", "unit", "panic", "fail", "android")],
                            capture_output=True, text=True, encoding="utf-8")
         if r.returncode == 0:
             passed += 1
@@ -271,6 +321,49 @@ def main():
         else:
             failed.append("sqlserver/tls")
             print("  FAIL  sqlserver/tls\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # a TLS server that ends in the middle of its clients' handshakes
+    if not TARGET and (flt == "" or flt in "tls/exit"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tls_exit.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1200)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    tls/exit ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("tls/exit")
+            print("  FAIL  tls/exit\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # Android: finding the NDK, cargo's settings, and running through adb (with stand-ins for both)
+    if not TARGET and (flt == "" or flt in "android/targets"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "android_targets.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    android/targets ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("android/targets")
+            print("  FAIL  android/targets\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # Android libraries: the generated Kotlin and JNI code, and the errors for types that can't cross
+    if not TARGET and (flt == "" or flt in "android/gen"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "android_gen.py")], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=900)
+        if r.returncode == 0:
+            passed += 1
+            print(f"  ok    android/gen ({(r.stdout.strip().splitlines() or [''])[-1]})")
+        else:
+            failed.append("android/gen")
+            print("  FAIL  android/gen\n" + "\n".join("    " + l for l in (r.stdout + r.stderr).splitlines()[-30:]))
+    # an Android library called from Java on this machine (skipped without a JDK)
+    if sys.platform == "linux" and not TARGET and (flt == "" or flt in "android/jvm"):
+        if shutil.which("javac") and shutil.which("java"):
+            problem = android_jvm()
+            if problem is None:
+                passed += 1
+                print("  ok    android/jvm (a Nova library called from Java: text, errors, folders, threads, TLS)")
+            else:
+                failed.append("android/jvm")
+                print("  FAIL  android/jvm\n" + "\n".join("    " + l for l in problem.splitlines()[-40:]))
+        else:
+            skipped.append("android/jvm")
+            print("  skip  android/jvm (no JDK on this machine)")
     # HTTP/3 against a real browser (skipped when Chrome isn't installed)
     if not TARGET and (flt == "" or flt in "http3/browser"):
         r = subprocess.run([sys.executable, os.path.join(HERE, "h3_browser.py")], capture_output=True, text=True,

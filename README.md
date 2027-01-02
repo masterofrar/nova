@@ -37,7 +37,8 @@ features (`@Reflect`, `@derive(Json)`, `const fun`, generators, lazy sequences, 
 context parameters). The standard library covers files, processes, time, math, JSON/CSV/TOML,
 regular expressions, hashing, logging, TCP/UDP, an HTTP client and server, databases and a test
 runner. One source file builds for Linux, Windows and macOS on x86-64 and ARM64
-(see [Platforms and CPUs](#platforms-and-cpus)). The tools include a project generator, a formatter, a
+(see [Platforms and CPUs](#platforms-and-cpus)), and a Nova library can be the inside of an
+[Android app](#android). The tools include a project generator, a formatter, a
 package manager and a language server for any editor.
 
 ## Requirements
@@ -45,7 +46,8 @@ package manager and a language server for any editor.
 - Python 3.10 or newer (the compiler is written in Python, standard library only)
 - Rust 1.86 or newer with Cargo (Nova compiles through Rust; install it from https://rustup.rs)
 
-No internet access is needed to build Nova programs.
+No internet access is needed to build Nova programs. (One exception: the first
+[Android](#android) library that uses a database downloads SQLite's source.)
 
 ## Install
 
@@ -90,7 +92,7 @@ Inside the Nova folder you can also run the compiler directly:
 ./nova build examples/shapes.nv --release -o shapes
 ./shapes                              # a standalone native program
 ./nova build examples/shapes.nv --small -o shapes   # optimized for size instead of speed
-./nova check myprogram.nv             # report errors without building
+./nova check myprogram.nv             # report errors without building (also for a library of @export functions)
 ./nova test tests/unit/shop_test.nv   # run a file's @Test functions
 ./nova run examples/http_server.nv    # a JSON web API that tests itself
 python3 tests/run_tests.py            # run the compiler's own test suite
@@ -287,11 +289,12 @@ An error that stops the program (a failed `!!`, an index out of range, `panic(..
 caught where you choose, as a `Result`:
 
 ```kotlin
-val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 is out of range ...")
+val r = catchPanic { riskyParse(input) }      // Ok(value) or Err("index 7 out of bounds for list of size 3")
 println(r.errorOrNull())
 ```
 
-While the error travels out, `deinit` and `defer` blocks run as usual.
+While the error travels out, `deinit` and `defer` blocks run as usual, except for `defer` blocks that
+use the object itself (`this` or its properties).
 
 ### Classes and inheritance
 
@@ -754,7 +757,8 @@ fun work(): Result<Int, String> {
 ```
 
 A subclass's `deinit` runs before its base class's. `defer` blocks run in reverse order,
-before the block's objects are destroyed; a panic skips `defer` but still runs `deinit`.
+before the block's objects are destroyed. An error that stops the block (a panic) runs both, except
+for `defer` blocks that use the object itself (`this` or its properties): they run on normal ways out.
 
 ### Sharing
 
@@ -1002,14 +1006,16 @@ val total = taskScope {                       // every task inside finishes befo
 ```
 
 If a task inside `taskScope` fails, its sibling tasks are cancelled at their next `sleep`,
-`.await` or channel wait. The scope then raises the first real error.
+`.await`, channel wait or, in async code, TCP call (one that waits already notices it when the
+connection moves again). The scope then raises the first real error.
 
 Async code gives its thread back whenever it waits. Inside an `async fun` or `async { }` block,
 `.await`, `sleep`/`delay`, channel `send`/`receive`, `for (x in channel)` and the TCP calls
 (`connect`, `accept`, `readLine`, `read`, `write`, `writeLine`, `writeBytes`) suspend the task
-and free its thread. A timer thread and an I/O watcher (`poll` on Linux and macOS, `WSAPoll` on
-Windows) resume the task when it can continue. So 10,000 sleeping tasks, or hundreds of open
-connections, run on the few pool threads:
+and free its thread. A task that never has to wait, because more data is always there, lets the
+others go on from time to time. A timer thread and an I/O watcher (`poll` on Linux and macOS,
+`WSAPoll` on Windows) resume the task when it can continue. So 10,000 sleeping tasks, or hundreds
+of open connections, run on the few pool threads:
 
 ```kotlin
 async fun handle(conn: TcpConnection): Int {
@@ -1192,9 +1198,12 @@ fun main() {
 | `macos-arm64` (`macos-arm`) | ARM64 (Apple silicon) | 1 | a Mac |
 | `macos-universal` | both, in one file | 1 | a Mac |
 | `linux-riscv64`, `linux-armv7`, `linux-x86` | RISC-V, 32-bit ARM, 32-bit x86 | 2 | Linux |
+| `android-arm64`, `android-x64`, `android-armv7` | ARM64 (phones), x86-64 (the emulator), 32-bit ARM (old phones) | 2 | Linux, Windows or a Mac, with the Android NDK |
+| `android` | all three, for `nova build --lib` | 2 | the same |
 
 Tier 1 targets run the full test suite in CI on real machines. Tier 2 targets build and run
-under emulation, and a failure there doesn't block a release.
+under emulation, and a failure there doesn't block a release. Of the Android ones, CI runs
+`android-x64` on the emulator and only builds the other two (see [Android](#android)).
 
 ```text
 nova build app.nv                          # for this machine
@@ -1214,6 +1223,244 @@ sudo apt install gcc-aarch64-linux-gnu qemu-user    # qemu-user only for `nova r
 
 Building Windows programs on Linux, or Mac programs anywhere but a Mac, isn't supported;
 build those on the OS itself (or let CI do it).
+
+### Android
+
+A Nova library can be the inside of an Android app: the screens are Kotlin, and what happens
+behind them (network, database, files, cryptography, threads) is Nova. `nova build` makes the
+native libraries and a Kotlin file that calls them, so there is no C and no glue code to write.
+The library runs on Android 7 (API 24) and newer.
+
+The steps below go from nothing to a running app. Android Studio's menus move and change names from
+version to version. If one isn't where a step says, look for the thing in the step's title: the
+menu is only one way to it.
+
+**1. Install what you need, once.** That is [Nova](#install),
+[Android Studio](https://developer.android.com/studio), and in Android Studio the NDK, Android's
+compiler for native code: open Tools > SDK Manager (on the welcome screen: More Actions > SDK
+Manager), choose the tab "SDK Tools", tick "NDK (Side by side)" and press Apply. Then give Rust the
+three kinds of phone processor, in a terminal (on Windows, PowerShell):
+
+```text
+rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
+```
+
+Nova finds the NDK where Android Studio puts it. If yours is somewhere else, set
+`ANDROID_NDK_HOME` to its folder. Everything is there when `nova targets` says "ready" for the
+three `android-` lines ("ready to build" is enough). If Android Studio was open while you installed
+Nova, close it and open it again, so that its terminal finds `nova`.
+
+**2. Make an empty app.** In Android Studio: New Project > Empty Activity, and fill in:
+
+- Package name: `com.example.myapp`
+- Minimum SDK: API 24
+- Build configuration language: Kotlin DSL
+
+Any empty app in Kotlin will do. If its package has another name, use that name in the `package`
+line of both Kotlin files below, and in the folders that they go into.
+
+**3. Write the library.** Put this file into the project's own folder, the one that has the folder
+`app` in it. In Android Studio, that folder shows when the list on the left is set to "Project" and
+not "Android"; Explorer or Finder shows it too. Kotlin will see the functions marked `@export`:
+
+```kotlin
+// shop.nv
+@export
+fun findPrice(item: String): Result<Float, String> {
+    val prices = mapOf("tea" to 2.5, "coffee" to 4.0)
+    val price = prices.get(item)
+    if (price == null) return Err("there is no $item in this shop")
+    return Ok(price)
+}
+```
+
+**4. Build it,** in a terminal in that same folder (Android Studio has one: View > Tool Windows >
+Terminal):
+
+```text
+nova build shop.nv --lib --target android --package com.example.shop
+```
+
+`--package` is the Kotlin package that the library gets. It is the library's own, not the app's.
+Add `--release` for the app that you publish: the libraries are then smaller and faster. The
+command makes this:
+
+```text
+shop-android/
+  jniLibs/arm64-v8a/libshop.so            phones
+  jniLibs/armeabi-v7a/libshop.so          old 32-bit phones
+  jniLibs/x86_64/libshop.so               the emulator
+  kotlin/com/example/shop/Shop.kt         what your code calls
+```
+
+**5. Copy both folders into the app,** and again after each build:
+
+```text
+shop-android/jniLibs  ->  app/src/main/jniLibs
+shop-android/kotlin   ->  app/src/main/kotlin
+```
+
+(Or let Gradle read them from where they are, with two lines in `app/build.gradle.kts`, as the
+[sample app](examples/android/README.md) does.)
+
+**6. Add two libraries of Android's.** Open `app/build.gradle.kts` (the one in the folder `app`;
+there is another one above it) and put these lines inside the `dependencies { }` that is already
+there. Android Studio then offers "Sync Now": press it.
+
+```kotlin
+// app/build.gradle.kts, inside dependencies { }
+    implementation("androidx.activity:activity-ktx:1.10.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+```
+
+**7. Start Nova once.** Make a new file next to the app's `MainActivity.kt`:
+
+```kotlin
+// app/src/main/java/com/example/myapp/ShopApp.kt
+package com.example.myapp
+
+import android.app.Application
+import com.example.shop.Shop
+
+class ShopApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Shop.init(this)
+    }
+}
+```
+
+Android has to know about this class. In the manifest, add the `android:name` line to the
+`<application` that is there. The other line goes above `<application`; this app would run without
+it, but a library that uses the network needs it:
+
+```xml
+<!-- app/src/main/AndroidManifest.xml, two lines to add -->
+<uses-permission android:name="android.permission.INTERNET" />
+
+        android:name=".ShopApp"
+```
+
+**8. Call it, off the main thread.** A call runs on the thread that makes it until it is done, and
+an app whose main thread is busy stands still (after some seconds Android offers to close it).
+`Dispatchers.IO` is for this. Replace everything in the `MainActivity.kt` that Android Studio made:
+
+```kotlin
+// app/src/main/java/com/example/myapp/MainActivity.kt
+package com.example.myapp
+
+import android.os.Bundle
+import android.view.Gravity
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import com.example.shop.NovaException
+import com.example.shop.Shop
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val view = TextView(this)
+        view.gravity = Gravity.CENTER
+        setContentView(view)
+        lifecycleScope.launch {
+            view.text = try {
+                val price = withContext(Dispatchers.IO) { Shop.findPrice("tea") }
+                "tea costs $price"
+            } catch (e: NovaException) {
+                e.message                        // the text from Err(...)
+            }
+        }
+    }
+}
+```
+
+**9. Press Run** (the green triangle), with a phone connected or an emulator chosen next to it. A
+phone needs USB debugging turned on first: in its Settings, tap "Build number" seven times (often
+under "About phone"), then turn on "USB debugging" in the "Developer options" that appear, connect
+the cable, and allow this computer on the phone. If there is no emulator to choose, make one under
+Tools > Device Manager. The middle of the screen says
+"tea costs 2.5". Ask for "cake" instead of "tea", and it says "there is no cake in this shop".
+
+What an exported function can take and return:
+
+| Nova | Kotlin |
+|---|---|
+| `Int` | `Long` |
+| `Int32` | `Int` |
+| `Float` | `Double` |
+| `Bool` | `Boolean` |
+| `String` | `String` |
+| `List<UInt8>` | `ByteArray` |
+| any of these with `?` | the same with `?` |
+| `Result<T, String>` (only returned) | `T`, or a `NovaException` with the error's text |
+| no result | no result |
+
+For anything else, pass JSON text.
+
+Good to know:
+
+- **Errors don't end the app.** An `Err`, and also an error that would stop a program (an index
+  out of range, a failed `!!`), arrives as a `NovaException`. What does end it: a function that
+  calls itself without end, until the stack is full; no memory left; and `Os.exit`.
+- `println` and `Log` write to Logcat, under the tag `Nova`.
+- `Os.homeDir()` is the app's own folder for files, and `Fs.tempDir()` its cache folder. The time
+  zone is the phone's, also after it changed while the app runs.
+- **Give each library its own `--package`.** Two libraries with the same one don't compile in one
+  app.
+- Default values of an `@export fun`'s parameters don't reach Kotlin: pass every argument.
+- **Database files belong to one side.** Don't open the same SQLite file from Nova and from
+  Android's own SQLite or Room at the same time, nor from two Nova libraries. Each has its own
+  copy of SQLite, the copies don't see each other's locks, and the file can be damaged.
+- Native code can't use Android's SQLite, so Nova builds SQLite into a library that opens a
+  database. That adds about 1.15 MB for each kind of phone. The first such build downloads
+  SQLite's source from sqlite.org and checks its fingerprint; later ones need no internet. Without
+  internet, Nova says which file to download and where to put it.
+- HTTPS uses Android's own TLS (HTTP/3 uses Nova's). In both, Android checks the server's
+  certificate and follows the app's network security settings.
+  Connections with certificates of your own (`trust()`, `trustOnly()`) don't follow those
+  settings. For them the system's certificates are read once each time the app starts, so a later
+  change in the phone's settings counts from the next start.
+- **An old phone can refuse a site that a new one accepts**, with "its issuer isn't known". Android 7
+  doesn't know newer certificate issuers, such as the one that www.cloudflare.com used in December
+  2026. If the server is yours, give it a certificate chain from an issuer that old phones know;
+  otherwise pass the issuer's root certificate to `Http.trust(pem)`, which has the effect on pins
+  that the next point describes.
+- **`Http.trust(pem)` is for every request of the library**, not only for the server that needs it:
+  from then on none of the library's `Http` requests follows the app's network security settings,
+  so one private CA turns off the certificate pins for all hosts. To keep them, use `trust()` on
+  the `TlsOptions` of a single `TlsConnection` or `WebSocket`, or put the CA in the app's network
+  security settings.
+- `http://` addresses work whatever the app says about unencrypted traffic
+  (`usesCleartextTraffic`, `cleartextTrafficPermitted`): Android leaves that to each library, and
+  Nova doesn't ask. Only write `https://` where it matters; Nova never follows a redirect from
+  https:// to http://.
+- 64-bit libraries are ready for phones with 16 KB memory pages, which Google Play asks for.
+  `nova build` checks each one.
+
+To try something quickly, run an ordinary program on the emulator or a phone (with USB debugging
+on): `nova run app.nv --target android-x64`, or `android-arm64` for a phone. Such a program has no
+app around it, so TLS that checks certificates doesn't work there.
+
+Not there yet, or different on Android:
+
+- **ARM64 and ARMv7 libraries are built and checked by CI, but haven't run on a phone yet.** The
+  tests run on the emulator, which is x86-64. The [sample app](examples/android/README.md) is made
+  to try Nova on a real phone.
+- Nova can't call back into Kotlin, and screens can't be written in Nova.
+- There are no HTTPS servers (`listenTls`, `TlsListener`) and no ODBC. Starting other programs
+  (`Process`) isn't supported in apps.
+- On Android 7 to 9, Android's TLS stops at TLS 1.2, and HTTPS uses HTTP/1.1. A server that speaks
+  only TLS 1.3 needs Android 10. HTTP/3 (`Http.setHttp3(true)`) works on these versions too, as it
+  uses Nova's own TLS 1.3.
+- A server's certificate must list its names as alternative names, as public ones do. One that
+  only has a common name is refused.
+- TLS without a certificate check (`acceptInvalidCertificates`, and a database's default
+  `sslmode=prefer`) works only with servers that speak TLS 1.3. For others, and for SQL Server
+  always, use `sslmode=verify-full`, with `sslrootcert=` for a certificate authority of your own.
 
 ### Portable by default
 
@@ -1245,10 +1492,10 @@ val unit = when (arch) {
 }
 ```
 
-The names are `Linux`, `Windows`, `MacOS` for `os`, and `X86_64`, `Arm64`, `RiscV64`, `Arm32`,
-`X86` for `arch`. Whole declarations can be limited with `@platform(...)` and `@arch(...)`,
-and `expect`/`actual` declare a function once and implement it per platform. Nova checks that
-every target has exactly one `actual`, with the same signature:
+The names are `Linux`, `Windows`, `MacOS`, `Android` for `os`, and `X86_64`, `Arm64`, `RiscV64`,
+`Arm32`, `X86` for `arch`. Whole declarations can be limited with `@platform(...)` and
+`@arch(...)`, and `expect`/`actual` declare a function once and implement it per platform. Nova
+checks that every target has exactly one `actual`, with the same signature:
 
 ```kotlin
 expect fun configDir(): String
@@ -1306,6 +1553,13 @@ ordinary function, and the `Cpu.has` check sends calls to the portable path.
   (`python tests/run_tests.py --target linux-arm64`)
 - a Windows ARM64 cross build, a macOS universal binary checked with `lipo`, and tier-2
   RISC-V and 32-bit ARM jobs
+- on an Android 14 emulator: the suite's programs (`python tests/run_tests.py --target
+  android-x64`) without the two for TLS and HTTP/3, which need an app around them, and without
+  those that need a database server; a test app that calls Nova from Kotlin and covers TLS and
+  HTTP/3; the sample app; and the app from the
+  [Android](#android) section. On an Android 7 emulator: the test app, the sample app and the time
+  zone test, not the whole suite. The ARM64 and ARMv7 libraries are built and checked as files,
+  and Android libraries are also built on Windows
 
 ## Standard library
 
@@ -1375,6 +1629,11 @@ server.listenTls(443, cert)!!
 val ws = WebSocket.connect("wss://chat.example.com/chat")!!
 ws.send("hi")!!
 ```
+
+`Http` follows up to five redirects. When one leads to another server (another scheme, host or
+port), the `Authorization`, `Cookie` and `Proxy-Authorization` headers stay behind, for good;
+headers with names of your own go along. A redirect from https:// to http://, or to anything that
+is neither, is an error that names the address.
 
 TLS uses each operating system's own TLS stack: OpenSSL on Linux (loaded when a program first
 uses TLS), SChannel on Windows and the Security framework on macOS. Certificates are checked
@@ -1447,8 +1706,8 @@ fun main() {
 
 One `Database` interface for every SQL database. PostgreSQL, MySQL/MariaDB and SQL Server
 are spoken by Nova's own drivers, so nothing else needs installing; SQLite uses the system's
-SQLite library, and ODBC reaches everything else (Oracle, DB2, Snowflake...) through an
-installed ODBC driver.
+SQLite library (except on [Android](#android), where Nova builds it in), and ODBC reaches
+everything else (Oracle, DB2, Snowflake...) through an installed ODBC driver.
 
 ```kotlin
 @derive(Json)
@@ -1662,13 +1921,14 @@ compiler/   lexer.py  parser.py  ast.py  types.py  checker.py  ownership.py  bor
 stdlib/     the standard library's Nova declarations (time, os, math, data, sys, net, db); the classes
             marked @native are implemented in the runtime
 runtime/    nova_rt Rust crate: strings, printing, collections, concurrency (conc.rs) and the standard
-            library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite)
+            library (stdtime, stdos, stdmath, stddata, stdregex, stdhash, stdsys, stdnet, stdsqlite); jni and
+            tls_java are for Android
 tests/      run/ (programs + expected output), fail/ (expected compile errors), panic/ (expected runtime
-            errors), unit/ (files for `nova test`)
+            errors), unit/ (files for `nova test`), android/ (a test app)
 benchmarks/ the speed comparison above: each program in Nova, C and Rust, and run.py
 examples/   hello, shapes, bank, inventory, library and shop (object-oriented features), pipeline (concurrency),
             http_server (a JSON API that tests itself), reflection, json_roundtrip, clib (a C program
-            calling a Nova library)
+            calling a Nova library), android (an Android app around one)
 ```
 
 ## Roadmap
@@ -1683,6 +1943,7 @@ examples/   hello, shapes, bank, inventory, library and shop (object-oriented fe
 | 5b. Language gaps | modules and multi-file programs; closures and local functions that share variables; pattern matching (class, nested, list, guards, `is` patterns in `if`); delegation (`by lazy`, observable, custom delegates, interface delegation); `lateinit`, `inner`, enum constants with bodies, `equals`/`hashCode`, open `var` properties, `return` in `forEach`; `catchPanic` and `defer` on panic; `Slice<T>` and classes that hold borrows; `out`/`in` for lists, classes and interfaces; associated types; const generics; `Array<T, N>`; `@macro` code generators; task pool, non-blocking async I/O and `Flow`; `asm` operands; `Arena<T>` | **done** |
 | 6. Platforms | `--target` for Linux, Windows and macOS on x86-64 and ARM64 (+ macOS universal, tier-2 RISC-V/ARM32/x86), `when (os/arch)`, `@platform`/`@arch`, `expect`/`actual`, `Size`, `Bytes`/`ByteOrder`, `Platform`, `Cpu`, SIMD vector types, `@targetFeature`, CI on native x86-64 and ARM64 runners | **done** |
 | 7. Tools | `nova new`, `nova fmt`, packages from Git (`nova add/update/remove`, `nova.lock`), a language server for any editor (`nova lsp`), the VS Code extension, the documentation website | **done** |
+| 8. Phones | Nova libraries for Android apps: `nova build --lib --target android`, a generated Kotlin file, Android's own TLS, SQLite built in, a sample app | **works on the emulator**; not tried on a real phone yet |
 
 Version 1.1 added source-level debugging, faster builds, one-line installers, a package index,
 P-384 and P-521 keys, password-protected keys and zip entries, a scalable HTTP server, lists in
@@ -1696,7 +1957,7 @@ Version 1.3 lets ref and shared classes have subclasses, adds `deinit`, `@Reflec
 `@derive` to them, and gives HTTP/3 session resumption with 0-RTT, Retry, connection
 migration and `.p12` certificates.
 
-Still to come: a compiler backend of Nova's own instead of Rust.
+Still to come: a compiler backend of Nova's own instead of Rust, and screens written in Nova.
 
 ### Known limits
 
@@ -1735,6 +1996,7 @@ Platform limits:
 - `@targetFeature` goes on top-level functions, and one function can't mix x86-64 and ARM64
   features.
 - Cross-building for Windows from Linux, or for macOS anywhere but a Mac, isn't supported.
+- Android has limits of its own, listed at the end of [Android](#android).
 
 Reflection and compile-time limits:
 
@@ -1757,19 +2019,37 @@ Standard library limits:
   HTTP/1.1 connections.
 - HTTP/3 runs on Nova's own QUIC and TLS 1.3, client and server, and is off by default:
   `server.setHttp3(true)` serves it on the HTTPS port number over UDP (and advertises it with
-  `Alt-Svc`), with a PEM or .p12 certificate; `Http.setHttp3(true)` makes the client try it first and fall back to HTTP/2 or
-  HTTP/1.1 when a server doesn't answer over UDP. Certificates are checked by the system's
-  verifier, as for HTTPS. The server follows clients that change address (a new network, NAT
-  rebinding), and under load it checks new clients' addresses with a Retry first (set
-  `NOVA_HTTP3_RETRY=1` to always do so). A new connection to a server Nova has talked to
-  resumes the session with a ticket and sends GET, HEAD and OPTIONS requests at once (0-RTT);
-  the server runs other requests that arrive that early only once the handshake has proved the
-  client, so a replayed copy can't repeat them. `Http.closeConnections()` closes the kept
-  HTTP/3 connections. Not supported yet: server push.
+  `Alt-Svc`), with a PEM or .p12 certificate; `Http.setHttp3(true)` makes the client try it first
+  and fall back to HTTP/2 or HTTP/1.1 when a server doesn't answer over UDP. Certificates are
+  checked by the system's verifier, as for HTTPS. The server follows clients that change address
+  (a new network, NAT rebinding), and under load it checks new clients' addresses with a Retry
+  first (set `NOVA_HTTP3_RETRY=1` to always do so). A new connection to a server Nova has talked
+  to resumes the session with a ticket and sends GET, HEAD and OPTIONS requests at once (0-RTT);
+  the server runs these three at once, and other requests that arrive that early only once the
+  handshake has proved the client. So someone who records such a first packet can send it again
+  for about 10 seconds, and a GET, HEAD or OPTIONS handler runs again; use POST for whatever
+  changes something. There's no setting for this alone: without `setHttp3(true)` it doesn't
+  happen. `Http.closeConnections()` closes the kept HTTP/3 connections. Not supported yet: server
+  push.
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
   test). HTTPS connections keep their thread while open.
+- A server gives a client 10 seconds for the TLS handshake (over QUIC too), and 30 seconds for the
+  first line and the headers of a request. It ends an answer when the client has taken nothing of
+  it for 30 seconds (up to 120 when its system holds much that it may still have to read); as long as
+  something moves, an answer may take any time. Over HTTP/2 the same holds for the connection, but each
+  answer is also given up when the client makes no room for it for 30 seconds, or up to two minutes
+  while it takes other data: a client that opens a very large window and then reads slowly can lose
+  one. An HTTP/2 connection ends after about two minutes in which nothing happens on it. A server runs
+  up to 1,024 HTTP/2 requests at once and asks clients to try more of them again later, but each
+  connection may always run two.
+- `TlsListener.accept()` runs up to 200 handshakes side by side, so a slow client doesn't hold up the
+  others, and gives connections in the order in which the handshakes end. More than 200 clients that
+  say nothing can hold up a good one for about ten seconds. A client whose handshake fails is a connection
+  that has ended already: reading gives nothing and writing gives the reason.
+- TLS clients have the time they are given (`timeout`, `Http.setTimeout`, `connectTimeout=`) for the
+  whole handshake.
 - On macOS, TLS clients use Nova's own TLS 1.3 client, with the system checking certificates
   (and Apple's TLS for servers that only speak TLS 1.2); TLS servers need OpenSSL 3 from Homebrew.
 - Public keys: RSA (2048 to 8192 bits) and the P-256, P-384 and P-521 curves. Password-protected
@@ -1782,7 +2062,8 @@ Standard library limits:
 - Unions and open/abstract classes can't be turned into JSON automatically; data classes,
   plain classes, enums, lists, maps and sets can.
 - SQLite needs the SQLite library on the machine that runs the program (`libsqlite3-0` on
-  Linux; macOS and Windows 10 and newer have it built in). ODBC needs a driver manager
+  Linux; macOS and Windows 10 and newer have it built in), except on Android, where it is part of
+  the program. ODBC, which Android doesn't have, needs a driver manager
   (unixODBC on Linux and macOS) and the database's ODBC driver.
 - With MongoDB, a URL with several hosts (a replica set) uses the first one.
 - `executeScript` over ODBC splits the script at `;`, so stored procedure bodies with `;` in

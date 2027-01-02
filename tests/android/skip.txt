@@ -1,0 +1,5 @@
+# Tests that can't pass on Android yet, or ever, with the reason. Read by tests/run_tests.py.
+# One per line: the test's file, a colon and a space, then why.
+tests/run/tls.nv: TLS works only inside an app, where there is a JVM (the test app checks it)
+tests/run/tls_redirects.nv: it needs an HTTPS server, which Nova doesn't have on Android
+tests/run/http3.nv: TLS works only inside an app, where there is a JVM (the test app checks it)

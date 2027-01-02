@@ -201,6 +201,9 @@ pub fn capture_panic(msg: String) -> bool {
     true
 }
 
+/// Puts another message in place of the kept one, and gives that back.
+pub(crate) fn swap_captured(msg: Option<String>) -> Option<String> { CAPTURE.with(|c| c.replace(msg)) }
+
 pub fn assertEq<T: PartialEq + Show + ?Sized>(actual: &T, expected: &T) {
     if actual != expected { panic!("assertEq failed\n      expected: {}\n      actual:   {}", expected.show(), actual.show()); }
 }

@@ -62,6 +62,13 @@ fun main() {
     Http.setHttp3(true)
     val bad = Http.get("https://localhost:$port/hi")
     println("untrusted refused: ${bad.isErr()}")
+    // an unchecked connection, or its session, is no way in for a checked one
+    Http.acceptInvalidCertificates(true)
+    println("unchecked: ${Http.get("https://localhost:$port/hi").isOk()}")
+    Http.acceptInvalidCertificates(false)
+    println("checked again: ${Http.get("https://localhost:$port/hi").isErr()}")
+    Http.closeConnections()
+    println("on a new connection: ${Http.get("https://localhost:$port/hi").isErr()}")
     Http.trust(CERT)
     val r = Http.get("https://localhost:$port/hi?n=3")!!
     println("HTTP/${r.header("x-nova-http-version")} ${r.status} ${r.body}")

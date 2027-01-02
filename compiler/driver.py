@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -13,11 +14,13 @@ from .modules import load as load_modules
 from .checker import Checker
 from .codegen import generate
 from .project import find_project
+from . import androidgen
 from . import targets as T
+from .sqlitelib import ensure_sqlite
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
-BUILD_ROOT = os.environ.get("NOVA_BUILD_DIR", os.path.join(os.path.expanduser("~"), ".cache", "nova"))
+BUILD_ROOT = os.path.abspath(os.environ.get("NOVA_BUILD_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "nova"))
 VERSION = "1.3.0"
 
 USAGE = """Nova {v} - a simple, safe systems language
@@ -30,12 +33,15 @@ usage:
   nova build <file.nv> --lib [--release]
                                    compile the @export functions into a C library
                                    (shared + static) and write a C header <name>.h
+  nova build <file.nv> --lib --target android [--package com.example.app] [--release]
+                                   compile them for Android apps: the folder <name>-android gets
+                                   the libraries and a Kotlin file that calls them
   nova test <file.nv> [filter...]  run the @Test functions (only those whose name contains a filter)
   nova bench <file.nv> [filter...] time the @Bench functions (release build)
   nova debug <file.nv> [args...]   build with debug information and start gdb or lldb on it:
                                    breakpoints, stepping and variables on the Nova source
                                    (`-g` with run, build or test: a debug build without the debugger)
-  nova check <file.nv> [--json] [--stdin]
+  nova check <file.nv> [--lib] [--target NAME] [--json] [--stdin]
                                    check for errors without building (--json: for editors)
   nova expand <file.nv>            print the code that @macro functions generated
   nova emit-rust <file.nv>         print the generated Rust (for compiler debugging)
@@ -61,7 +67,8 @@ usage:
 
   --target <name>  with run, build, test, bench, check or emit-rust: build for another OS or CPU, e.g.
                    linux-arm64, windows-arm64, macos-arm64, linux-x64, windows-x64, macos-x64,
-                   macos-universal (build only)
+                   macos-universal (build only), android-arm64 (phones), android-x64 (the Android
+                   emulator), or android with --lib (every kind of phone)
 """.format(v=VERSION)
 
 
@@ -81,8 +88,9 @@ def target_error(ex):
     sys.exit(2)
 
 
-def take_target(argv):
-    """Remove `--target <name>` from argv; return the Target (the host if absent)."""
+def take_target(cmd, argv):
+    """Remove `--target <name>` from argv; return the Target (the host if absent), or the name of a
+    group of targets that `cmd` can build together."""
     if "--target" not in argv:
         return T.host(), False
     i = argv.index("--target")
@@ -90,7 +98,7 @@ def take_target(argv):
         target_error(T.TargetError("--target needs a name", hint="see `nova targets`"))
     name = argv[i + 1]
     del argv[i:i + 2]
-    if name == T.UNIVERSAL:
+    if name == T.UNIVERSAL or (name == T.ANDROID and (cmd == "check" or cmd == "build" and "--lib" in argv)):
         return name, True
     try:
         return T.resolve(name), True
@@ -98,7 +106,7 @@ def take_target(argv):
         target_error(ex)
 
 
-def front_end(path, lib=False, mode=None, target=None):
+def front_end(path, lib=False, mode=None, target=None, jvm=False):
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
@@ -111,6 +119,9 @@ def front_end(path, lib=False, mode=None, target=None):
         checker.root_path = os.path.abspath(path)
         checker.target = target or T.host()
         checker.lib_mode = lib
+        kotlin = jvm or checker.target.os == "android"
+        checker.exports_to = "Kotlin" if kotlin else "C" if lib else None
+        checker.kotlin_lib = lib and kotlin
         checker.run_mode = mode
         checker.run()
     except NovaErrors as es:
@@ -198,6 +209,11 @@ def crate_dir(path):
     return os.path.join(BUILD_ROOT, "crates", f"{stem}_{h}"), f"nv_{stem}"
 
 
+def lib_stem(path):
+    """The name of the library made from this file: shop.nv -> shop."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
+
+
 CRATE_FEATURES = set()     # optional runtime features the program uses (set by generate_for)
 
 
@@ -274,11 +290,11 @@ def read_text(path):
         return None
 
 
-def build_stamp(crate, release, tgt, env):
+def build_stamp(crate, release, tgt, env, link):
     """What a build depends on: the crate's files, the runtime's files (by size and time),
     the profile, the target and the toolchain. Equal stamps mean cargo would do nothing."""
     h = hashlib.sha256()
-    h.update(f"{VERSION}|{release}|{tgt.triple}|{sorted(env.items())}|{sorted(CRATE_FEATURES)}".encode())
+    h.update(f"{VERSION}|{release}|{tgt.triple}|{sorted(env.items())}|{sorted(CRATE_FEATURES)}|{link}".encode())
     for var in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTUP_TOOLCHAIN", "PATH"):
         h.update(f"|{os.environ.get(var, '')}".encode())
     for root in (os.path.join(crate, "src"), os.path.join(RUNTIME, "src")):
@@ -409,10 +425,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     cargo = find_cargo()
     tgt = tgt or T.host()
     cross = tgt.triple != T.host().triple
-    extra_env = {}
+    extra_env, link = {}, []
     if cross:
         try:
             extra_env = T.check_buildable(tgt)
+            if "sqlite" in CRATE_FEATURES:
+                link = ["-L", "native=" + ensure_sqlite(tgt, extra_env), "-l", "static=sqlite3"]
         except T.TargetError as ex:
             target_error(ex)
     d, pkg = write_crate(path + ("@" + tgt.triple if cross else ""), rust, release, lib)
@@ -420,12 +438,12 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
     outdir = os.path.join(target, *([tgt.triple] if cross else []),
                           {"small": "small", "debug": "nova-debug"}.get(release, "release" if release else "debug"))
     exe = os.path.join(outdir, pkg + tgt.exe_ext)
-    stamp = build_stamp(d, release, tgt, extra_env)
+    stamp = build_stamp(d, release, tgt, extra_env, link)
     stamp_file = os.path.join(d, "nova-built-" + {"small": "small", "debug": "debug"}.get(release, "release" if release else "dev")
                               + ("-" + tgt.triple if cross else "") + ".txt")
     if not lib and os.path.isfile(exe) and read_text(stamp_file) == stamp:
         return exe              # nothing changed since the last build: skip cargo altogether
-    cmd = [cargo, "rustc" if release == "debug" else "build", "--offline", "--message-format=json",
+    cmd = [cargo, "rustc" if release == "debug" or link else "build", "--offline", "--message-format=json",
            "--manifest-path", os.path.join(d, "Cargo.toml")]
     if release == "small":
         cmd += ["--profile", "small"]
@@ -435,9 +453,10 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
         cmd.append("--release")
     if cross:
         cmd += ["--target", tgt.triple]
-    if release == "debug" and REMAPS:
-        # the debug information names the real .nv files, wherever cargo ran rustc from
+    if link or (release == "debug" and REMAPS):
         cmd.append("--")
+    if release == "debug":
+        # the debug information names the real .nv files, wherever cargo ran rustc from
         for gen, real in REMAPS:
             rel = os.path.relpath(gen, d)
             prefixes = {gen, rel}
@@ -446,20 +465,15 @@ def cargo_build(path, rust, release=False, quiet=True, lib=False, tgt=None):
                 prefixes.add("\\\\?\\" + gen)          # rustc may see the long-path form \\?\C:\...
             for prefix in sorted(prefixes, key=len, reverse=True):
                 cmd.append(f"--remap-path-prefix={prefix}={real}")
+    cmd += link
     env = dict(os.environ, CARGO_TARGET_DIR=target, **extra_env)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
         out = p.stdout + p.stderr
-        if "sqlite" in CRATE_FEATURES and re.search(r"cannot find -lsqlite3|unable to find library -lsqlite3|library not found for -lsqlite3|"
-                                                 r"sqlite3\.lib|cannot open input file .?sqlite3", p.stdout + p.stderr):
-            print("error: this program uses SQLite, but the SQLite library (libsqlite3) isn't installed\n"
-                  "hint: Linux: `sudo apt install libsqlite3-dev` (or your distro's sqlite-devel); "
-                  "macOS: it's built in (or `brew install sqlite`); Windows: put sqlite3.lib on the library path",
-                  file=sys.stderr)
-            sys.exit(1)
         if cross and re.search(r"linking with .* failed|LNK\d{4}|cannot find -l|undefined reference|ld returned", out):
             hint = {"windows": "in the Visual Studio Installer, add \"MSVC ARM64 build tools\" (or x64 tools) to C++ Build Tools",
                     "macos": "install Xcode's command line tools: xcode-select --install",
+                    "android": "update the Android NDK (Android Studio: SDK Manager > SDK Tools > NDK), or set ANDROID_NDK_HOME to a newer one",
                     "linux": f"install the cross C library and linker: sudo apt install {T.APT_PACKAGE.get(tgt.arch, 'gcc-cross')}"}[tgt.os]
             print(f"error: linking the {tgt.name} program failed\nhint: {hint}", file=sys.stderr)
             if os.environ.get("NOVA_DEBUG"):
@@ -599,7 +613,81 @@ def generate_for(checker):
     """Generate Rust and remember which optional runtime features (cargo features) it needs."""
     CRATE_FEATURES.clear()
     CRATE_FEATURES.update(getattr(checker, "used_features", set()))
+    if checker.target.os != "android" or checker.target.triple == T.host().triple:
+        CRATE_FEATURES.discard("sqlite")        # there a program loads the system's SQLite when it opens a database
     return generate(checker)
+
+
+def take_package(argv, stem):
+    """The Kotlin package for an Android library: `--package <name>`, or nova.<file name>."""
+    if "--package" not in argv:
+        return androidgen.default_package(stem)
+    i = argv.index("--package")
+    if i + 1 >= len(argv):
+        target_error(T.TargetError("--package needs a name", hint="for example: --package com.example.shop"))
+    if not androidgen.package_ok(argv[i + 1]):
+        target_error(T.TargetError(f"'{argv[i + 1]}' isn't a package name",
+                                   hint="write words of a-z, 0-9 and _ with dots between them: com.example.shop"))
+    return argv[i + 1]
+
+
+def elf_page_alignment(path):
+    """The smallest memory page that a 64-bit ELF file is laid out for: its loaded parts' least alignment."""
+    with open(path, "rb") as f:
+        data = f.read()
+    loaded = []
+    if data[:6] == b"\x7fELF\2\1":                                   # 64-bit, little-endian
+        try:
+            (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
+            parts = [struct.unpack_from("<I44xQ", data, start + i * size) for i in range(count)]
+            loaded = [align for kind, align in parts if kind == 1]     # 1: PT_LOAD
+        except struct.error:                                           # it ends too early
+            pass
+    if not loaded:
+        raise T.TargetError(f"the linker made something that isn't a whole library for 64-bit phones: {path}",
+                            hint="take linker options out of RUSTFLAGS and CARGO_TARGET_..., delete the file and build again")
+    return min(loaded)
+
+
+def check_page_size(lib, tgt):
+    """Stop when a library for 64-bit phones can't be loaded on one with 16 KB pages (32-bit ones all have 4 KB)."""
+    if tgt.os != "android" or tgt.arch == "arm":
+        return
+    try:
+        alignment = elf_page_alignment(lib)
+    except T.TargetError as ex:
+        target_error(ex)
+    if alignment < 16384:
+        target_error(T.TargetError(f"the {tgt.name} library is laid out for memory pages of {alignment // 1024} KB, "
+                                   "but some newer phones have pages of 16 KB, and Google Play asks for that",
+                                   hint="update the Android NDK (Android Studio: SDK Manager > SDK Tools > NDK), take any "
+                                        "linker options for the page size out of RUSTFLAGS, and build again"))
+
+
+def build_kotlin_lib(path, argv, release, tgt, jvm):
+    """`nova build --lib` for Android: the library for one kind of phone, and the Kotlin file.
+    With jvm, for this machine's Java instead, which is how the tests reach the JNI code."""
+    stem = lib_stem(path)
+    package = take_package(argv, stem)
+    checker, _ = front_end(path, lib=True, target=tgt, jvm=jvm)
+    rust = generate_for(checker) + androidgen.jni_rust(checker, stem, package)
+    if jvm:
+        CRATE_FEATURES.add("jvm")
+    outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
+    prefix, ext = {"windows": ("", ".dll"), "macos": ("lib", ".dylib")}.get(tgt.os, ("lib", ".so"))
+    built = os.path.join(outdir, prefix + pkg + ext)
+    check_page_size(built, tgt)
+    lib_dir = os.path.join(stem + "-android", "jniLibs", tgt.name if jvm else T.ANDROID_ABI[tgt.arch])
+    kotlin_dir = os.path.join(stem + "-android", "kotlin", *package.split("."))
+    os.makedirs(lib_dir, exist_ok=True)
+    os.makedirs(kotlin_dir, exist_ok=True)
+    lib = os.path.join(lib_dir, prefix + stem + ext)
+    shutil.copy2(built, lib)
+    kotlin = os.path.join(kotlin_dir, androidgen.object_name(stem) + ".kt")
+    with open(kotlin, "w", encoding="utf-8") as f:
+        f.write(androidgen.kotlin_file(checker, stem, package))
+    print(f"built {lib}, {kotlin}")
+    return 0
 
 
 def checker_fname(f):
@@ -670,8 +758,7 @@ def fmt_command(argv):
 
 def project_command(cmd, proj, argv, tgt, explicit_target):
     """`nova run` / `nova build` / `nova test` / `nova check` inside a project folder."""
-    target_args = ["--target", tgt.name] if explicit_target and tgt != T.UNIVERSAL else (
-        ["--target", "macos-universal"] if tgt == T.UNIVERSAL else [])
+    target_args = ["--target", tgt if isinstance(tgt, str) else tgt.name] if explicit_target else []
     try:
         if cmd == "test":
             files = proj.test_files()
@@ -742,7 +829,7 @@ def main(argv=None):
     if cmd == "lsp":
         from .lsp import main as lsp_main
         return lsp_main()
-    tgt, explicit_target = take_target(argv)
+    tgt, explicit_target = take_target(cmd, argv)
     if cmd in ("run", "build", "test", "bench", "check", "debug") and argv and argv[0] in ("-g", "--release", "--small", "--lib"):
         # options before the file name: `nova build -g app.nv` is `nova build app.nv -g`
         for i, a in enumerate(argv):
@@ -777,9 +864,10 @@ def main(argv=None):
                 result = {"diagnostics": d, "symbols": [], "outline": []} if want else d
             print(json.dumps(result))
             return 0
-        front_end(path, target=T.resolve("macos-arm64") if tgt == T.UNIVERSAL else tgt,
-                  mode="module" if imported_elsewhere(path) else None)
-        print("ok: no errors" + (f" for {tgt if tgt == T.UNIVERSAL else tgt.name}" if explicit_target else ""))
+        one = {T.UNIVERSAL: "macos-arm64", T.ANDROID: "android-arm64"}.get(tgt)
+        front_end(path, lib="--lib" in argv, target=T.resolve(one) if one else tgt,
+                  mode="module" if imported_elsewhere(path) else "check")
+        print("ok: no errors" + (f" for {tgt if one else tgt.name}" if explicit_target else ""))
         return 0
     if cmd == "expand":
         checker, _ = front_end(path, target=tgt, mode="module")
@@ -819,14 +907,23 @@ def main(argv=None):
         exe = cargo_build(path, rust, release=("debug" if "-g" in argv and cmd == "test" else
                                                cmd == "bench" or "--release" in argv), tgt=tgt)
         return run_exe(exe, [a for a in argv if a not in ("--release", "-g")], tgt)
+    jvm = cmd == "build" and "--jvm" in argv
+    if jvm and ("--lib" not in argv or explicit_target):
+        target_error(T.TargetError("--jvm goes with --lib, and without --target"))
     if cmd == "build" and tgt == T.UNIVERSAL:
         return build_universal(path, argv)
+    if tgt == T.ANDROID:
+        return max(main(["build", path] + argv + ["--target", t.name]) for t in T.TARGETS.values() if t.os == "android")
     if cmd == "build" and "--lib" in argv:
         release = "small" if "--small" in argv else "--release" in argv
+        if jvm or tgt.os == "android":
+            return build_kotlin_lib(path, argv, release, tgt, jvm)
+        if "--package" in argv:
+            target_error(T.TargetError("--package is for Android libraries", hint="add --target android"))
         checker, _ = front_end(path, lib=True, target=tgt)
         rust = generate_for(checker)
         outdir, pkg = cargo_build(path, rust, release, lib=True, tgt=tgt)
-        stem = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0]).lower()
+        stem = lib_stem(path)
         made = []
         for fn in os.listdir(outdir):
             base, ext = os.path.splitext(fn)
