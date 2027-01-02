@@ -46,6 +46,7 @@ class CheckRun(app: Application) {
                 current.value = State(check.name, lines.toList())
                 lines += withContext(Dispatchers.IO) { run(check) }
             }
+            withContext(Dispatchers.IO) { notes.edit(commit = true) { remove("running") } }
             current.value = State(lines = lines)
             Log.i(TAG, "${lines.count { it.passed }} of $count passed")
         }
@@ -54,7 +55,7 @@ class CheckRun(app: Application) {
     /** Whatever happens in one check, the others still run. */
     private fun run(check: Check): Line {
         notes.edit(commit = true) { putString("running", check.name) }
-        val line = try {
+        return try {
             SampleApp.startError?.let { throw it }
             val text = check.run()
             Log.i(TAG, "PASS ${check.name}: $text")
@@ -63,8 +64,6 @@ class CheckRun(app: Application) {
             Log.e(TAG, "FAIL ${check.name}: ${e.message}", e)
             Line(check.name, false, e.message ?: e.toString())
         }
-        notes.edit(commit = true) { remove("running") }
-        return line
     }
 
     private companion object {

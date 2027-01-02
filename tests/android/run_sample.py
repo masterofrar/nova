@@ -182,10 +182,19 @@ def main():
 
     print("Ended during a run:", flush=True)
     press()
-    wait_for("HTTPS", lambda: any(line.startswith("PASS Errors") for line in runs()[-1]), 30)
+    wait_for("the third check", lambda: any(line.startswith("PASS Errors") for line in runs()[-1]), 30)
     shell(f"am force-stop {APP}")
+    done = [line.split(":")[0][5:] for line in runs()[-1] if line.startswith(("PASS", "FAIL"))]
+    if len(done) == CHECKS:
+        raise SystemExit("the run was over before the app could be ended")
     open_app()
-    summary("The app ended during the last run, in this check: HTTPS")
+    ended = "The app ended during the last run, in this check: "
+    summary(ended)
+    check = wait_for("the screen", lambda: on_screen("summary"), 30)["text"].split(ended)[1]
+    # the app notes a check just before it starts: so it's the one after the last that is done, or still that one
+    if check != done[-1] and (check in done or not check):
+        raise SystemExit(f"it says {check}, but these were done: {', '.join(done)}")
+    print(f"it says {check}; done were {', '.join(done)}")
     internet(True)
     print("ok")
 
