@@ -100,6 +100,13 @@
 - An HTTP/3 request over a kept connection that is dead (a restarted server, a phone in another
   network) no longer waits out the whole timeout: after 3 seconds without any sign from the server
   GET, HEAD and OPTIONS requests go out again on a new connection, and others fail.
+- An HTTP/3 request that can change something, such as a POST, could reach the server twice when
+  the server closed the kept connection while the request was under way. `Http` now gives an error
+  that says the server may have got it, and sends it again only when the server says that it did
+  nothing with it. GET, HEAD and OPTIONS are still sent again.
+- An HTTPS server with HTTP/3 on a port that the system chooses (`startTls(0, ...)`) no longer
+  fails when that number is taken for UDP, as can happen on Windows: it gets another one.
+- A `defer` block that fails while its scope ends in a normal way ran twice. It runs once now.
 - After a redirect, `Http` no longer sends a `Content-Type` for a body that it no longer sends, a
   HEAD request stays one after a 303, and `//host/path` leads to that host.
 - A blocking read on a TCP connection after an async one no longer loses what had arrived already.
@@ -107,7 +114,6 @@
   `receive()` leaves a WebSocket usable.
 - An error in a `deinit` that runs because of another error no longer aborts the program: the
   first error is the one that is reported.
-
 - A program that uses TLS on Linux, or serves it on macOS, could end with a crash when another thread
   was in the middle of a TLS handshake, as in an HTTPS server that clients still connect to.
 - An error in a `defer` block that runs because of another error no longer replaces it, as with

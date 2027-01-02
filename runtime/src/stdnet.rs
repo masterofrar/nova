@@ -602,6 +602,26 @@ impl NHttpServer {
 /// An HTTP/1.1 server with routing (`/users/:id`, `/files/*rest`), keep-alive and JSON helpers.
 #[derive(Clone)]
 pub struct NHttpServer(Arc<Server>);
+
+fn listen_tcp(port: i64, host: &str) -> Result<TcpListener, Str> {
+    TcpListener::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host, port, net_error(&e, false))))
+}
+/// HTTPS and HTTP/3 share a port number, one on TCP and one on UDP. When the system may choose it (port 0),
+/// it knows only what is free for TCP; another program, or Windows itself, can hold that number for UDP.
+/// Then the next one is tried.
+fn listen_with_udp(port: i64, host: &str, udp: impl Fn(std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket>)
+                   -> Result<(TcpListener, std::net::UdpSocket), Str> {
+    let mut passed = Vec::new();             // kept open, so that the system doesn't offer the same one again
+    loop {
+        let l = listen_tcp(port, host)?;
+        let a = l.local_addr().map_err(e2s)?;
+        match udp(a) {
+            Ok(u) => return Ok((l, u)),
+            Err(_) if port == 0 && passed.len() < 50 => passed.push(l),
+            Err(e) => return Err(s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, a.port(), net_error(&e, false)))),
+        }
+    }
+}
 impl PartialEq for NHttpServer { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.0, &o.0) } }
 impl Show for NHttpServer { fn show(&self) -> String { format!("HttpServer(port={})", self.0.port.load(Ordering::Relaxed)) } }
 
@@ -691,13 +711,12 @@ impl NHttpServer {
         resp
     }
 
-    /// HTTP/3 on UDP port `port` next to the HTTPS server.
-    fn start_h3(&self, port: i64, cert: &ServerCert, host: &str) -> Result<(), Str> {
+    /// HTTP/3 on a UDP socket with the same port as the HTTPS server.
+    fn start_h3(&self, sock: std::net::UdpSocket, cert: &ServerCert) -> Result<(), Str> {
         let id = match cert {
             ServerCert::Pem { chain, key } => crate::stdquic::ServerIdentity::from_pem(chain, key).map_err(|e| s(format!("HTTP/3: {}", e)))?,
             ServerCert::Pkcs12 { data, password } => crate::stdquic::ServerIdentity::from_pkcs12(data, password).map_err(|e| s(format!("HTTP/3: {}", e)))?,
         };
-        let sock = std::net::UdpSocket::bind(resolve(host, port)?).map_err(|e| s(format!("can't listen for HTTP/3 on UDP {}:{}: {}", host, port, net_error(&e, false))))?;
         let me = self.clone();
         let handler: crate::stdh3::Handler = Arc::new(move |r: crate::stdh3::H3Request| {
             let (path, query) = match r.path.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (r.path.clone(), vec![]) };
@@ -716,7 +735,7 @@ impl NHttpServer {
             .spawn(move || crate::stdh3::serve(sock, Arc::new(id), handler, Box::new(move || me.isRunning()), max_body,
                                                std::env::var("NOVA_HTTP3_RETRY").is_ok_and(|v| v == "1"))).map_err(e2s)?;
         *self.0.h3_thread.lock().unwrap() = Some(h);
-        self.0.h3_port.store(port, Ordering::Relaxed);
+        self.0.h3_port.store(self.port(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -893,10 +912,11 @@ impl NHttpServer {
     pub fn startTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<i64, Str> {
         let alpn: Vec<String> = if self.0.h2.load(Ordering::Relaxed) { vec!["h2".into(), "http/1.1".into()] } else { vec!["http/1.1".into()] };
         let ctx = crate::stdtls::backend::server_ctx(&certificate.0, &alpn).map_err(s)?;
-        let p = self.start_with(port, host.clone(), Some(Arc::new(ctx)))?;
-        if self.0.h3.load(Ordering::Relaxed) {
-            if let Err(e) = self.start_h3(p, &certificate.0, host.as_str()) { self.stop(); return Err(e); }
-        }
+        if !self.0.h3.load(Ordering::Relaxed) { return self.start_with(port, host, Some(Arc::new(ctx))); }
+        if self.isRunning() { return Err(s("the server is already running")); }
+        let (l, udp) = listen_with_udp(port, host.as_str(), |a| std::net::UdpSocket::bind(a))?;
+        let p = self.start_on(l, Some(Arc::new(ctx)))?;
+        if let Err(e) = self.start_h3(udp, &certificate.0) { self.stop(); return Err(e); }
         Ok(p)
     }
     pub fn listenTls(&self, port: i64, certificate: NTlsCertificate, host: Str) -> Result<(), Str> {
@@ -909,7 +929,9 @@ impl NHttpServer {
 
     fn start_with(&self, port: i64, host: Str, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) -> Result<i64, Str> {
         if self.isRunning() { return Err(s("the server is already running")); }
-        let l = TcpListener::bind(resolve(host.as_str(), port)?).map_err(|e| s(format!("can't listen on {}:{}: {}", host.as_str(), port, net_error(&e, false))))?;
+        self.start_on(listen_tcp(port, host.as_str())?, tls)
+    }
+    fn start_on(&self, l: TcpListener, tls: Option<Arc<crate::stdtls::backend::ServerCtx>>) -> Result<i64, Str> {
         let p = l.local_addr().map(|a| a.port() as i64).map_err(e2s)?;
         self.0.port.store(p, Ordering::Relaxed);
         self.0.running.store(true, Ordering::Relaxed);
@@ -2511,6 +2533,27 @@ mod tests {
             c
         }).collect();
         (server, peers)
+    }
+
+    #[test] fn a_port_that_is_taken_for_udp_is_passed_over() {
+        use std::{cell::RefCell, io::ErrorKind::{AddrInUse, PermissionDenied}, net::{SocketAddr, UdpSocket}};
+        let seen = RefCell::new(Vec::new());
+        // Windows says "access denied" for numbers it keeps for itself
+        let udp = |busy: usize| { let seen = &seen; move |a: SocketAddr| {
+            seen.borrow_mut().push(a.port());
+            if seen.borrow().len() <= busy { Err((if busy % 2 == 0 { AddrInUse } else { PermissionDenied }).into()) } else { UdpSocket::bind(a) }
+        } };
+        let (l, u) = listen_with_udp(0, "127.0.0.1", udp(3)).unwrap();
+        assert_eq!(l.local_addr().unwrap(), u.local_addr().unwrap());
+        let mut ports = seen.take();
+        ports.sort(); ports.dedup();
+        assert_eq!(ports.len(), 4, "a new number each time");
+        // a number that the program asked for isn't replaced, and it doesn't go on for ever
+        drop((l, u));
+        assert!(listen_with_udp(ports[0] as i64, "127.0.0.1", udp(1)).err().unwrap().as_str().contains(&format!("HTTP/3 on UDP 127.0.0.1:{}", ports[0])));
+        assert_eq!(seen.take().len(), 1);
+        assert!(listen_with_udp(0, "127.0.0.1", udp(1000)).is_err());
+        assert_eq!(seen.take().len(), 51);
     }
 
     #[test] fn a_server_leaves_clients_that_dont_take_their_answer() {

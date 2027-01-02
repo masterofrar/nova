@@ -2029,8 +2029,10 @@ Standard library limits:
   handshake has proved the client. So someone who records such a first packet can send it again
   for about 10 seconds, and a GET, HEAD or OPTIONS handler runs again; use POST for whatever
   changes something. There's no setting for this alone: without `setHttp3(true)` it doesn't
-  happen. `Http.closeConnections()` closes the kept HTTP/3 connections. Not supported yet: server
-  push.
+  happen. `Http.closeConnections()` closes the kept HTTP/3 connections. When a kept connection ends
+  with a request under way, GET, HEAD and OPTIONS go out again on a new one. For the others, such as
+  a POST, `Http` gives an error, because the server may have got the request: find out before you
+  send it again. Not supported yet: server push.
 - The HTTP server serves each request on a thread (up to 1024 at once). A plain-HTTP keep-alive
   connection that has gone quiet gives its thread back and waits in one poller thread. So a
   server can hold tens of thousands of open connections (5,000 idle ones used 3 threads in a
