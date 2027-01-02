@@ -280,6 +280,9 @@ pub struct H3Error { pub no_answer: bool, pub message: String }
 /// dead: the server may have been restarted, or a phone be in another network. (Whatever else comes
 /// may have been on its way since before that.)
 const KEPT_SILENT: Duration = Duration::from_secs(3);
+const MAYBE: &str = "the server may or may not have got the request";
+/// A server's word that it did nothing with a request (RFC 9114, H3_REQUEST_REJECTED).
+const REQUEST_REJECTED: u64 = 0x10b;
 
 /// One HTTP/3 request. Connections are kept and reused per host, port and trust options.
 #[allow(clippy::too_many_arguments)]
@@ -358,18 +361,21 @@ pub fn request(host: &str, port: u16, method: &str, authority: &str, path: &str,
             *guard = None;
             drop(guard);
             if safe { return request(host, port, method, authority, path, headers, body, opts, deadline.saturating_duration_since(Instant::now()), verify); }
-            return Err(H3Error { no_answer: false, message: format!("no answer for {} seconds on the HTTP/3 connection from before; the server may or may not have got the request", KEPT_SILENT.as_secs()) });
+            return Err(H3Error { no_answer: false, message: format!("no answer for {} seconds on the HTTP/3 connection from before; {MAYBE}", KEPT_SILENT.as_secs()) });
         }
         r = c.drive(deadline, &mut answer);
     }
     if let Err(m) = r {
         let open = c.conn.is_open();
+        let rejected = c.conn.stream_error(id) == Some(REQUEST_REJECTED);
         *guard = None;
-        if !open && (m == "no handshake" || m.starts_with("nothing answers")) {
+        if !reused && !open && (m == "no handshake" || m.starts_with("nothing answers")) {
             return Err(H3Error { no_answer: true, message: "no HTTP/3 answer (QUIC handshake timed out)".into() });
         }
         if reused && msg.fields.is_none() && m != "timed out" {
-            // the kept connection was closed by the server meanwhile: once more on a new one
+            // the kept connection was closed by the server meanwhile: once more on a new one, unless the
+            // request can change something and the server may have begun with it
+            if !safe && !rejected { return Err(H3Error { no_answer: false, message: format!("the HTTP/3 connection from before ended ({m}); {MAYBE}") }); }
             drop(guard);
             return request(host, port, method, authority, path, headers, body, opts, deadline.saturating_duration_since(Instant::now()), verify);
         }
@@ -795,6 +801,44 @@ mod tests {
     /// Trusts a server only with `roots_pem`, as the system's check does with a private CA.
     fn needs_a_root(_: &[Vec<u8>], _: &str, opts: &ClientOptions) -> Result<(), String> {
         if opts.roots_pem.is_empty() { Err("not trusted".into()) } else { Ok(()) }
+    }
+
+    /// The server ends while a request on a kept connection is under way, and another one takes its place.
+    /// Only what changes nothing is sent once more.
+    #[test]
+    fn a_request_that_may_have_arrived_isnt_sent_twice() {
+        crate::conc::limited::limited(|_| for (method, body, again) in [("POST", Some(&b"x"[..]), false), ("DELETE", None, false), ("GET", None, true)] {
+            let id = Arc::new(ServerIdentity::from_pem(include_str!("../testdata/quic_ec_cert.pem"), include_str!("../testdata/quic_ec_key.pem")).unwrap());
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = sock.local_addr().unwrap().port();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (one, two) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+            let handler: Handler = { let (asked, one) = (asked.clone(), one.clone()); Arc::new(move |r| {
+                asked.lock().unwrap().push(format!("{} {}", r.method, r.path));
+                if r.path == "/end" && one.swap(false, Ordering::Relaxed) { std::thread::sleep(Duration::from_secs(1)); }     // the server ends before the answer
+                H3Response { status: 200, headers: vec![], body: vec![] }
+            }) };
+            let servers = { let (one, two) = (one.clone(), two.clone()); std::thread::spawn(move || {
+                let next = sock.try_clone().unwrap();
+                serve(sock, id.clone(), handler.clone(), Box::new(move || one.load(Ordering::Relaxed)), 1 << 20, false);
+                serve(next, id, handler, Box::new(move || two.load(Ordering::Relaxed)), 1 << 20, false);
+            }) };
+            let ask = |method: &str, path: &str, body: Option<&[u8]>| request("127.0.0.1", port, method, "localhost", path, &[], body,
+                &ClientOptions::default(), Duration::from_secs(10), accept_any).map(|r| r.0).map_err(|e| (e.no_answer, e.message));
+            assert_eq!(ask("GET", "/", None), Ok(200));
+            let r = ask(method, "/end", body);
+            let end = format!("{method} /end");
+            if again {
+                assert_eq!(r, Ok(200));
+                assert_eq!(*asked.lock().unwrap(), ["GET /", &end, &end]);
+            } else {
+                assert!(matches!(&r, Err((false, m)) if m.contains("may or may not")), "{r:?}");
+                assert_eq!(*asked.lock().unwrap(), ["GET /", &end]);
+            }
+            assert_eq!(ask("POST", "/next", Some(b"x")), Ok(200), "the next request gets a new connection");
+            two.store(false, Ordering::Relaxed);
+            servers.join().unwrap();
+        })
     }
 
     #[test]
